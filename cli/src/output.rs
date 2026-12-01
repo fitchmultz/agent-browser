@@ -3311,6 +3311,15 @@ Examples:
   agent-browser forward
 "##
         }
+        "bringtofront" => {
+            r##"
+agent-browser bringtofront - Bring the session's active CDP tab to the foreground
+
+Usage: agent-browser bringtofront
+
+This command takes focus even when --background is enabled.
+"##
+        }
         "reload" => {
             r##"
 agent-browser reload - Reload the current page
@@ -4500,7 +4509,11 @@ as tab refs; unlike `t<N>` ids they stay stable across daemon restarts.
 Rejected labels preserve the current tab's refs and selected frame.
 On WebDriver Classic, tabs are `t<N>` ids mapped to driver window handles, and labels are ignored.
 
-Chrome throttles every tab that is not in front: timers slow to about one per
+With --background, creating or switching CDP tabs leaves desktop focus alone.
+New agent tabs start in live mode when supported. Existing tabs keep their mode.
+Use bringtofront to show the selected tab. Firefox BiDi still activates tabs.
+
+By default, Chrome throttles tabs that are not in front: timers slow to about one per
 second and animation frames stop. `tab keep live` keeps a tab running at full
 speed in the background and makes the page report visible and focused; it costs
 CPU, so set it only on tabs that need it. `tab keep frozen` pauses a background
@@ -5888,6 +5901,7 @@ Storage:
 
 Tabs:
   tab [new|list|close|<n>]   Manage tabs
+  bringtofront                Bring the session's active CDP tab to the foreground
   tab keep <mode> [<n>]      Keep a background tab live, throttled, or frozen
 
 Diff:
@@ -6112,6 +6126,7 @@ Options:
   --screenshot-format <fmt>  Screenshot format: png, jpeg (or AGENT_BROWSER_SCREENSHOT_FORMAT)
   --input-mode <mode>        Session pointer movement: instant (default), smooth, human
   --smooth-scrolling <bool>  Keep smooth scrolling so scroll and scrollintoview animate (default: false; applies in place on an attached browser)
+  --background [true|false]  Create and switch CDP tabs without taking desktop focus
   --headed                   Show browser window (not headless) (or AGENT_BROWSER_HEADED env)
   --webgpu                   Enable WebGPU; uses SwiftShader software Vulkan on Linux, no GPU required (or AGENT_BROWSER_WEBGPU env)
   --no-webmcp                Disable default experimental WebMCP support for locally launched Chrome
@@ -6230,7 +6245,7 @@ Configuration:
   Supported and tested platforms: Apple Silicon macOS and Linux.
 
   Example auto-discovered agent-browser.json:
-    {{"headed": true, "hideScrollbars": false, "userAgent": "my-agent/1.0", "colorScheme": "dark"}}
+    {{"headed": true, "background": true, "hideScrollbars": false, "userAgent": "my-agent/1.0", "colorScheme": "dark"}}
 
   Trusted config example (user config or a file loaded with --config):
     {{"plugins":[{{"name":"vault","command":"agent-browser-plugin-vault","capabilities":["credential.read"]}},{{"name":"stealth","command":"agent-browser-plugin-stealth","capabilities":["launch.mutate"]}}]}}
@@ -6272,6 +6287,7 @@ Environment:
                                  close fails and stays retryable until the Cloud session confirms it
                                  stopped. After daemon exit, inspect and stop the browser in Cloud.
   AGENT_BROWSER_AUTO_CONNECT     Auto-discover and connect to running Chrome
+  AGENT_BROWSER_BACKGROUND       Keep CDP tabs in the background (default: false)
   AGENT_BROWSER_PIN_TAB          Pin the session to its bound tab (strict tab binding)
   AGENT_BROWSER_CAPABILITIES     W3C WebDriver capabilities for the default --cdp or --provider endpoint; a connect <target> needs --capabilities
   AGENT_BROWSER_ALLOW_FILE_ACCESS Allow file:// URLs to access local files
@@ -6340,6 +6356,7 @@ Examples:
   agent-browser screenshot --annotate    # Labeled screenshot for vision models
   agent-browser wait 2000               # Wait for slow pages to settle
   agent-browser --cdp 9222 snapshot      # Connect via CDP port
+  agent-browser --background --auto-connect tab list  # Keep Chrome in the background
   agent-browser --cdp 9222 --pin-tab open example.com  # Pin session to its own tab
   agent-browser --auto-connect snapshot  # Auto-discover running Chrome
   agent-browser stream enable            # Start runtime streaming on an auto-selected port

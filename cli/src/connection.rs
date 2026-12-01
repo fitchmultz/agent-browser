@@ -509,6 +509,7 @@ pub struct DaemonOptions<'a> {
     pub pin_tab: bool,
     pub idle_timeout: Option<&'a str>,
     pub default_timeout: Option<u64>,
+    pub background: Option<bool>,
     pub no_auto_dialog: bool,
     pub plugins: Option<&'a str>,
     /// Ceiling on live session daemons in the socket directory. `None` and
@@ -559,6 +560,7 @@ impl DaemonOptions<'static> {
             pin_tab: false,
             idle_timeout: None,
             default_timeout: None,
+            background: None,
             no_auto_dialog: false,
             plugins: None,
             max_sessions: None,
@@ -688,6 +690,9 @@ fn apply_daemon_env(cmd: &mut Command, session: &str, opts: &DaemonOptions) {
     }
     if let Some(timeout) = opts.default_timeout {
         cmd.env("AGENT_BROWSER_DEFAULT_TIMEOUT", timeout.to_string());
+    }
+    if let Some(background) = opts.background {
+        cmd.env("AGENT_BROWSER_BACKGROUND", background.to_string());
     }
     set_daemon_flag_env(cmd, "AGENT_BROWSER_NO_AUTO_DIALOG", opts.no_auto_dialog);
     if let Some(plugins) = opts.plugins {
@@ -2270,6 +2275,7 @@ mod tests {
             pin_tab: false,
             idle_timeout,
             default_timeout: None,
+            background: None,
             no_auto_dialog,
             plugins: None,
             max_sessions: None,

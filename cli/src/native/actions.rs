@@ -4049,18 +4049,26 @@ async fn attach_provider_cdp(
         return Err("Browser Use did not return a usable cdpUrl".to_string());
     }
     let ws_headers = ws_headers.or_else(|| conn.headers.clone());
+    let background = state.settings.background();
     let attach = async {
         if conn.direct_page {
             BrowserManager::connect_cdp_direct_with_headers_and_tls(
                 &conn.ws_url,
                 ws_headers,
                 &trust,
+                background,
             )
             .await
         } else if ws_headers.is_some() {
-            BrowserManager::connect_cdp_with_headers_and_tls(&conn.ws_url, ws_headers, &trust).await
+            BrowserManager::connect_cdp_with_headers_and_tls(
+                &conn.ws_url,
+                ws_headers,
+                &trust,
+                background,
+            )
+            .await
         } else {
-            BrowserManager::connect_cdp_with_tls(&conn.ws_url, &trust).await
+            BrowserManager::connect_cdp_with_tls(&conn.ws_url, &trust, background).await
         }
     };
     if provider_is_browser_use(provider) {
@@ -4144,7 +4152,7 @@ async fn attach_probed_provider(
         return Err(error);
     }
     match probe {
-        Probe::Cdp(prepared) => BrowserManager::connect_cdp_prepared(prepared, false)
+        Probe::Cdp(prepared) => BrowserManager::connect_cdp_prepared(prepared, false, state.settings.background())
             .await
             .map(ProviderAttach::Cdp),
         Probe::Bidi { client, bound, .. } => {
@@ -6292,11 +6300,9 @@ async fn select_unbound_tab(state: &mut DaemonState) -> Result<Option<Value>, St
         return Ok(None);
     };
     mgr.tab_new(None, None).await?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let _ = mgr
-        .client
-        .send_command("Page.bringToFront", None, Some(&session_id))
-        .await;
+    if !mgr.background {
+        let _ = mgr.bring_to_front().await;
+    }
     // Best effort: a failed write is retried after the next command.
     let _ = maybe_persist_tab_binding(state);
     Ok(None)
@@ -7828,7 +7834,7 @@ async fn launch_browser_from_settings(
         let Some(prepared) = prepared_cdp else {
             return Err(format!("No CDP endpoint at {cdp}"));
         };
-        let mgr = BrowserManager::connect_cdp_prepared(prepared, state.pin_tab).await?;
+        let mgr = BrowserManager::connect_cdp_prepared(prepared, state.pin_tab, state.settings.background()).await?;
         state.cdp_headers = headers.map(|headers| (cdp.clone(), headers));
         state.reset_input_state();
         state.browser = Some(mgr);
@@ -7858,7 +7864,7 @@ async fn launch_browser_from_settings(
             storage_state,
         })?;
         state.reset_input_state();
-        state.browser = Some(BrowserManager::connect_auto(state.pin_tab).await?);
+        state.browser = Some(BrowserManager::connect_auto(state.pin_tab, state.settings.background()).await?);
         *new_tab = apply_tab_binding_on_attach_or_rollback(state, cmd).await?;
         state.launch_identity = Some(state.settings.launch_identity());
         state.subscribe_to_browser_events();
@@ -8025,7 +8031,8 @@ async fn launch_browser_from_settings(
         options.prepared_nss_home = Some(prepare_nss_home(&ca.bundle)?);
     }
     let launch_setup = SessionSetup::from_launch_options(&options);
-    let mgr = BrowserManager::launch(options, engine.as_deref()).await?;
+    let mgr =
+        BrowserManager::launch(options, engine.as_deref(), state.settings.background()).await?;
     let rollback_setup = state.session_setup.clone();
     let previous_setup = std::mem::take(&mut state.session_setup);
     state.session_setup = previous_setup.carried_into_relaunch(launch_setup);
@@ -8521,7 +8528,8 @@ pub(crate) async fn auto_save_restore_state(
     };
     let active_session_id = mgr.active_session_id()?.to_string();
 
-    let target_scope = state::TargetOriginScope {
+    let target_scope = state::StateSaveTargets {
+        background: mgr.background,
         tracked_target_ids: mgr.tracked_target_ids(),
         include_unpinned_browser_targets: mgr.owns_browser() && !mgr.is_pin_tab(),
     };
@@ -10449,6 +10457,11 @@ async fn apply_settings_patch_with_engine(
     if was(Key::IdleTimeout) {
         state.idle_activity.set_timeout(next.idle_timeout());
         state.idle_activity.mark();
+    }
+    if was(Key::Background) {
+        if let Some(browser) = state.browser.as_mut() {
+            browser.background = next.background();
+        }
     }
     if was(Key::NoAutoDialog) {
         state.auto_dialog = !next.no_auto_dialog();
@@ -13265,7 +13278,8 @@ async fn handle_state_save(cmd: &Value, state: &DaemonState) -> Result<Value, St
     let session_id = mgr.active_session_id()?.to_string();
     let path = cmd.get("path").and_then(|v| v.as_str());
 
-    let target_scope = state::TargetOriginScope {
+    let target_scope = state::StateSaveTargets {
+        background: mgr.background,
         tracked_target_ids: mgr.tracked_target_ids(),
         include_unpinned_browser_targets: mgr.owns_browser() && !mgr.is_pin_tab(),
     };
@@ -17983,13 +17997,8 @@ async fn handle_window_new(cmd: &Value, state: &mut DaemonState) -> Result<Value
             .ok_or("Failed to create browser context")?
             .to_string();
 
-        let create_result: super::cdp::types::CreateTargetResult = mgr
-            .client
-            .send_command_typed(
-                "Target.createTarget",
-                &json!({ "url": "about:blank", "browserContextId": context_id }),
-                None,
-            )
+        let create_result = mgr
+            .create_interactive_target("about:blank", Some(context_id))
             .await?;
 
         let attach: super::cdp::types::AttachToTargetResult = mgr
@@ -18016,6 +18025,7 @@ async fn handle_window_new(cmd: &Value, state: &mut DaemonState) -> Result<Value
             title: String::new(),
             target_type: "page".to_string(),
         });
+        mgr.initialize_tab_keep(tab_id).await;
         (tab_id, attach.session_id)
     };
 
@@ -23441,9 +23451,10 @@ pub(crate) mod tests {
     #[tokio::test]
     #[ignore = "requires Chrome"]
     async fn e2e_attached_download_fails_before_browser_or_filesystem_changes() {
-        let mut producer = super::BrowserManager::launch(super::LaunchOptions::default(), None)
-            .await
-            .unwrap();
+        let mut producer =
+            super::BrowserManager::launch(super::LaunchOptions::default(), None, false)
+                .await
+                .unwrap();
         let mut state = super::DaemonState::new();
         state.browser = Some(
             super::BrowserManager::connect_cdp(producer.get_cdp_url())
@@ -33483,7 +33494,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
     #[tokio::test]
     #[ignore = "requires Chrome"]
     async fn e2e_browser_use_owned_connection_preserves_plain_command_state() {
-        let mut producer = BrowserManager::launch(LaunchOptions::default(), None)
+        let mut producer = BrowserManager::launch(LaunchOptions::default(), None, false)
             .await
             .unwrap();
         let mut state = DaemonState::new();

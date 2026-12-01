@@ -99,6 +99,7 @@ const TOOL_COOKIES_SET_CURL: &str = "agent_browser_cookies_set_curl";
 const TOOL_COOKIES_CLEAR: &str = "agent_browser_cookies_clear";
 const TOOL_TAB_NEW: &str = "agent_browser_tab_new";
 const TOOL_TAB_LIST: &str = "agent_browser_tab_list";
+const TOOL_BRING_TO_FRONT: &str = "agent_browser_bring_to_front";
 const TOOL_TAB_SWITCH: &str = "agent_browser_tab_switch";
 const TOOL_TAB_CLOSE: &str = "agent_browser_tab_close";
 const TOOL_TAB_KEEP: &str = "agent_browser_tab_keep";
@@ -377,6 +378,7 @@ const CORE_PROFILE_TOOLS: &[&str] = &[
     TOOL_GET_TITLE,
     TOOL_TAB_NEW,
     TOOL_TAB_LIST,
+    TOOL_BRING_TO_FRONT,
     TOOL_TAB_SWITCH,
     TOOL_TAB_CLOSE,
     TOOL_EVAL,
@@ -481,6 +483,7 @@ const TABS_PROFILE_TOOLS: &[&str] = &[
     TOOL_RELOAD,
     TOOL_TAB_NEW,
     TOOL_TAB_LIST,
+    TOOL_BRING_TO_FRONT,
     TOOL_TAB_SWITCH,
     TOOL_TAB_CLOSE,
     TOOL_TAB_KEEP,
@@ -866,6 +869,7 @@ fn tools() -> Vec<Value> {
             "Launch the browser and optionally navigate to a URL. On macOS, installed browsers are searched in /Applications, then ~/Applications. Set the proxy in the server environment or config; percent-encoded proxy URL credentials are decoded before authentication. On Windows, owned headless Chrome uses a private desktop and its process tree closes with the daemon, including forced termination. Headed browsers use the interactive desktop. Successful navigation responses include WebMCP availability metadata when the page exposes allowed tools. A plugin provider that returns directPage: true connects to a page socket, so console messages, network requests, HAR recording, tracing, and profiling apply to that page. Browser-provider and launch-mutation errors omit response error text and unsupported protocol values. Engine and driver failures set response.code to engine_not_installed, engine_unsupported_version, driver_not_installed, driver_failed_to_start, remote_automation_disabled, unknown_engine, or unknown_provider, and a command the running backend cannot run sets action_unsupported.",
             json!({
                 "url": { "type": "string", "description": "URL to open. Omit to launch about:blank." },
+                "background": { "type": "boolean", "description": "Create and switch CDP tabs without bringing the browser to the foreground. Omit to keep the session setting." },
                 "headed": { "type": "boolean", "description": "Show the browser window. Explicit true/false overrides AGENT_BROWSER_HEADED and config; omit to use those defaults." },
                 "webgpu": { "type": "boolean", "description": "Enable WebGPU (SwiftShader software Vulkan on Linux; no GPU required). Explicit true/false overrides AGENT_BROWSER_WEBGPU and config; omit to use those defaults." },
                 "webmcp": { "type": "boolean", "description": "Enable experimental WebMCP support. Defaults to true for locally launched Chrome; set false to pass --no-webmcp." },
@@ -1465,6 +1469,7 @@ fn parity_tools() -> Vec<Value> {
             }),
             &[],
         ),
+        tool(TOOL_BRING_TO_FRONT, "Bring tab to front", "Bring the session's active CDP tab to the foreground, including in background mode.", json!({}), &[]),
         tool(TOOL_TAB_LIST, "Tab list", "List tabs.", json!({}), &[]),
         tool(
             TOOL_TAB_SWITCH,
@@ -1902,6 +1907,7 @@ fn parity_tools() -> Vec<Value> {
             "Connect to any CDP, WebDriver BiDi, or WebDriver endpoint",
             "Connect to any browser endpoint: CDP over ws:// or http(s)://, WebDriver BiDi over ws(s)://, or a W3C WebDriver http(s):// endpoint. An explicit WebSocket URL is classified on the wire; an http(s):// URL or bare port probes CDP, then W3C WebDriver /status (upgrading to BiDi when webSocketUrl is negotiated), then direct WebDriver BiDi. Connect headers for the endpoint go in headers. W3C WebDriver launch capabilities (--capabilities) are intentionally excluded from MCP alongside --executable-path and --args so MCP callers cannot supply vendor binary or argument options; configure them in trusted server environment or config instead. With pinTab on a Chrome CDP session, the session is strictly bound to its own tab: it re-binds by target id after restarts and fails with a tab_gone error instead of adopting another tab. The pinTab binding and its tab_gone guarantee are enforced on CDP and on owned launches; attached BiDi and WebDriver sessions reject pinTab. Structured errors include code=tab_gone, data.targetId, and optional sanitized data.lastUrl. Pass pinTab: false to explicitly disable a sticky pin; omit it to keep the current state. The session stays attached until agent_browser_close, so later tools without a connection target use the same browser; after the daemon restarts those tools fail with code=attach_required instead of launching a local browser, so call this tool again with the same target (or pass --cdp, --auto-connect, or --provider on the CLI) to reconnect, or close the session first.",
             json!({
+                "background": { "type": "boolean", "description": "Create and switch CDP tabs without bringing the browser to the foreground. Omit to keep the session setting." },
                 "target": { "type": "string", "description": "CDP port or URL, a WebDriver BiDi WebSocket URL such as ws://127.0.0.1:9333/session, or a W3C WebDriver endpoint such as http://127.0.0.1:4444." },
                 "pinTab": { "type": "boolean", "description": "Strict session-to-tab binding (sticky for the session; enforced on CDP and on owned launches, rejected on attached BiDi and WebDriver sessions). Explicit false disables a sticky pin; omitted leaves it unchanged." },
                 "headers": { "type": ["object", "string"], "description": "Connect headers for the endpoint, as an object or a JSON object string. Forwarded as --cdp-headers." }
@@ -2679,6 +2685,7 @@ fn call_tool(params: Option<&Value>, config: &McpConfig) -> Result<Value, Protoc
         TOOL_COOKIES_SET_CURL => call_cookies_set_curl(arguments),
         TOOL_COOKIES_CLEAR => call_literal(arguments, &["cookies", "clear"]),
         TOOL_TAB_NEW => call_tab_new(arguments),
+        TOOL_BRING_TO_FRONT => call_literal(arguments, &["bringtofront"]),
         TOOL_TAB_LIST => call_literal(arguments, &["tab", "list"]),
         TOOL_TAB_SWITCH => call_one_string(arguments, "tab", "tab"),
         TOOL_TAB_CLOSE => call_optional_one(arguments, &["tab", "close"], "tab"),
@@ -3019,6 +3026,7 @@ fn scoped_session(pinned: Option<&str>, requested: Option<&str>) -> Option<Strin
 const MCP_EXTRA_ARGS_GLOBALS: &[&str] = &[
     "--json",
     "--headed",
+    "--background",
     "--webgpu",
     "--no-webmcp",
     "--debug",
@@ -3376,6 +3384,9 @@ fn one_string_args(
 fn connect_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let mut args = vec!["connect".to_string()];
     args.push(required_string(arguments, "target")?);
+    if let Some(background) = optional_bool(arguments, "background")? {
+        args.extend(["--background".to_string(), background.to_string()]);
+    }
     match arguments.get("pinTab").and_then(|v| v.as_bool()) {
         Some(true) => args.push("--pin-tab".to_string()),
         Some(false) => args.push("--no-pin-tab".to_string()),
@@ -3458,6 +3469,9 @@ fn call_keyboard(arguments: &Value, subcommand: &str) -> Result<Value, ProtocolE
 /// sends nothing and leaves the env/config resolution to the CLI.
 fn open_args(arguments: &Value) -> Result<LiteralArgs, ProtocolError> {
     let mut options = Vec::new();
+    if let Some(background) = optional_bool(arguments, "background")? {
+        options.extend(["--background".to_string(), background.to_string()]);
+    }
     if let Some(headed) = optional_bool(arguments, "headed")? {
         options.push("--headed".to_string());
         options.push(headed.to_string());
@@ -10288,6 +10302,25 @@ mod flag_shaped_values {
         let result = call_tool(Some(&params), &McpConfig::all());
         let runs = RECORDED_ARGV.with(|r| r.borrow_mut().take().unwrap_or_default());
         result.map(|_| runs).map_err(|e| e.message)
+    }
+
+    #[test]
+    fn bringtofront_and_background_reach_the_cli() {
+        assert!(CORE_PROFILE_TOOLS.contains(&TOOL_BRING_TO_FRONT));
+        assert!(TABS_PROFILE_TOOLS.contains(&TOOL_BRING_TO_FRONT));
+        let runs = record(TOOL_BRING_TO_FRONT, &json!({})).unwrap();
+        assert_eq!(crate::flags::clean_args(&runs[0]), ["bringtofront"]);
+        for (name, args) in [
+            (TOOL_OPEN, json!({"background":false})),
+            (TOOL_CONNECT, json!({"target":"9222", "background":false})),
+            (TOOL_OPEN, json!({"extraArgs":["--background","false"]})),
+        ] {
+            let runs = record(name, &args).unwrap();
+            assert_eq!(
+                crate::flags::try_parse_flags(&runs[0]).unwrap().background,
+                Some(false)
+            );
+        }
     }
 
     /// Splits a pretty-printed struct into one block per top-level field.
