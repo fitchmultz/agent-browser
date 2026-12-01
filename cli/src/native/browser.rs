@@ -795,7 +795,7 @@ impl BrowserProcess {
     pub fn has_exited(&mut self) -> bool {
         match self {
             BrowserProcess::Chrome(p) => p.has_exited(),
-            BrowserProcess::Lightpanda(_) => false,
+            BrowserProcess::Lightpanda(p) => p.has_exited(),
             BrowserProcess::Obscura(p) => p.has_exited(),
         }
     }
@@ -1440,11 +1440,13 @@ impl BrowserManager {
     /// async initialization, so a cancelled or failed attach still closes it.
     pub async fn connect_cdp_prepared(
         prepared: PreparedCdp,
-        pin_tab: bool, background: bool,
+        pin_tab: bool,
+        background: bool,
     ) -> Result<Self, String> {
         let ws_url = prepared.ws_url().to_string();
         let client = prepared.clone_client();
-        let manager = Self::from_connected_client(client, ws_url, false, pin_tab, background).await?;
+        let manager =
+            Self::from_connected_client(client, ws_url, false, pin_tab, background).await?;
         // The manager owns the socket now; only here is the guard disarmed.
         prepared.disarm();
         Ok(manager)
@@ -1475,7 +1477,8 @@ impl BrowserManager {
         client: Arc<CdpClient>,
         ws_url: String,
         direct_page: bool,
-        pin_tab: bool, background: bool,
+        pin_tab: bool,
+        background: bool,
     ) -> Result<Self, String> {
         let mut manager = Self {
             client,

@@ -8,7 +8,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
-use tokio::sync::{broadcast, oneshot, RwLock};
+use tokio::sync::{broadcast, oneshot, Notify, RwLock};
+use tokio::time::Instant;
 
 use crate::connection::{get_socket_dir, INTERNAL_DAEMON_SHUTDOWN_ACTION};
 use crate::session_files::SessionFile;
@@ -773,6 +774,7 @@ pub struct DaemonState {
     /// reach the delta baseline without a live browser.
     #[cfg(test)]
     pub(crate) session_key_override: Option<String>,
+    pub(super) maintenance_wake: Arc<Notify>,
     pub ref_map: RefMap,
     /// Last delta snapshot per page session. Bounded to the currently tracked tabs.
     snapshot_revisions: HashMap<String, SnapshotRevision>,
@@ -802,10 +804,10 @@ pub struct DaemonState {
     /// When the most recent browser-touching command finished. Periodic
     /// autosaves wait for a quiet period after this so a multi-second save
     /// never lands in the middle of an active command burst.
-    pub last_command_finished: Option<std::time::Instant>,
+    pub last_command_finished: Option<Instant>,
     /// When session state was last saved or a periodic autosave last failed,
     /// used to enforce the minimum interval between periodic saves.
-    pub last_autosave_attempt: Option<std::time::Instant>,
+    pub last_autosave_attempt: Option<Instant>,
     pub session_id: String,
     /// The settings this session runs with.
     pub settings: Running,
@@ -1317,6 +1319,7 @@ impl DaemonState {
             bidi_poller: None,
             #[cfg(test)]
             session_key_override: None,
+            maintenance_wake: Arc::new(Notify::new()),
             ref_map: RefMap::new(),
             snapshot_revisions: HashMap::new(),
             error_data: None,
@@ -1632,7 +1635,11 @@ impl DaemonState {
         self.downloads.clear();
         if let Some(ref browser) = self.browser {
             self.event_rx = Some(browser.client.subscribe());
+            browser
+                .client
+                .wake_maintenance_on_events(self.maintenance_wake.clone());
         }
+        self.maintenance_wake.notify_one();
     }
 
     /// Start the background task that processes Fetch.requestPaused and
@@ -2341,6 +2348,23 @@ impl DaemonState {
         if let Some(ff) = bidi_session.as_ref() {
             bidi::interact::release_pending(ff, dialog, hold, buttons).await;
         }
+    }
+
+    /// Failed BiDi operations that can be retried without waiting for another event.
+    pub(super) fn bidi_maintenance_pending(&self) -> bool {
+        self.bidi.as_ref().is_some_and(|ff| {
+            bidi::network::collector_pending(self, ff)
+                || self
+                    .pending_pointer_release
+                    .as_ref()
+                    .is_some_and(|release| {
+                        bidi::interact::pending_release_ready(
+                            ff,
+                            self.pending_dialog.as_ref(),
+                            release,
+                        )
+                    })
+        })
     }
 
     /// Records a HAR entry while enforcing `HAR_MAX_ENTRIES`, URL/header size caps, and the
@@ -4152,9 +4176,11 @@ async fn attach_probed_provider(
         return Err(error);
     }
     match probe {
-        Probe::Cdp(prepared) => BrowserManager::connect_cdp_prepared(prepared, false, state.settings.background())
-            .await
-            .map(ProviderAttach::Cdp),
+        Probe::Cdp(prepared) => {
+            BrowserManager::connect_cdp_prepared(prepared, false, state.settings.background())
+                .await
+                .map(ProviderAttach::Cdp)
+        }
         Probe::Bidi { client, bound, .. } => {
             adopt_provider_bidi(state, BidiLink::probed(client, bound), engine, provider).await?;
             Ok(ProviderAttach::Session)
@@ -5134,7 +5160,15 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
         resp["code"] = json!("browser_quarantine");
         return resp;
     }
-    execute_command_flow(cmd, state).await
+    let response = execute_command_flow(cmd, state).await;
+    let action = cmd.get("action").and_then(Value::as_str).unwrap_or("");
+    if !skip_launch_action(action) {
+        // A failed command can still have navigated. Wait for the quiet
+        // period after the whole command finishes, including its final drain.
+        state.last_command_finished = Some(Instant::now());
+    }
+    state.maintenance_wake.notify_one();
+    response
 }
 
 async fn execute_command_flow(cmd: &Value, state: &mut DaemonState) -> Value {
@@ -5987,13 +6021,6 @@ async fn execute_command_inner(
 
     if result.is_ok() && should_validate_restore_after_action(action) {
         validate_restore_if_pending(state).await;
-    }
-
-    // Stamp browser-touching commands so periodic autosave waits for an
-    // active command burst to settle before collecting state. Stamped even on
-    // error: a failed click can still have navigated.
-    if !skip_launch {
-        state.last_command_finished = Some(std::time::Instant::now());
     }
 
     // `tab close` sends a browser-level `Target.closeTarget`, and only probes
@@ -7834,7 +7861,12 @@ async fn launch_browser_from_settings(
         let Some(prepared) = prepared_cdp else {
             return Err(format!("No CDP endpoint at {cdp}"));
         };
-        let mgr = BrowserManager::connect_cdp_prepared(prepared, state.pin_tab, state.settings.background()).await?;
+        let mgr = BrowserManager::connect_cdp_prepared(
+            prepared,
+            state.pin_tab,
+            state.settings.background(),
+        )
+        .await?;
         state.cdp_headers = headers.map(|headers| (cdp.clone(), headers));
         state.reset_input_state();
         state.browser = Some(mgr);
@@ -7864,7 +7896,8 @@ async fn launch_browser_from_settings(
             storage_state,
         })?;
         state.reset_input_state();
-        state.browser = Some(BrowserManager::connect_auto(state.pin_tab, state.settings.background()).await?);
+        state.browser =
+            Some(BrowserManager::connect_auto(state.pin_tab, state.settings.background()).await?);
         *new_tab = apply_tab_binding_on_attach_or_rollback(state, cmd).await?;
         state.launch_identity = Some(state.settings.launch_identity());
         state.subscribe_to_browser_events();
@@ -8411,31 +8444,28 @@ pub(crate) fn mark_explicit_storage_state_loaded(state: &mut DaemonState, path: 
 /// run, so a multi-second save never stalls an active command burst.
 const AUTOSAVE_QUIET_PERIOD_MS: u64 = 2_000;
 
-/// Whether the daemon's periodic tick should attempt an autosave right now.
-///
-/// Timing and dialog pre-checks only; restore-key, save-policy, and browser
-/// gating live in `maybe_autosave_restore_state` and `auto_save_restore_state`.
-fn autosave_due(state: &DaemonState, interval_ms: u64) -> bool {
-    if interval_ms == 0 {
-        return false;
-    }
+/// The next periodic save, if enabled. Dialogs defer saving until the reader
+/// reports that the prompt closed; there is no deadline to poll in the meantime.
+pub(super) fn next_autosave_deadline(state: &DaemonState, interval_ms: u64) -> Option<Instant> {
     // A JS dialog blocks the renderer's main thread, so the storage-collection
-    // evaluate would hang until its CDP timeout. Wait for the dialog instead.
-    if state.pending_dialog.is_some() {
-        return false;
+    // evaluate would hang until its CDP timeout.
+    if interval_ms == 0
+        || state.session_name.is_none()
+        || state.restore_save == "never"
+        || (state.browser.is_none() && state.bidi.is_none())
+        || state.pending_dialog.is_some()
+    {
+        return None;
     }
-    let now = std::time::Instant::now();
+
+    let mut deadline = Instant::now();
     if let Some(t) = state.last_command_finished {
-        if now.duration_since(t) < std::time::Duration::from_millis(AUTOSAVE_QUIET_PERIOD_MS) {
-            return false;
-        }
+        deadline = deadline.max(t + std::time::Duration::from_millis(AUTOSAVE_QUIET_PERIOD_MS));
     }
     if let Some(t) = state.last_autosave_attempt {
-        if now.duration_since(t) < std::time::Duration::from_millis(interval_ms) {
-            return false;
-        }
+        deadline = deadline.max(t.checked_add(std::time::Duration::from_millis(interval_ms))?);
     }
-    true
+    Some(deadline)
 }
 
 /// Periodically persist session state while a browser is open with a restore
@@ -8445,22 +8475,14 @@ fn autosave_due(state: &DaemonState, interval_ms: u64) -> bool {
 /// mutate cookies and storage while idle (token refreshes, background
 /// requests), so idle sessions are re-saved on every interval too.
 ///
-/// Called from the daemon's background tick. Failures are expected while a
+/// Called after the daemon drains events. Failures are expected while a
 /// page is mid-navigation; the next interval retries, and
 /// `auto_save_restore_state` records the status either way.
 pub(crate) async fn maybe_autosave_restore_state(state: &mut DaemonState, interval_ms: u64) {
-    if !autosave_due(state, interval_ms) {
+    if next_autosave_deadline(state, interval_ms).is_none_or(|due| due > Instant::now()) {
         return;
     }
-    // Sessions without a restore key, or with saving disabled, never autosave.
-    if state.session_name.is_none() || state.restore_save == "never" {
-        return;
-    }
-    // No browser means nothing to collect from.
-    if state.browser.is_none() && state.bidi.is_none() {
-        return;
-    }
-    state.last_autosave_attempt = Some(std::time::Instant::now());
+    state.last_autosave_attempt = Some(Instant::now());
     let _ = auto_save_restore_state(state).await;
 }
 
@@ -8510,7 +8532,7 @@ pub(crate) async fn auto_save_restore_state(
             Ok(path) => {
                 state.restore_save_status = "saved".to_string();
                 state.restore_saved_path = Some(path.clone());
-                state.last_autosave_attempt = Some(std::time::Instant::now());
+                state.last_autosave_attempt = Some(Instant::now());
                 Ok(Some(path))
             }
             Err(err) => {
@@ -8548,8 +8570,8 @@ pub(crate) async fn auto_save_restore_state(
             state.restore_save_status = "saved".to_string();
             state.restore_saved_path = Some(path.clone());
             // Saves from any path (close, relaunch, restore-key change) reset
-            // the periodic interval so the tick doesn't immediately re-save.
-            state.last_autosave_attempt = Some(std::time::Instant::now());
+            // the periodic interval so maintenance doesn't immediately re-save.
+            state.last_autosave_attempt = Some(Instant::now());
             Ok(Some(path))
         }
         Err(err) => {
@@ -9277,6 +9299,9 @@ async fn launch_bidi_session(
     }
     write_engine_file(&state.session_id, &state.engine);
     state.launch_identity = Some(state.settings.launch_identity());
+    session
+        .bidi
+        .wake_maintenance_on_events(state.maintenance_wake.clone());
     state.bidi = Some(session);
     if let Err(error) = set_session_pin(state, state.pin_tab) {
         if let Some(session) = state.bidi.take() {
@@ -9692,6 +9717,9 @@ async fn adopt_provider_bidi(
     write_extensions_file(&state.session_id, &state.settings);
     write_provider_file(&state.session_id, provider);
     state.launch_identity = Some(state.settings.launch_identity());
+    session
+        .bidi
+        .wake_maintenance_on_events(state.maintenance_wake.clone());
     state.bidi = Some(session);
     if let Err(error) = set_session_pin(state, state.pin_tab || state.settings.pin_tab()) {
         if let Some(session) = state.bidi.take() {
@@ -30599,55 +30627,47 @@ pub(crate) mod tests {
         assert!(should_validate_restore_after_action("click"));
     }
 
-    #[test]
-    fn test_autosave_due_requires_interval() {
-        let state = DaemonState::new();
-        assert!(
-            autosave_due(&state, 30_000),
-            "idle sessions stay eligible so page-driven mutations get saved"
+    #[tokio::test(start_paused = true)]
+    async fn test_next_autosave_deadline() {
+        use std::time::Duration;
+
+        let (firefox, _events, _) = bidi::session::tests::fake_session().await;
+        let store = Arc::new(crate::session_settings::MemStore::default());
+        let mut state = DaemonState::with_store(Running::defaults(), store);
+        state.bidi = Some(firefox);
+        assert_eq!(next_autosave_deadline(&state, 1_000), None);
+        state.session_name = Some("autosave-deadline".into());
+        assert_eq!(next_autosave_deadline(&state, 0), None);
+
+        let now = Instant::now();
+        assert_eq!(next_autosave_deadline(&state, 1_000), Some(now));
+        state.last_command_finished = Some(now);
+        let quiet = Duration::from_millis(AUTOSAVE_QUIET_PERIOD_MS);
+        assert_eq!(next_autosave_deadline(&state, 1_000), Some(now + quiet));
+        state.last_autosave_attempt = Some(now);
+        assert_eq!(next_autosave_deadline(&state, 1_000), Some(now + quiet));
+        let interval = quiet + Duration::from_secs(1);
+        let interval_ms = interval.as_millis() as u64;
+        assert_eq!(
+            next_autosave_deadline(&state, interval_ms),
+            Some(now + interval)
         );
-        assert!(!autosave_due(&state, 0), "interval 0 disables autosave");
-    }
 
-    #[test]
-    fn test_autosave_waits_for_quiet_period_after_command() {
-        let mut state = DaemonState::new();
-
-        state.last_command_finished = Some(std::time::Instant::now());
-        assert!(!autosave_due(&state, 30_000));
-
-        state.last_command_finished = std::time::Instant::now().checked_sub(
-            std::time::Duration::from_millis(AUTOSAVE_QUIET_PERIOD_MS + 1_000),
-        );
-        assert!(state.last_command_finished.is_some());
-        assert!(autosave_due(&state, 30_000));
-    }
-
-    #[test]
-    fn test_autosave_enforces_min_interval_between_attempts() {
-        let mut state = DaemonState::new();
-
-        state.last_autosave_attempt = Some(std::time::Instant::now());
-        assert!(!autosave_due(&state, 30_000));
-
-        state.last_autosave_attempt =
-            std::time::Instant::now().checked_sub(std::time::Duration::from_secs(31));
-        assert!(state.last_autosave_attempt.is_some());
-        assert!(autosave_due(&state, 30_000));
-    }
-
-    #[test]
-    fn test_autosave_blocked_while_dialog_open() {
-        let mut state = DaemonState::new();
         state.pending_dialog = Some(PendingDialog {
-            dialog_type: "confirm".to_string(),
-            message: "Are you sure?".to_string(),
-            url: "https://example.com".to_string(),
+            dialog_type: "confirm".into(),
+            message: "Are you sure?".into(),
+            url: "https://example.com".into(),
             default_prompt: None,
             session_id: None,
             owner_context: None,
         });
-        assert!(!autosave_due(&state, 30_000));
+        tokio::time::advance(interval).await;
+        assert_eq!(next_autosave_deadline(&state, interval_ms), None);
+        state.pending_dialog = None;
+        assert_eq!(
+            next_autosave_deadline(&state, interval_ms),
+            Some(Instant::now())
+        );
     }
 
     #[tokio::test]

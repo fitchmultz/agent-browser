@@ -16,6 +16,10 @@ pub struct LightpandaProcess {
 }
 
 impl LightpandaProcess {
+    pub fn has_exited(&mut self) -> bool {
+        self.child.try_wait().ok().flatten().is_some()
+    }
+
     pub fn kill(&mut self) {
         browser_process::kill_process_tree(&mut self.child);
     }

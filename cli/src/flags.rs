@@ -1917,7 +1917,9 @@ pub fn clean_args(args: &[String]) -> Vec<String> {
             continue;
         }
         // The `=` form of a global boolean names the same flag, not an operand.
-        if arg.starts_with("--observe=") || matches!(arg.as_str(), "--background=true" | "--background=false") {
+        if arg.starts_with("--observe=")
+            || matches!(arg.as_str(), "--background=true" | "--background=false")
+        {
             i += 1;
             continue;
         }
