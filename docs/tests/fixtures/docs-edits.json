@@ -140,16 +140,20 @@
       {
         "from": "screenshots, JavaScript eval, close, tab basics, and profile discovery",
         "to": "screenshots, JavaScript eval, JavaScript dialog recovery, close, tab basics, and profile discovery"
+      },
+      {
+        "from": "agent-browser tab <t<N>|label> # Switch to a tab by id or label agent-browser tab close [t<N>|label] # Close a tab (defaults to active)",
+        "to": "agent-browser tab <t<N>|label> # Switch to a tab by id or label agent-browser bringtofront # Bring the session's active CDP tab to the foreground agent-browser tab close [t<N>|label] # Close a tab (defaults to active)"
       }
     ],
     "/configuration": [
       {
         "from": "This applies to boolean flags such as `--headed`, `--debug`, `--json`, `--ignore-https-errors`, `--allow-file-access`, `--hide-scrollbars`, `--auto-connect`, `--annotate`, `--content-boundaries`, `--confirm-interactive`, and `--no-auto-dialog`.",
-        "to": "This applies to boolean flags such as `--headed`, `--debug`, `--json`, `--ignore-https-errors`, `--allow-file-access`, `--hide-scrollbars`, `--smooth-scrolling`, `--auto-connect`, `--annotate`, `--content-boundaries`, `--confirm-interactive`, and `--no-auto-dialog`."
+        "to": "This applies to boolean flags such as `--headed`, `--background`, `--debug`, `--json`, `--ignore-https-errors`, `--allow-file-access`, `--hide-scrollbars`, `--smooth-scrolling`, `--auto-connect`, `--annotate`, `--content-boundaries`, `--confirm-interactive`, and `--no-auto-dialog`."
       },
       {
         "from": "This applies to boolean flags such as --headed, --debug, --json, --ignore-https-errors, --allow-file-access, --hide-scrollbars, --auto-connect, --annotate, --content-boundaries, --confirm-interactive, and --no-auto-dialog.",
-        "to": "This applies to boolean flags such as --headed, --debug, --json, --ignore-https-errors, --allow-file-access, --hide-scrollbars, --smooth-scrolling, --auto-connect, --annotate, --content-boundaries, --confirm-interactive, and --no-auto-dialog."
+        "to": "This applies to boolean flags such as --headed, --background, --debug, --json, --ignore-https-errors, --allow-file-access, --hide-scrollbars, --smooth-scrolling, --auto-connect, --annotate, --content-boundaries, --confirm-interactive, and --no-auto-dialog."
       },
       {
         "from": "Browser engine to use: chrome (default), lightpanda, obscura (experimental).",
@@ -663,8 +667,16 @@
   },
   "resources": {
     "/schema.json": {
+<<<<<<< HEAD
       "size": 10051,
       "sha256": "f3703c5a6ffe352fd91ab801d1fd1c98867c8f912c9078d947fa0deee97738d0"
+||||||| parent of abff5ef8 (fix: allow bringtofront in chat and update docs route fixtures)
+      "size": 9845,
+      "sha256": "49f5ff702ebdfd97cc87b923ac6a92cce646b6ab21d291474b202ef7ebd68b40"
+=======
+      "size": 10026,
+      "sha256": "dc30bfcb73f97576b65c752d4ab85fdcdd0d66cadf5133fde0ab5d46678141d5"
+>>>>>>> abff5ef8 (fix: allow bringtofront in chat and update docs route fixtures)
     }
   }
 }
