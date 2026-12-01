@@ -172,16 +172,20 @@
       {
         "from": "launch.mutate: append local launch args, extensions, or init scripts before Chrome starts",
         "to": "launch.mutate: append local launch args, extensions, or init scripts before a local Chrome launch starts"
+      },
+      {
+        "from": "agent-browser tab <t<N>|label> # Switch to a tab by id or label agent-browser tab close [t<N>|label] # Close a tab (defaults to active)",
+        "to": "agent-browser tab <t<N>|label> # Switch to a tab by id or label agent-browser bringtofront # Bring the session's active CDP tab to the foreground agent-browser tab close [t<N>|label] # Close a tab (defaults to active)"
       }
     ],
     "/configuration": [
       {
         "from": "This applies to boolean flags such as `--headed`, `--debug`, `--json`, `--ignore-https-errors`, `--allow-file-access`, `--hide-scrollbars`, `--auto-connect`, `--annotate`, `--content-boundaries`, `--confirm-interactive`, and `--no-auto-dialog`.",
-        "to": "This applies to boolean flags such as `--headed`, `--debug`, `--json`, `--ignore-https-errors`, `--allow-file-access`, `--hide-scrollbars`, `--smooth-scrolling`, `--auto-connect`, `--annotate`, `--content-boundaries`, `--confirm-interactive`, and `--no-auto-dialog`."
+        "to": "This applies to boolean flags such as `--headed`, `--background`, `--debug`, `--json`, `--ignore-https-errors`, `--allow-file-access`, `--hide-scrollbars`, `--smooth-scrolling`, `--auto-connect`, `--annotate`, `--content-boundaries`, `--confirm-interactive`, and `--no-auto-dialog`."
       },
       {
         "from": "This applies to boolean flags such as --headed, --debug, --json, --ignore-https-errors, --allow-file-access, --hide-scrollbars, --auto-connect, --annotate, --content-boundaries, --confirm-interactive, and --no-auto-dialog.",
-        "to": "This applies to boolean flags such as --headed, --debug, --json, --ignore-https-errors, --allow-file-access, --hide-scrollbars, --smooth-scrolling, --auto-connect, --annotate, --content-boundaries, --confirm-interactive, and --no-auto-dialog."
+        "to": "This applies to boolean flags such as --headed, --background, --debug, --json, --ignore-https-errors, --allow-file-access, --hide-scrollbars, --smooth-scrolling, --auto-connect, --annotate, --content-boundaries, --confirm-interactive, and --no-auto-dialog."
       },
       {
         "from": "Browser engine to use: chrome (default), lightpanda, obscura (experimental).",
@@ -775,8 +779,8 @@
   },
   "resources": {
     "/schema.json": {
-      "size": 10264,
-      "sha256": "c980fc46e7a4f121e93ac7ce2ec08c5c3a91512e1fbf89b9212dab3b14ff6883"
+      "size": 10445,
+      "sha256": "beb9719ce8de8431ce1c31243e0c75c8a792eb4240ea42c21ac97283d9b8eee9"
     }
   }
 }
