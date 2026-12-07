@@ -9,7 +9,7 @@
 
 - No emojis in code, CLI output, or docs (Unicode symbols `✓`, `✗`, `→`, `⚠` are fine). Never use `--` as a prose dash, and do not hard-wrap Markdown/MDX prose.
 - Route all CLI color formatting through `cli/src/color.rs` (respects `NO_COLOR`; never hardcode ANSI escapes). All CLI flags use `--kebab-case`.
-- In `docs/src/app/*.mdx`, use HTML `<table>` elements instead of Markdown pipe tables.
+- In `docs/src/app/**/*.mdx`, use HTML `<table>` elements instead of Markdown pipe tables.
 - In `packages/dashboard`, use `kebab-case` file/folder names and shadcn `Dialog`/`AlertDialog` components (never native `alert`/`confirm`/`prompt`).
 
 ## Feature & CLI/MCP Parity Checklist
