@@ -429,7 +429,11 @@ async fn collect_storage_in_session(
         .send_command_no_params("Runtime.enable", Some(temp_session))
         .await?;
     client
-        .send_command_no_params("Network.enable", Some(temp_session))
+        .send_command(
+            "Network.enable",
+            Some(super::browser::bounded_network_enable_params()),
+            Some(temp_session),
+        )
         .await?;
     client
         .send_command(

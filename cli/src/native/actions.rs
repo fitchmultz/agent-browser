@@ -4552,13 +4552,13 @@ pub(crate) const ENVELOPE_KEYS: &[&str] = &[
 pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
     // A failed join whose browser could not be confirmed dead quarantines the
     // session: no command reaches the browser until the kill succeeds.
-    if let Err(error) = resolve_poppy_quarantine(state).await {
+    if let Err(error) = Box::pin(resolve_poppy_quarantine(state)).await {
         let id = cmd.get("id").and_then(Value::as_str).unwrap_or("1");
         let mut resp = error_response(id, &error);
         resp["code"] = json!("browser_quarantine");
         return resp;
     }
-    let response = execute_command_flow(cmd, state).await;
+    let response = Box::pin(execute_command_flow(cmd, state)).await;
     let action = cmd.get("action").and_then(Value::as_str).unwrap_or("");
     if !skip_launch_action(action) {
         // A failed command can still have navigated. Wait for the quiet
@@ -6166,7 +6166,11 @@ pub(super) async fn setup_auto_attached_session(
                     // sees no address space and admits a rebound response. It
                     // has to be on before the first Fetch.enable.
                     client
-                        .send_command_no_params("Network.enable", Some(sid))
+                        .send_command(
+                            "Network.enable",
+                            Some(super::browser::bounded_network_enable_params()),
+                            Some(sid),
+                        )
                         .await?;
                 }
                 prepare_network_control_target_session(client, sid, target).await?;
@@ -6264,7 +6268,11 @@ async fn prepare_auto_attached_session(client: &CdpClient, session_id: &str) -> 
         .send_command_no_params("Runtime.enable", Some(session_id))
         .await?;
     client
-        .send_command_no_params("Network.enable", Some(session_id))
+        .send_command(
+            "Network.enable",
+            Some(super::browser::bounded_network_enable_params()),
+            Some(session_id),
+        )
         .await?;
     let _ = client
         .send_command(
@@ -19181,7 +19189,11 @@ pub(crate) async fn handle_requests(cmd: &Value, state: &mut DaemonState) -> Res
             if let Ok(session_id) = mgr.active_session_id() {
                 let _ = mgr
                     .client
-                    .send_command_no_params("Network.enable", Some(session_id))
+                    .send_command(
+                        "Network.enable",
+                        Some(super::browser::bounded_network_enable_params()),
+                        Some(session_id),
+                    )
                     .await;
             }
         }
@@ -29535,7 +29547,11 @@ mod tests {
                         let method = command["method"].as_str().unwrap_or_default();
                         let reply = match method {
                             "Network.enable"
-                                if command["params"]["maxTotalBufferSize"].is_number() =>
+                                if command["params"]["maxTotalBufferSize"]
+                                    .as_u64()
+                                    .is_some_and(|n| {
+                                        n > super::super::browser::DEFAULT_NETWORK_MAX_TOTAL_BUFFER_SIZE
+                                    }) =>
                             {
                                 json!({
                                     "id": command["id"],

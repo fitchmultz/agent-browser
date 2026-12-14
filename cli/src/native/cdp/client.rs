@@ -736,6 +736,7 @@ impl CdpClient {
         ws_config: WebSocketConfig,
         connector: Option<Connector>,
     ) -> Result<Self, String> {
+        let is_loopback = is_loopback_ws_uri(request.uri());
         let (ws_stream, _) = tokio_tungstenite::connect_async_tls_with_config(
             request,
             Some(ws_config),
@@ -1034,29 +1035,34 @@ impl CdpClient {
         });
 
         // Spawn a keepalive task that sends WebSocket Ping frames at a regular
-        // interval. This prevents intermediate proxies (Envoy, nginx, OpenResty,
-        // cloud load balancers) from closing idle WebSocket connections. A failed
-        // send means the socket is gone, so it is marked closed here instead of
-        // waiting for the reader, which may never see the drop.
-        let keepalive_tx = ws_tx.clone();
-        let closed_keepalive = closed.clone();
-        let keepalive_handle = tokio::spawn(async move {
-            let interval = std::time::Duration::from_secs(WS_KEEPALIVE_INTERVAL_SECS);
-            loop {
-                tokio::select! {
-                    _ = tokio::time::sleep(interval) => {}
-                    _ = cancel_rx.changed() => break,
+        // interval for non-loopback connections. This prevents intermediate
+        // proxies (Envoy, nginx, OpenResty, cloud load balancers) from closing
+        // idle WebSocket connections. Loopback connections (127.0.0.1, ::1,
+        // localhost) have no intermediate proxy and rely on OS TCP keepalive +
+        // EOF detection, avoiding unnecessary 30s timer wakeups in idle daemons.
+        let keepalive_handle = if is_loopback {
+            None
+        } else {
+            let keepalive_tx = ws_tx.clone();
+            let closed_keepalive = closed.clone();
+            Some(tokio::spawn(async move {
+                let interval = std::time::Duration::from_secs(WS_KEEPALIVE_INTERVAL_SECS);
+                loop {
+                    tokio::select! {
+                        _ = tokio::time::sleep(interval) => {}
+                        _ = cancel_rx.changed() => break,
+                    }
+                    let mut tx = keepalive_tx.lock().await;
+                    if closed_keepalive.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if tx.send(Message::Ping(Vec::new())).await.is_err() {
+                        closed_keepalive.store(true, Ordering::SeqCst);
+                        break;
+                    }
                 }
-                let mut tx = keepalive_tx.lock().await;
-                if closed_keepalive.load(Ordering::SeqCst) {
-                    break;
-                }
-                if tx.send(Message::Ping(Vec::new())).await.is_err() {
-                    closed_keepalive.store(true, Ordering::SeqCst);
-                    break;
-                }
-            }
-        });
+            }))
+        };
 
         Ok(Self {
             ws_tx,
@@ -1073,7 +1079,7 @@ impl CdpClient {
             raw_tx,
             pong_tx,
             reader_handle: Mutex::new(Some(reader_handle)),
-            keepalive_handle: Mutex::new(Some(keepalive_handle)),
+            keepalive_handle: Mutex::new(keepalive_handle),
             private_sessions,
             method_taps,
             detached_sessions,
@@ -1659,6 +1665,36 @@ impl InspectProxyHandle {
     pub fn subscribe_raw(&self) -> broadcast::Receiver<RawCdpMessage> {
         self.raw_tx.subscribe()
     }
+}
+
+impl Drop for CdpClient {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::SeqCst);
+        let _ = self.cancel_tx.send(true);
+        let _ = self.socket.shutdown(Shutdown::Both);
+        if let Some(task) = self.keepalive_handle.get_mut().take() {
+            task.abort();
+        }
+        if let Some(task) = self.reader_handle.get_mut().take() {
+            task.abort();
+        }
+    }
+}
+
+/// Whether the WebSocket URI targets a loopback host (`127.0.0.1`, `::1`,
+/// `localhost`, or any loopback IP). Loopback CDP sockets sit directly between
+/// the daemon and local browser with no proxy in between, so periodic 30s
+/// WebSocket Ping frames are unnecessary.
+fn is_loopback_ws_uri(uri: &tokio_tungstenite::tungstenite::http::Uri) -> bool {
+    let Some(host) = uri.host() else {
+        return false;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Enable TCP SO_KEEPALIVE on the underlying socket of a WebSocket connection.
@@ -4196,6 +4232,55 @@ mod tests {
         assert!(!client.is_screenshot_gate_active());
 
         drop(client);
+        server.abort();
+    }
+
+    #[test]
+    fn test_is_loopback_ws_uri() {
+        use tokio_tungstenite::tungstenite::http::Uri;
+
+        for loopback in [
+            "ws://127.0.0.1:9222/devtools/browser/1",
+            "ws://127.0.0.2:9222/devtools/browser/1",
+            "ws://[::1]:9222/devtools/browser/1",
+            "ws://localhost:9222/devtools/browser/1",
+            "wss://LOCALHOST:9222/devtools/browser/1",
+        ] {
+            let uri: Uri = loopback.parse().unwrap();
+            assert!(is_loopback_ws_uri(&uri), "expected loopback for {loopback}");
+        }
+
+        for remote in [
+            "wss://connect.browserbase.com/devtools/browser/1",
+            "ws://10.0.0.5:9222/devtools/browser/1",
+            "ws://192.168.1.10:9222/devtools/browser/1",
+            "ws://[2001:db8::1]:9222/devtools/browser/1",
+        ] {
+            let uri: Uri = remote.parse().unwrap();
+            assert!(!is_loopback_ws_uri(&uri), "expected remote for {remote}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_loopback_cdp_connection_skips_keepalive_task() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                    while let Some(Ok(_)) = ws.next().await {}
+                }
+            }
+        });
+
+        let client = CdpClient::connect(&format!("ws://127.0.0.1:{port}"))
+            .await
+            .unwrap();
+        assert!(
+            client.keepalive_handle.lock().await.is_none(),
+            "loopback CDP connections must not spawn the 30s ping keepalive task"
+        );
+        client.close().await;
         server.abort();
     }
 }

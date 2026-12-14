@@ -7,8 +7,13 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::connection::get_socket_dir;
+
+/// Age threshold for pruning orphaned `.lock` and `.target` sidecar files when
+/// no matching `.pid`/`.sock`/`.port` exists.
+pub const ORPHAN_SIDECAR_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// A file stored in the socket directory as `<session>.<extension>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +128,121 @@ pub fn remove_daemon_files(dir: &Path, session: &str) {
     }
 }
 
+/// Remove ephemeral session sidecars (`.target`, `.attach`) after an explicit
+/// `close` or idle shutdown ends the session. Kept separate from
+/// [`remove_daemon_files`] so daemon restarts/upgrades preserve them.
+pub fn remove_closed_session_files(dir: &Path, session: &str) {
+    for file in [SessionFile::Target, SessionFile::Attach] {
+        let _ = fs::remove_file(file.path_in(dir, session));
+    }
+}
+
+fn has_active_daemon_marker(dir: &Path, session: &str) -> bool {
+    SessionFile::Pid.path_in(dir, session).exists()
+        || SessionFile::Socket.path_in(dir, session).exists()
+        || SessionFile::Port.path_in(dir, session).exists()
+}
+
+fn open_existing_no_follow_rw(path: &Path) -> Option<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    Some(file)
+}
+
+/// Prune orphaned `<session>.lock` and `<session>.target` files in `dir` that
+/// are older than `max_age`, have no matching `.pid`/`.sock`/`.port`, and pass
+/// a non-blocking exclusive `flock` (`File::try_lock`) so an active or starting
+/// session is never disturbed.
+pub fn prune_orphaned_sidecars(dir: &Path, max_age: Duration) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+
+    let mut lock_sessions: Vec<(String, PathBuf)> = Vec::new();
+    let mut target_sessions: Vec<(String, PathBuf)> = Vec::new();
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let (session, is_lock) = if let Some(s) = name_str.strip_suffix(".lock") {
+            (s, true)
+        } else if let Some(s) = name_str.strip_suffix(".target") {
+            (s, false)
+        } else {
+            continue;
+        };
+        if session.is_empty() {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        let Ok(age) = modified.elapsed() else {
+            continue;
+        };
+        if age < max_age {
+            continue;
+        }
+        if has_active_daemon_marker(dir, session) {
+            continue;
+        }
+        if is_lock {
+            lock_sessions.push((session.to_string(), path));
+        } else {
+            target_sessions.push((session.to_string(), path));
+        }
+    }
+
+    // Prune orphaned `.target` files first while their companion `.lock` (if
+    // any) can still be try-locked to prevent racing with a starting daemon.
+    for (session, target_path) in target_sessions {
+        let lock_path = SessionFile::Lock.path_in(dir, &session);
+        let _lock_guard = if lock_path.exists() {
+            let Some(lock_file) = open_existing_no_follow_rw(&lock_path) else {
+                continue;
+            };
+            if lock_file.try_lock().is_err() {
+                continue;
+            }
+            Some(lock_file)
+        } else {
+            None
+        };
+        if !has_active_daemon_marker(dir, &session) {
+            let _ = fs::remove_file(&target_path);
+        }
+    }
+
+    for (session, lock_path) in lock_sessions {
+        let Some(lock_file) = open_existing_no_follow_rw(&lock_path) else {
+            continue;
+        };
+        if lock_file.try_lock().is_err() {
+            continue;
+        }
+        if !has_active_daemon_marker(dir, &session) {
+            let _ = fs::remove_file(&lock_path);
+        }
+    }
+}
+
 /// Whether `<session>.pid` in `dir` holds `pid`.
 pub fn owns_session(dir: &Path, session: &str, pid: u32) -> bool {
     fs::read_to_string(SessionFile::Pid.path_in(dir, session))
@@ -207,5 +327,90 @@ mod tests {
     fn test_owns_session_false_without_pid_file() {
         let dir = tempfile::tempdir().unwrap();
         assert!(!owns_session(dir.path(), "s", 4242));
+    }
+
+    #[test]
+    fn test_remove_closed_session_files_removes_target_and_attach_only() {
+        let dir = tempfile::tempdir().unwrap();
+        write_all_files(dir.path(), "s");
+        write_all_files(dir.path(), "other");
+
+        remove_closed_session_files(dir.path(), "s");
+
+        assert!(!SessionFile::Target.path_in(dir.path(), "s").exists());
+        assert!(!SessionFile::Attach.path_in(dir.path(), "s").exists());
+        assert!(SessionFile::Lock.path_in(dir.path(), "s").exists());
+        assert!(SessionFile::Settings.path_in(dir.path(), "s").exists());
+        assert!(SessionFile::Target.path_in(dir.path(), "other").exists());
+        assert!(SessionFile::Attach.path_in(dir.path(), "other").exists());
+    }
+
+    fn backdate_file(path: &Path, age: Duration) {
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        let target_time = std::time::SystemTime::now() - age;
+        file.set_modified(target_time).unwrap();
+    }
+
+    #[test]
+    fn test_prune_orphaned_sidecars_respects_age_markers_and_flock() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_age = ORPHAN_SIDECAR_MAX_AGE + Duration::from_secs(3600);
+
+        // 1. Old orphan with no .pid/.sock and unlocked -> pruned.
+        let orphan_lock = SessionFile::Lock.path_in(dir.path(), "orphan");
+        let orphan_target = SessionFile::Target.path_in(dir.path(), "orphan");
+        fs::write(&orphan_lock, "").unwrap();
+        fs::write(&orphan_target, "{}").unwrap();
+        backdate_file(&orphan_lock, old_age);
+        backdate_file(&orphan_target, old_age);
+
+        // 2. Fresh orphan (< 24h) -> kept.
+        let fresh_lock = SessionFile::Lock.path_in(dir.path(), "fresh");
+        let fresh_target = SessionFile::Target.path_in(dir.path(), "fresh");
+        fs::write(&fresh_lock, "").unwrap();
+        fs::write(&fresh_target, "{}").unwrap();
+
+        // 3. Old session with live .pid marker -> kept.
+        let active_lock = SessionFile::Lock.path_in(dir.path(), "active");
+        let active_target = SessionFile::Target.path_in(dir.path(), "active");
+        let active_pid = SessionFile::Pid.path_in(dir.path(), "active");
+        fs::write(&active_lock, "").unwrap();
+        fs::write(&active_target, "{}").unwrap();
+        fs::write(&active_pid, "12345").unwrap();
+        backdate_file(&active_lock, old_age);
+        backdate_file(&active_target, old_age);
+
+        // 4. Old orphan whose .lock is actively held via flock -> both .lock and .target kept.
+        let held_lock = SessionFile::Lock.path_in(dir.path(), "held");
+        let held_target = SessionFile::Target.path_in(dir.path(), "held");
+        fs::write(&held_lock, "").unwrap();
+        fs::write(&held_target, "{}").unwrap();
+        backdate_file(&held_lock, old_age);
+        backdate_file(&held_target, old_age);
+        let held_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&held_lock)
+            .unwrap();
+        held_file.lock().unwrap();
+
+        prune_orphaned_sidecars(dir.path(), ORPHAN_SIDECAR_MAX_AGE);
+
+        assert!(!orphan_lock.exists(), "old orphan .lock must be pruned");
+        assert!(!orphan_target.exists(), "old orphan .target must be pruned");
+        assert!(fresh_lock.exists(), "fresh .lock must be kept");
+        assert!(fresh_target.exists(), "fresh .target must be kept");
+        assert!(active_lock.exists(), "active session .lock must be kept");
+        assert!(
+            active_target.exists(),
+            "active session .target must be kept"
+        );
+        assert!(held_lock.exists(), "locked .lock must not be pruned");
+        assert!(
+            held_target.exists(),
+            "target paired with locked .lock must not be pruned"
+        );
+
+        drop(held_file);
     }
 }

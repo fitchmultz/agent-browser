@@ -21,7 +21,7 @@ pub const DEFAULT_TIMEOUT_MS: u64 = 25_000;
 /// iOS WebDriver sessions) or a user-attached browser because those may be in
 /// direct human use that the daemon cannot observe. Provider-owned CDP
 /// browsers remain eligible for cleanup.
-pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 60 * 60 * 1000;
+pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 15 * 60 * 1000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IdleTimeout {

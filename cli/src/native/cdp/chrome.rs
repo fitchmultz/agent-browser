@@ -619,7 +619,6 @@ fn build_chrome_args(options: &LaunchOptions) -> Result<ChromeArgs, String> {
         "--no-default-browser-check".to_string(),
         "--disable-background-networking".to_string(),
         "--disable-backgrounding-occluded-windows".to_string(),
-        "--disable-renderer-backgrounding".to_string(),
         "--disable-component-update".to_string(),
         "--disable-default-apps".to_string(),
         "--disable-hang-monitor".to_string(),
@@ -663,6 +662,9 @@ fn build_chrome_args(options: &LaunchOptions) -> Result<ChromeArgs, String> {
     // injected in headless mode).  Skip --headless when extensions are loaded.
     if effectively_headless {
         args.push("--headless=new".to_string());
+        // Headless sessions never output audio; muting prevents Chrome from
+        // spawning an idle AudioService utility process (~50 MB RSS).
+        args.push("--mute-audio".to_string());
         // Linux paints native scrollbars into viewport screenshots unless
         // Chrome is launched with this flag. `--hide-scrollbars` is
         // presence-based, so agent-browser exposes --hide-scrollbars false
@@ -2973,6 +2975,11 @@ exec sleep 60
         };
         let result = build_chrome_args(&opts).unwrap();
         assert!(result.args.iter().any(|a| a == "--headless=new"));
+        assert!(result.args.iter().any(|a| a == "--mute-audio"));
+        assert!(!result
+            .args
+            .iter()
+            .any(|a| a == "--disable-renderer-backgrounding"));
         assert!(result.args.iter().any(|a| a == "--hide-scrollbars"));
         assert!(result
             .args
@@ -2994,6 +3001,11 @@ exec sleep 60
         };
         let result = build_chrome_args(&opts).unwrap();
         assert!(!result.args.iter().any(|a| a.contains("--headless")));
+        assert!(!result.args.iter().any(|a| a == "--mute-audio"));
+        assert!(!result
+            .args
+            .iter()
+            .any(|a| a == "--disable-renderer-backgrounding"));
         assert!(!result.args.iter().any(|a| a == "--hide-scrollbars"));
         assert!(!result
             .args

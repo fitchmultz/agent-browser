@@ -290,6 +290,14 @@
       {
         "from": "Comma-separated allowed domain patterns (e.g., example.com,*.example.com). Requires",
         "to": "Comma-separated allowed domain patterns (e.g., example.com,*.example.com). An empty value is rejected; unset the variable to run unrestricted. Requires"
+      },
+      {
+        "from": "<td><code>3600000</code> (1 hour)</td>",
+        "to": "<td><code>900000</code> (15 minutes)</td>"
+      },
+      {
+        "from": "3600000 (1 hour)",
+        "to": "900000 (15 minutes)"
       }
     ],
     "/plugins": [

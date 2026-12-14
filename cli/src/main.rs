@@ -1603,7 +1603,7 @@ fn main() {
             exit(1);
         }
         tls::configure_process_from_env();
-        let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
+        let rt = build_daemon_runtime();
         rt.block_on(native::daemon::run_daemon(&session));
         return;
     }
@@ -1614,7 +1614,7 @@ fn main() {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(4848);
-        let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
+        let rt = build_daemon_runtime();
         rt.block_on(native::stream::run_dashboard_server(port));
         return;
     }
@@ -2503,6 +2503,21 @@ fn batch_parse_error_result(
     result["success"] = json!(false);
     result["error"] = json!(batch_error_text(&error.format()));
     result
+}
+
+/// Bounded Tokio runtime for long-lived daemon and dashboard processes.
+/// Avoids spawning one worker thread per CPU core (16-20+ on Apple Silicon)
+/// when each daemon only services a handful of local IPC/CDP tasks.
+const DAEMON_WORKER_THREADS: usize = 2;
+const DAEMON_MAX_BLOCKING_THREADS: usize = 4;
+
+fn build_daemon_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(DAEMON_WORKER_THREADS)
+        .max_blocking_threads(DAEMON_MAX_BLOCKING_THREADS)
+        .enable_all()
+        .build()
+        .expect("Failed to create tokio runtime")
 }
 
 #[cfg(test)]
@@ -4001,5 +4016,11 @@ mod tests {
         assert_eq!(prompt.action, "plugin:stealth:launch.mutate");
         assert_eq!(prompt.description, "plugin:stealth:launch.mutate");
         assert_eq!(prompt.confirmation_id, "original-command");
+    }
+
+    #[test]
+    fn test_build_daemon_runtime_caps_worker_threads() {
+        let rt = build_daemon_runtime();
+        assert_eq!(rt.metrics().num_workers(), DAEMON_WORKER_THREADS);
     }
 }

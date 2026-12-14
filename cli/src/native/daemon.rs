@@ -5,6 +5,7 @@ use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,9 +22,45 @@ use super::cdp::client::CdpClient;
 use super::state;
 use super::stream::{IdleActivity, StreamServer};
 use crate::connection::INTERNAL_DAEMON_SHUTDOWN_ACTION;
-use crate::session_files::{owns_session, remove_daemon_files, SessionFile};
+use crate::session_files::{
+    owns_session, prune_orphaned_sidecars, remove_closed_session_files, remove_daemon_files,
+    SessionFile, ORPHAN_SIDECAR_MAX_AGE,
+};
 use crate::session_settings::{FsStore, Running, SecurityView, Store, DEFAULT_IDLE_TIMEOUT_MS};
 use crate::validation::{is_valid_session_name, session_name_error};
+
+/// Whether the daemon should start the stream server eagerly at boot.
+/// Returns `Some(preferred_port)` when `AGENT_BROWSER_STREAM_PORT` is set or
+/// a live dashboard server (`dashboard.pid`) is already running in `socket_dir`.
+/// Otherwise the stream server stays off until `stream enable` is requested,
+/// avoiding an idle TCP listener, two background tasks, and unconditional
+/// network request tracking for ordinary CLI sessions.
+fn startup_stream_port(socket_dir: &std::path::Path, env_port: Option<&str>) -> Option<u16> {
+    if let Some(raw) = env_port {
+        if let Ok(port) = raw.trim().parse::<u16>() {
+            return Some(port);
+        }
+    }
+    let dashboard_pid_path = socket_dir.join("dashboard.pid");
+    let pid = fs::read_to_string(dashboard_pid_path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())?;
+    if crate::connection::is_pid_alive(pid) {
+        Some(0)
+    } else {
+        None
+    }
+}
+
+/// Why the daemon socket loop exited, controlling which per-session files are
+/// cleaned up after browser teardown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DaemonExitReason {
+    /// Explicit `close` or idle shutdown ended the session permanently.
+    SessionEnded,
+    /// Restart (`__daemon_shutdown`) or signal: preserve `.target`/`.attach`.
+    RestartOrSignal,
+}
 
 /// What the daemon starts a session with: its settings and where the security
 /// part of them is kept.
@@ -148,27 +185,26 @@ pub async fn run_daemon(session: &str) {
     let mut stream_client: Option<Arc<RwLock<Option<Arc<CdpClient>>>>> = None;
     let mut stream_server_instance: Option<Arc<StreamServer>> = None;
     let idle_activity = Arc::new(IdleActivity::new());
-    let preferred_port = env::var("AGENT_BROWSER_STREAM_PORT")
-        .ok()
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    match StreamServer::start_without_client(
-        preferred_port,
-        session.to_string(),
-        true,
-        idle_activity.clone(),
-    )
-    .await
-    {
-        Ok((stream_server, client_slot)) => {
-            stream_client = Some(client_slot.clone());
-            if let Err(e) = fs::write(&stream_path, stream_server.port().to_string()) {
-                let _ = writeln!(std::io::stderr(), "Failed to write .stream file: {}", e);
+    let env_stream_port = env::var("AGENT_BROWSER_STREAM_PORT").ok();
+    if let Some(preferred_port) = startup_stream_port(&socket_dir, env_stream_port.as_deref()) {
+        match StreamServer::start_without_client(
+            preferred_port,
+            session.to_string(),
+            true,
+            idle_activity.clone(),
+        )
+        .await
+        {
+            Ok((stream_server, client_slot)) => {
+                stream_client = Some(client_slot.clone());
+                if let Err(e) = fs::write(&stream_path, stream_server.port().to_string()) {
+                    let _ = writeln!(std::io::stderr(), "Failed to write .stream file: {}", e);
+                }
+                stream_server_instance = Some(Arc::new(stream_server));
             }
-            stream_server_instance = Some(Arc::new(stream_server));
-        }
-        Err(e) => {
-            let _ = writeln!(std::io::stderr(), "Stream server failed to start: {}", e);
+            Err(e) => {
+                let _ = writeln!(std::io::stderr(), "Stream server failed to start: {}", e);
+            }
         }
     }
 
@@ -188,8 +224,12 @@ pub async fn run_daemon(session: &str) {
     // Leave the files alone if a replacement daemon for this session has
     // already taken over.
     if owns_session(&socket_dir, session, process::id()) {
+        if matches!(result, Ok(DaemonExitReason::SessionEnded)) {
+            remove_closed_session_files(&socket_dir, session);
+        }
         remove_daemon_files(&socket_dir, session);
     }
+    prune_orphaned_sidecars(&socket_dir, ORPHAN_SIDECAR_MAX_AGE);
 
     if let Err(e) = result {
         let _ = writeln!(std::io::stderr(), "Daemon error: {}", e);
@@ -305,7 +345,7 @@ async fn run_socket_server(
     idle_activity: Arc<IdleActivity>,
     autosave_interval_ms: u64,
     startup: Startup,
-) -> Result<(), String> {
+) -> Result<DaemonExitReason, String> {
     // Auto-shutdown the daemon after this many ms of inactivity (no commands
     // or dashboard input received). Applies a default when
     // AGENT_BROWSER_IDLE_TIMEOUT_MS is unset; an explicit 0 disables idle
@@ -342,6 +382,7 @@ async fn run_socket_server(
     // leave Chrome processes orphaned (issue #1113).
     let close = Arc::new(CloseHandshake::default());
     let mut closed_by_command = false;
+    let mut exit_reason = DaemonExitReason::RestartOrSignal;
 
     let idle_sleep = idle_timeout_ms.map(|ms| tokio::time::sleep(Duration::from_millis(ms)));
     let mut idle_sleep_pin = idle_sleep.map(Box::pin);
@@ -415,6 +456,7 @@ async fn run_socket_server(
                 }
                 let _ = auto_save_restore_state(&mut s).await;
                 let _ = close_all_browser_backends(&mut s).await;
+                exit_reason = DaemonExitReason::SessionEnded;
                 break;
             }
             _ = idle_activity.notified() => {
@@ -426,6 +468,9 @@ async fn run_socket_server(
                 // handle_close(). Break to run cleanup and exit gracefully
                 // so destructors fire.
                 closed_by_command = true;
+                if close.explicit_close.load(Ordering::Acquire) {
+                    exit_reason = DaemonExitReason::SessionEnded;
+                }
                 break;
             }
             _ = shutdown_signal() => {
@@ -447,7 +492,7 @@ async fn run_socket_server(
         close.finish(listener).await;
     }
 
-    Ok(())
+    Ok(exit_reason)
 }
 
 #[cfg(windows)]
@@ -459,7 +504,7 @@ async fn run_socket_server(
     idle_activity: Arc<IdleActivity>,
     autosave_interval_ms: u64,
     startup: Startup,
-) -> Result<(), String> {
+) -> Result<DaemonExitReason, String> {
     // Auto-shutdown the daemon after this many ms of inactivity (no commands
     // or dashboard input received). Applies a default when
     // AGENT_BROWSER_IDLE_TIMEOUT_MS is unset; an explicit 0 disables idle
@@ -496,6 +541,7 @@ async fn run_socket_server(
 
     let close = Arc::new(CloseHandshake::default());
     let mut closed_by_command = false;
+    let mut exit_reason = DaemonExitReason::RestartOrSignal;
 
     let idle_sleep = idle_timeout_ms.map(|ms| tokio::time::sleep(Duration::from_millis(ms)));
     let mut idle_sleep_pin = idle_sleep.map(Box::pin);
@@ -563,6 +609,7 @@ async fn run_socket_server(
                 }
                 let _ = auto_save_restore_state(&mut s).await;
                 let _ = close_all_browser_backends(&mut s).await;
+                exit_reason = DaemonExitReason::SessionEnded;
                 break;
             }
             _ = idle_activity.notified() => {
@@ -571,6 +618,9 @@ async fn run_socket_server(
             }
             _ = close.requested.notified() => {
                 closed_by_command = true;
+                if close.explicit_close.load(Ordering::Acquire) {
+                    exit_reason = DaemonExitReason::SessionEnded;
+                }
                 break;
             }
             _ = shutdown_signal() => {
@@ -592,7 +642,7 @@ async fn run_socket_server(
         close.finish(listener).await;
     }
 
-    Ok(())
+    Ok(exit_reason)
 }
 
 type IdleLock = std::pin::Pin<
@@ -677,6 +727,10 @@ struct CloseHandshake {
     requested: Notify,
     listener_closed: Notify,
     replied: Notify,
+    /// Set when the closing command was an explicit user `close` (rather than
+    /// an internal daemon restart/upgrade), so ephemeral sidecars can be
+    /// removed after browser teardown.
+    explicit_close: AtomicBool,
 }
 
 impl CloseHandshake {
@@ -747,6 +801,9 @@ async fn handle_connection<S>(
 
                 let closing = close_completed_response(&action, &response);
                 if closing {
+                    if action != INTERNAL_DAEMON_SHUTDOWN_ACTION {
+                        close.explicit_close.store(true, Ordering::Release);
+                    }
                     close.requested.notify_one();
                     close.listener_closed.notified().await;
                 }
@@ -1198,10 +1255,15 @@ mod tests {
                 state.try_lock().is_err(),
                 "autosave should have started at {due:?}"
             );
+            // Real loopback TCP I/O to the fake BiDi server cannot run under
+            // Tokio's paused auto-advance without racing the 30s BiDi command
+            // timeout; resume wall time only while the RPC completes.
+            tokio::time::resume();
             let guard = tokio::select! {
                 _ = &mut worker => panic!("maintenance worker stopped"),
                 guard = state.lock() => guard,
             };
+            tokio::time::pause();
             last_attempt = Some(due);
             assert_eq!(guard.last_autosave_attempt, last_attempt);
             assert_eq!(guard.restore_save_status, "error");
@@ -1355,5 +1417,26 @@ mod tests {
             Ok(Some(_)) => {} // expected: detected the crash
             other => panic!("expected Ok(Some(_)) after kill, got {:?}.", other),
         }
+    }
+
+    #[test]
+    fn test_startup_stream_port_is_lazy_unless_env_or_live_dashboard() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Neither AGENT_BROWSER_STREAM_PORT nor dashboard.pid -> lazy (None).
+        assert_eq!(startup_stream_port(dir.path(), None), None);
+        assert_eq!(startup_stream_port(dir.path(), Some("not-a-port")), None);
+
+        // Explicit AGENT_BROWSER_STREAM_PORT starts eagerly with requested port.
+        assert_eq!(startup_stream_port(dir.path(), Some("0")), Some(0));
+        assert_eq!(startup_stream_port(dir.path(), Some("9223")), Some(9223));
+
+        // Dead dashboard.pid does not force eager stream startup.
+        fs::write(dir.path().join("dashboard.pid"), "99999999").unwrap();
+        assert_eq!(startup_stream_port(dir.path(), None), None);
+
+        // Live dashboard.pid (current test process) enables stream startup.
+        fs::write(dir.path().join("dashboard.pid"), process::id().to_string()).unwrap();
+        assert_eq!(startup_stream_port(dir.path(), None), Some(0));
     }
 }

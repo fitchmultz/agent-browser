@@ -20,13 +20,18 @@ struct Daemon {
 
 impl Daemon {
     fn start() -> Self {
+        Self::start_with_idle("0")
+    }
+
+    fn start_with_idle(idle_timeout_ms: &str) -> Self {
         // Keep the path short: Unix socket paths are limited to ~104 bytes.
         let dir = Builder::new().prefix("ab-sf").tempdir_in("/tmp").unwrap();
         let child = Command::new(BIN)
             .env("AGENT_BROWSER_DAEMON", "1")
             .env("AGENT_BROWSER_SESSION", SESSION)
             .env("AGENT_BROWSER_SOCKET_DIR", dir.path())
-            .env("AGENT_BROWSER_IDLE_TIMEOUT_MS", "0")
+            .env("AGENT_BROWSER_IDLE_TIMEOUT_MS", idle_timeout_ms)
+            .env_remove("AGENT_BROWSER_STREAM_PORT")
             .env_remove("AGENT_BROWSER_CDP")
             .env_remove("AGENT_BROWSER_AUTO_CONNECT")
             .env_remove("AGENT_BROWSER_PROVIDER")
@@ -148,4 +153,64 @@ fn test_daemon_refuses_connections_once_close_replied() {
         "socket still accepted a connection after the close reply"
     );
     d.wait_for_exit();
+}
+
+#[test]
+fn test_explicit_close_removes_target_and_attach_and_starts_without_stream() {
+    let mut d = Daemon::start();
+    assert!(
+        !d.path("stream").exists(),
+        "stream server should stay lazy without AGENT_BROWSER_STREAM_PORT or dashboard"
+    );
+    fs::write(
+        d.path("target"),
+        r#"{"targetId":"T1","url":"https://example.com","pinned":false}"#,
+    )
+    .unwrap();
+    fs::write(d.path("attach"), r#"{"via":"cdp"}"#).unwrap();
+
+    let mut stream = UnixStream::connect(d.path("sock")).unwrap();
+    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    stream
+        .write_all(b"{\"id\":\"c\",\"action\":\"close\"}\n")
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).unwrap();
+    assert!(line.contains("\"closed\":true"), "unexpected reply: {line}");
+    d.wait_for_exit();
+
+    assert!(
+        !d.path("target").exists(),
+        "explicit close should remove .target"
+    );
+    assert!(
+        !d.path("attach").exists(),
+        "explicit close should remove .attach"
+    );
+    assert!(!d.path("sock").exists());
+    assert!(!d.path("pid").exists());
+}
+
+#[test]
+fn test_idle_shutdown_removes_target_and_attach() {
+    let mut d = Daemon::start_with_idle("200");
+    fs::write(
+        d.path("target"),
+        r#"{"targetId":"T1","url":"https://example.com","pinned":false}"#,
+    )
+    .unwrap();
+    fs::write(d.path("attach"), r#"{"via":"cdp"}"#).unwrap();
+
+    d.wait_for_exit();
+
+    assert!(
+        !d.path("target").exists(),
+        "idle shutdown should remove .target"
+    );
+    assert!(
+        !d.path("attach").exists(),
+        "idle shutdown should remove .attach"
+    );
+    assert!(!d.path("sock").exists());
+    assert!(!d.path("pid").exists());
 }
