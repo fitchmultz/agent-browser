@@ -57,10 +57,11 @@ fn dir_access(path: &Path) -> bool {
     // `access(2)` answers for the real UID and GID, but creating a file uses
     // the effective IDs, so a set-uid or set-gid process would get the wrong
     // answer. `faccessat` with `AT_EACCESS` answers for the effective IDs.
-    // The newlib targets in libc expose neither `faccessat` nor `AT_EACCESS`,
-    // and they cannot run multi-user credentials anyway, so they keep the
-    // real-ID call.
+    // Android bionic and the newlib targets in libc do not expose `AT_EACCESS`
+    // (and run single-UID credentials without setuid escalation), so they keep
+    // the real-ID `access` check.
     #[cfg(any(
+        target_os = "android",
         target_os = "none",
         target_os = "horizon",
         target_os = "espidf",
@@ -70,6 +71,7 @@ fn dir_access(path: &Path) -> bool {
     return unsafe { libc::access(c_path.as_ptr(), libc::W_OK | libc::X_OK) == 0 };
 
     #[cfg(not(any(
+        target_os = "android",
         target_os = "none",
         target_os = "horizon",
         target_os = "espidf",
