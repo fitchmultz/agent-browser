@@ -415,7 +415,7 @@ fn authority_is_safe(authority: &str) -> bool {
 /// so a locally launched browser keeps working with a proxy in the
 /// environment. A trailing DNS root dot and an IPv4-mapped IPv6 literal name
 /// the same loopback address, so both are canonicalized first.
-fn is_loopback(host: &str) -> bool {
+pub(super) fn is_loopback(host: &str) -> bool {
     let lower = host.trim_end_matches('.').to_ascii_lowercase();
     if lower == "localhost" || lower.ends_with(".localhost") {
         return true;

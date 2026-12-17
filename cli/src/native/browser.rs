@@ -879,6 +879,21 @@ impl std::fmt::Debug for PreparedCdp {
     }
 }
 
+/// Bounded default buffer sizes for `Network.enable`. Without explicit caps,
+/// Chromium defaults to 100 MiB per tab to retain response bodies; HAR
+/// recording raises these on demand when `network har start` runs.
+pub(crate) const DEFAULT_NETWORK_MAX_TOTAL_BUFFER_SIZE: u64 = 1_048_576; // 1 MiB
+pub(crate) const DEFAULT_NETWORK_MAX_RESOURCE_BUFFER_SIZE: u64 = 262_144; // 256 KiB
+pub(crate) const DEFAULT_NETWORK_MAX_POST_DATA_SIZE: u64 = 65_536; // 64 KiB
+
+pub(crate) fn bounded_network_enable_params() -> Value {
+    json!({
+        "maxTotalBufferSize": DEFAULT_NETWORK_MAX_TOTAL_BUFFER_SIZE,
+        "maxResourceBufferSize": DEFAULT_NETWORK_MAX_RESOURCE_BUFFER_SIZE,
+        "maxPostDataSize": DEFAULT_NETWORK_MAX_POST_DATA_SIZE,
+    })
+}
+
 pub struct BrowserManager {
     pub client: Arc<CdpClient>,
     /// Keep CDP tab creation and selection from taking desktop focus.
@@ -1665,7 +1680,11 @@ impl BrowserManager {
             .send_command_no_params("Runtime.enable", Some(session_id))
             .await?;
         self.client
-            .send_command_no_params("Network.enable", Some(session_id))
+            .send_command(
+                "Network.enable",
+                Some(bounded_network_enable_params()),
+                Some(session_id),
+            )
             .await?;
         let _ = webmcp::probe_page(
             self.client.as_ref(),
@@ -2049,7 +2068,11 @@ impl BrowserManager {
             .send_command_no_params("Runtime.runIfWaitingForDebugger", None)
             .await;
         self.client
-            .send_command_no_params("Network.enable", None)
+            .send_command(
+                "Network.enable",
+                Some(bounded_network_enable_params()),
+                None,
+            )
             .await?;
         let _ = webmcp::probe_page(self.client.as_ref(), None, false, webmcp::probe_window())
             .await
@@ -9416,5 +9439,22 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[test]
+    fn test_bounded_network_enable_params_caps_chromium_buffers() {
+        let params = bounded_network_enable_params();
+        assert_eq!(
+            params["maxTotalBufferSize"],
+            json!(DEFAULT_NETWORK_MAX_TOTAL_BUFFER_SIZE)
+        );
+        assert_eq!(
+            params["maxResourceBufferSize"],
+            json!(DEFAULT_NETWORK_MAX_RESOURCE_BUFFER_SIZE)
+        );
+        assert_eq!(
+            params["maxPostDataSize"],
+            json!(DEFAULT_NETWORK_MAX_POST_DATA_SIZE)
+        );
     }
 }
