@@ -394,6 +394,14 @@
       {
         "from": "No-navigation mode requires an existing active top-level HTTP(S) page. It compares the page origin with the effective credential URL by scheme, host, and effective port before either credential is filled, and rechecks before each credential-bearing fill. Paths, queries, and fragments may differ. The flag suppresses only the initial navigation; selector waits, fills, the submit click, and submit-triggered navigation remain enabled. A command-level --url takes precedence over profile or provider URL metadata and becomes the origin constraint.",
         "to": "auth login checks the origin in both modes. Default navigation compares the loaded page origin with the effective credential URL by scheme, host, and effective port before either credential is filled, and --no-navigate applies the same check to the existing active top-level HTTP(S) page. Both recheck the origin before each credential-bearing fill. Paths, queries, and fragments may differ. --no-navigate suppresses only the initial navigation; selector waits, fills, the submit click, and submit-triggered navigation remain enabled. A command-level --url takes precedence over profile or provider URL metadata and becomes the origin constraint."
+      },
+      {
+        "from": "both Unix (`chmod 600`/`700`) and Windows (`icacls` restricted to the current user)",
+        "to": "Apple Silicon macOS and Linux (`chmod 600`/`700`)"
+      },
+      {
+        "from": "both Unix (chmod 600/700) and Windows (icacls restricted to the current user)",
+        "to": "Apple Silicon macOS and Linux (chmod 600/700)"
       }
     ],
     "/init-scripts": [
@@ -508,6 +516,18 @@
       {
         "from": "/Applications/Google Chrome.app, /Applications/Google Chrome Canary.app, /Applications/Chromium.app, /Applications/Brave Browser.app, Puppeteer cache (~/.cache/puppeteer/chrome/ or PUPPETEER_CACHE_DIR), Chrome for Testing cache",
         "to": "/Applications/Google Chrome.app, /Applications/Google Chrome Canary.app, /Applications/Chromium.app, /Applications/Brave Browser.app, the same apps in ~/Applications, Puppeteer cache (~/.cache/puppeteer/chrome/ or PUPPETEER_CACHE_DIR), Playwright cache (~/.cache/ms-playwright or PLAYWRIGHT_BROWSERS_PATH)"
+      },
+      {
+        "from": "    <tr>\n      <td>Windows</td>\n      <td>\n        <code>%LOCALAPPDATA%\\Google\\Chrome\\Application\\chrome.exe</code>,\n        <code>C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe</code>,\n        <code>C:\\Program Files (x86)\\...\\chrome.exe</code>\n      </td>\n    </tr>",
+        "to": ""
+      },
+      {
+        "from": "%LOCALAPPDATA%\\Google\\Chrome\\Application\\chrome.exe, C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe, C:\\Program Files (x86)...\\chrome.exe",
+        "to": ""
+      },
+      {
+        "from": "Windows",
+        "to": ""
       }
     ],
     "/engines/obscura": [
@@ -582,6 +602,18 @@
       {
         "from": "Session and restore names must contain only alphanumeric characters, hyphens, and underscores. Use agent-browser session id to generate a valid key:",
         "to": "Session and restore names accept Unicode letters and numbers, hyphens, and underscores only. For example, café-東京_7 is valid, while my session is rejected because it contains a space.\n\nUse agent-browser session id to generate a valid key:"
+      },
+      {
+        "from": "    <tr><td>Windows note</td><td>Close Chrome before using <code>--profile &lt;name&gt;</code> if Chrome is running</td></tr>",
+        "to": ""
+      },
+      {
+        "from": "Close Chrome before using --profile <name> if Chrome is running",
+        "to": ""
+      },
+      {
+        "from": "Windows note",
+        "to": ""
       }
     ],
     "/skills": [
@@ -624,6 +656,46 @@
       {
         "from": "Also available as the AGENT_BROWSER_WEBGPU environment variable or \"webgpu\": true in agent-browser.json.",
         "to": "Also available as the AGENT_BROWSER_WEBGPU environment variable, or as \"webgpu\": true in ~/.agent-browser/config.json or a file loaded with --config."
+      },
+      {
+        "from": "macOS uses the hardware Metal backend and Windows uses D3D — nothing extra to install on either.",
+        "to": "Apple Silicon macOS uses the hardware Metal backend. Nothing extra to install."
+      },
+      {
+        "from": "Windows/Linux",
+        "to": "Linux"
+      },
+      {
+        "from": "macOS/Windows",
+        "to": "Apple Silicon macOS"
+      },
+      {
+        "from": "node:22-bookworm-slim",
+        "to": "node:24.22.3-bookworm-slim"
+      },
+      {
+        "from": "On Windows, the headed session must run in a logged-in desktop session — launching from an ssh/service context is not enough (schedule the launch on the interactive desktop with `schtasks /IT`, then drive the session from anywhere).",
+        "to": ""
+      },
+      {
+        "from": "On Windows, the headed session must run in a logged-in desktop session — launching from an ssh/service context is not enough (schedule the launch on the interactive desktop with schtasks /IT, then drive the session from anywhere).",
+        "to": ""
+      },
+      {
+        "from": "    <tr><td>Windows</td><td>works (hardware D3D)</td><td>headless captures black — use <code>--headed</code> on a logged-in desktop</td></tr>",
+        "to": ""
+      },
+      {
+        "from": "headless captures black — use --headed on a logged-in desktop",
+        "to": ""
+      },
+      {
+        "from": "works (hardware D3D)",
+        "to": ""
+      },
+      {
+        "from": "Windows",
+        "to": ""
       }
     ],
     "/engines/lightpanda": [
@@ -640,6 +712,26 @@
       {
         "from": "pnpm install\npnpm build\npnpm build:native\n./bin/agent-browser install\npnpm link --global",
         "to": "pnpm install\npnpm build:source\npnpm link --global\nagent-browser install"
+      },
+      {
+        "from": "Requires Node.js 24+,",
+        "to": "Requires Node.js 24.22.3+ (24.x) or 26.13.1+,"
+      },
+      {
+        "from": "Headless Chrome runs on a private Windows desktop. This prevents hidden browser windows from leaving visible rectangles on your desktop, including with affected Chrome 150 builds. It applies to bundled and custom Chrome executables and to windows created later in the session. Automation, screenshots, and GPU rendering continue through CDP.",
+        "to": ""
+      },
+      {
+        "from": "Use `--headed` to show Chrome on the interactive desktop. Sessions with extensions also use the interactive desktop. Agent-browser owns the Chrome processes it launches: Windows terminates the entire Chrome tree when its daemon exits or is forcibly killed. Browsers attached with `--cdp` or `--auto-connect` remain externally owned.",
+        "to": ""
+      },
+      {
+        "from": "Use --headed to show Chrome on the interactive desktop. Sessions with extensions also use the interactive desktop. Agent-browser owns the Chrome processes it launches: Windows terminates the entire Chrome tree when its daemon exits or is forcibly killed. Browsers attached with --cdp or --auto-connect remain externally owned.",
+        "to": ""
+      },
+      {
+        "from": "## Windows browser sessions",
+        "to": ""
       }
     ],
     "/dashboard": [
@@ -774,6 +866,22 @@
       {
         "from": "Close command: Shuts down simulator and Appium server",
         "to": "Close command: Deletes the WebDriver session and stops Appium only when agent-browser started it; it does not shut down the simulator"
+      }
+    ],
+    "/": [
+      {
+        "from": "macOS, Linux, Windows with native binaries",
+        "to": "Apple Silicon macOS and Linux with native binaries"
+      },
+      {
+        "from": "macOS (ARM64, x64), Linux (ARM64, x64), and Windows (x64).",
+        "to": "Apple Silicon macOS and Linux (ARM64 and x64)."
+      }
+    ],
+    "/profiler": [
+      {
+        "from": " On Windows it is omitted.",
+        "to": ""
       }
     ]
   },
