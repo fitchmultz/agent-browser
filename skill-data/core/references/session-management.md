@@ -192,6 +192,8 @@ The cap is per socket directory, so namespaces are capped separately, and every 
 
 ## Session Cleanup
 
+`tab close` leaves the session running. An external CDP disconnect stops the daemon but preserves the attachment and pin. Run `close` to release them. A locally launched Chrome normally exits with its daemon, even if the daemon crashes, unless a launch wrapper closed the debugging pipe.
+
 ```bash
 # Close specific session
 agent-browser --session auth close

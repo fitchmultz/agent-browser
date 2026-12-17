@@ -5,6 +5,8 @@ navTitle: "Chrome"
 
 Chrome (and Chromium) is the default browser engine. agent-browser discovers, launches, and manages the Chrome process automatically via the Chrome DevTools Protocol (CDP).
 
+On macOS and Linux, Chrome normally exits when its daemon dies, even if the daemon cannot run cleanup. Chrome watches an idle debugging pipe for the daemon to disconnect. If an executable wrapper closes the required file descriptors, agent-browser retries without the pipe and Chrome can outlive a crash. This does not affect browsers attached with `--cdp` or `--auto-connect`.
+
 ## Binary Discovery
 
 When no `--executable-path` is provided, agent-browser checks the Chrome it downloaded with `agent-browser install` first, then searches the platform locations in this order:

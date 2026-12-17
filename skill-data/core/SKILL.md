@@ -39,9 +39,9 @@ If `open` announces WebMCP tools and one directly matches the authorized task, p
 
 A saved flow (experimental) is a task recorded once that now runs over direct HTTP first, with the page as fallback. It works best on pages that change rarely; a run can fail on a site that changed or answers differently each time. If `open` lists one that matches the task, run it instead of driving the page: `agent-browser flow run <name> --param key=value --where field=value --fields a,b.c --limit 5`. A run tries direct HTTP, then the same request from the page, then a replay of the recorded commands; if every way fails or the response no longer has the recorded shape, the flow is marked unverified, so continue with the UI. To record a task you will repeat, open the session with `--capture flow`, do the task, then run `agent-browser flow save <name> --param key=<value you typed>`. Saved flows keep no cookies or tokens; `references/commands.md` has the rest.
 
-On Android, build from source in Termux and install Termux Chromium on `PATH` instead of downloading Chrome. See [Installation](../../docs/content/docs/installation.mdx#androidtermux).
+On Android, build from source in Termux and install Termux Chromium on `PATH` instead of downloading Chrome. See [Installation](https://github.com/fitchmultz/agent-browser/blob/main/docs/content/docs/installation.mdx#androidtermux).
 
-On macOS and Linux, install once with `npm i -g agent-browser && agent-browser install` (on Linux, `agent-browser install --with-deps` also installs browser libraries). The browser stays running between commands. Run `agent-browser close` when you're done.
+On macOS and Linux, install once with `npm i -g agent-browser && agent-browser install` (on Linux, `agent-browser install --with-deps` also installs browser libraries). The browser stays running between commands. Use `agent-browser tab close` for one tab and `agent-browser close` to end the session. The latter closes a locally launched Chrome but leaves an attached Chrome running.
 
 ### Attach to a running browser
 

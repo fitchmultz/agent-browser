@@ -1125,7 +1125,7 @@ fn tools() -> Vec<Value> {
         tool(
             TOOL_CLOSE,
             "Close browser",
-            "Close the current browser session.",
+            "End the current session. A locally launched Chrome closes; an attached Chrome stays open. Use agent_browser_tab_close to close only one tab.",
             json!({
                 "all": { "type": "boolean", "default": false, "description": "Close all active sessions." }
             }),

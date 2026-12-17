@@ -20,6 +20,8 @@ agent-browser --cdp 9222 snapshot
 
 The session stays attached until `agent-browser close`. Later commands without a connection flag run against the same browser, as if you passed `--cdp` again. If that browser goes away, commands fail instead of launching a local one.
 
+When an external CDP connection drops, the daemon exits but keeps the attachment and tab binding for the next command. `tab close` closes only a tab, even when you confirm it separately. Use `close` to end the session without closing the external browser.
+
 If the debugging port is not open yet, `connect` and `--cdp` wait up to 2 seconds for it before failing.
 
 ## Remote WebSocket URLs

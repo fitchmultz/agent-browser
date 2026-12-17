@@ -4113,7 +4113,8 @@ agent-browser close - Close the browser
 
 Usage: agent-browser close [options]
 
-Closes the browser instance for the current session.
+Ends the current session. A locally launched Chrome closes; a Chrome you
+attached to stays open. Use tab close to close only one tab.
 
 Aliases: quit, exit
 

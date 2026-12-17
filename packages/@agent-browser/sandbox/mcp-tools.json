@@ -515,7 +515,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Close the current browser session.",
+      "description": "End the current session. A locally launched Chrome closes; an attached Chrome stays open. Use agent_browser_tab_close to close only one tab.",
       "inputSchema": {
         "properties": {
           "all": {
