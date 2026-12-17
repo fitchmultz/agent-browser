@@ -4483,25 +4483,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_loopback_cdp_connection_skips_keepalive_task() {
+    async fn loopback_skips_keepalive_and_drop_closes_the_transport() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
-            if let Ok((stream, _)) = listener.accept().await {
-                if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
-                    while let Some(Ok(_)) = ws.next().await {}
-                }
-            }
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (client, mut peer) = tokio::join!(CdpClient::connect(&url), async {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(stream).await.unwrap()
         });
-
-        let client = CdpClient::connect(&format!("ws://127.0.0.1:{port}"))
-            .await
-            .unwrap();
+        let client = client.unwrap();
         assert!(
             client.keepalive_handle.lock().await.is_none(),
             "loopback CDP connections must not spawn the 30s ping keepalive task"
         );
-        client.close().await;
-        server.abort();
+        let inspect = client.inspect_handle();
+        let closed = client.disconnect_signal();
+        drop(client);
+        assert!(*closed.borrow());
+        let mut byte = [0; 1];
+        let count = tokio::time::timeout(Duration::from_secs(1), peer.get_mut().read(&mut byte))
+            .await
+            .expect("dropping the client should shut down the socket even with an inspect handle")
+            .unwrap();
+        assert_eq!(count, 0);
+        drop(inspect);
     }
 }
