@@ -558,10 +558,9 @@ async fn probe_websocket(
 
     match classify_websocket(&mut stream, &endpoint.label()).await? {
         Wire::Cdp => {
-            let client =
-                CdpClient::from_stream(stream, is_loopback_url(&selected)).map_err(|error| {
-                    Failure::retry(format!("CDP probe of {} failed: {error}", endpoint.label()))
-                })?;
+            let client = CdpClient::from_stream(stream).map_err(|error| {
+                Failure::retry(format!("CDP probe of {} failed: {error}", endpoint.label()))
+            })?;
             Ok(Probe::Cdp(PreparedCdp::from_client(
                 client,
                 selected.as_str().to_string(),

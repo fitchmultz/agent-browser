@@ -6777,11 +6777,7 @@ pub(super) async fn setup_auto_attached_session_with_offline(
                     // sees no address space and admits a rebound response. It
                     // has to be on before the first Fetch.enable.
                     client
-                        .send_command(
-                            "Network.enable",
-                            Some(super::browser::bounded_network_enable_params()),
-                            Some(sid),
-                        )
+                        .send_command_no_params("Network.enable", Some(sid))
                         .await?;
                 }
                 prepare_network_control_target_session(client, sid, target).await?;
@@ -6897,11 +6893,7 @@ async fn prepare_auto_attached_session(client: &CdpClient, session_id: &str) -> 
         .send_command_no_params("Runtime.enable", Some(session_id))
         .await?;
     client
-        .send_command(
-            "Network.enable",
-            Some(super::browser::bounded_network_enable_params()),
-            Some(session_id),
-        )
+        .send_command_no_params("Network.enable", Some(session_id))
         .await?;
     let _ = client
         .send_command(
@@ -19993,11 +19985,7 @@ pub(crate) async fn handle_requests(cmd: &Value, state: &mut DaemonState) -> Res
             if let Ok(session_id) = mgr.active_session_id() {
                 let _ = mgr
                     .client
-                    .send_command(
-                        "Network.enable",
-                        Some(super::browser::bounded_network_enable_params()),
-                        Some(session_id),
-                    )
+                    .send_command_no_params("Network.enable", Some(session_id))
                     .await;
             }
         }
@@ -31500,11 +31488,7 @@ pub(crate) mod tests {
                         let method = command["method"].as_str().unwrap_or_default();
                         let reply = match method {
                             "Network.enable"
-                                if command["params"]["maxTotalBufferSize"]
-                                    .as_u64()
-                                    .is_some_and(|n| {
-                                        n > super::super::browser::DEFAULT_NETWORK_MAX_TOTAL_BUFFER_SIZE
-                                    }) =>
+                                if command["params"]["maxTotalBufferSize"].is_number() =>
                             {
                                 json!({
                                     "id": command["id"],
