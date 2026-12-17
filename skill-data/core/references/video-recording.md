@@ -10,6 +10,10 @@ Capture browser automation as video for debugging, documentation, or verificatio
 - [Basic Recording](#basic-recording)
 - [Recording Commands](#recording-commands)
 - [Frame Rate](#frame-rate)
+- [Smooth Scrolling](#smooth-scrolling)
+- [Visible Cursor](#visible-cursor)
+- [High-Density Video](#high-density-video)
+- [Contact Sheets](#contact-sheets)
 - [Use Cases](#use-cases)
 - [Best Practices](#best-practices)
 - [Output Format](#output-format)
@@ -86,7 +90,47 @@ agent-browser record stop
 agent-browser record start ./soak.webm --fps 5
 ```
 
-Frames come from Chrome's screencast, so a 60 fps take of a scroll holds 60 distinct pictures per second. While the page is static the last frame is held, so duration matches wall clock; a gap longer than five seconds is held for five and the rest left out. `record stop --json` reports `frames` (written) and `capturedFrames` (distinct frames the page produced). 60 fps roughly doubles the bitrate of 30 fps.
+The video uses the requested frame rate and holds the latest Chrome frame between repaints. `record stop --json` reports `frames` (written), `capturedFrames` (distinct frames from Chrome), and `lateFrames`. When a busy machine stalls the encoder, the video holds the last image through the stall instead of failing the take, and `lateFrames` counts the frames written more than 500 ms after their slot.
+
+## Smooth Scrolling
+
+agent-browser launches browsers with smooth scrolling disabled, so pages that animate scrolling, including CSS `scroll-behavior: smooth`, jump to their destination and the recording shows a single frame at the end of the jump. Pass `--smooth-scrolling` when a take needs the page's own scroll animation; a launched browser picks it up at launch, and an attached browser takes it in place without reconnecting. `scroll` and `scrollintoview` follow the page's CSS `scroll-behavior`, so they animate only on pages that ask for it, while `mouse wheel` uses the browser's native smooth scrolling on any page:
+
+```bash
+agent-browser --smooth-scrolling open https://example.com
+agent-browser record start ./scroll.webm --fps 60
+agent-browser mouse wheel 800
+```
+
+## Visible Cursor
+
+Chrome's screencast does not include the native pointer. Pass `--cursor` to add an animated pointer and click ripple rendered with the page, keeping drags synchronized in every captured frame. The temporary overlay is inert, hidden from accessibility snapshots, and removed when recording stops. Screenshots taken during the recording include it.
+
+```bash
+agent-browser record start ./walkthrough.webm --cursor
+```
+
+## High-Density Video
+
+Frames come from Chrome's screencast, which captures at the window's real device scale. When the page's scale is emulated with `set viewport <w> <h> <scale>`, recording switches to full-density screenshots, at up to the recording's frame rate (a busy page can capture fewer frames); `record stop` reports `"capture": "screenshots"` and `deviceScaleFactor`. To keep the screencast at full density instead, launch with a real device scale:
+
+```bash
+agent-browser --args "--force-device-scale-factor=2" open https://example.com
+agent-browser record start ./sharp.webm
+```
+
+## Contact Sheets
+
+Pass `--contact-sheet` to create a timestamped summary with highlighted changes.
+
+```bash
+agent-browser record start ./checkout.webm --contact-sheet
+
+# Select frames when at least 2% of the image changes
+agent-browser record start ./checkout.webm --contact-sheet-threshold 0.02
+```
+
+The threshold accepts values from `0` to `1` and defaults to `0.05`. Passing `--contact-sheet-threshold` implies `--contact-sheet`. At most 100 frames are included.
 
 ## Use Cases
 
@@ -209,12 +253,13 @@ agent-browser record stop
 
 - Format follows the extension: `.webm` (VP8 via libvpx) or `.mp4` (H.264 via libx264); other extensions get H.264 in that container
 - Default frame rate: 30 fps (`--fps` accepts 1 to 60)
+- Optional contact sheet: timestamped PNG with changed-region highlights
 - Compatible with all modern browsers and video players
 - Compressed but high quality
 
 ## Limitations
 
 - Recording adds slight overhead to automation, and higher frame rates add more
-- Large recordings can consume significant disk space; 60 fps roughly doubles the bitrate of 30 fps
+- Large recordings can consume significant disk space
 - Distinct frames per second are bounded by how often the page repaints, so a page rendering below 60 fps records below it too
 - Some headless environments may have codec limitations; an ffmpeg built without libvpx or libx264 cannot write the matching format

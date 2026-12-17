@@ -42,9 +42,6 @@ build_target() {
         -c "set -euo pipefail
             cargo zigbuild --release --target ${build_target}
             source_path=/build/target/${rust_target}/release/agent-browser
-            if [ -f \"\$source_path.exe\" ]; then
-                source_path=\"\$source_path.exe\"
-            fi
             cp \"\$source_path\" /output/${output_name}
             chmod +x /output/${output_name} 2>/dev/null || true"
 

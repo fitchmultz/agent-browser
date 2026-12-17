@@ -8,19 +8,19 @@ import { copyFileSync, existsSync, mkdirSync } from 'fs';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { platform, arch } from 'os';
+import { nativeTarget } from './native.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const projectRoot = join(__dirname, '..');
 
-const sourceExt = platform() === 'win32' ? '.exe' : '';
-const sourcePath = join(projectRoot, `cli/target/release/agent-browser${sourceExt}`);
+const target = nativeTarget();
+if (!target) {
+  console.error(`Error: Unsupported platform: ${platform()}-${arch()}`);
+  process.exit(1);
+}
+const sourcePath = join(projectRoot, 'cli/target/release/agent-browser');
 const binDir = join(projectRoot, 'bin');
-
-// Determine platform suffix
-const platformKey = `${platform()}-${arch()}`;
-const ext = platform() === 'win32' ? '.exe' : '';
-const targetName = `agent-browser-${platformKey}${ext}`;
-const targetPath = join(binDir, targetName);
+const targetPath = join(binDir, target.binaryName);
 
 if (!existsSync(sourcePath)) {
   console.error(`Error: Native binary not found at ${sourcePath}`);
