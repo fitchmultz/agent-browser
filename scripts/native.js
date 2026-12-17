@@ -28,7 +28,6 @@ export function hostLibc() {
  * - packageName/file: the per-platform optional dependency and its executable
  * - binaryName: the file name used inside this package's bin/ directory
  *   (postinstall download, source builds and linked installs)
- * - candidates: bin/ file names to try, in order
  */
 export function nativeTarget(os = platform(), cpuArch = arch(), libc = os === 'linux' ? hostLibc() : null) {
   let archKey;
@@ -47,38 +46,22 @@ export function nativeTarget(os = platform(), cpuArch = arch(), libc = os === 'l
 
   switch (os) {
     case 'darwin':
+      if (archKey !== 'arm64') return null;
       return {
-        packageName: `@agent-browser/cli-darwin-${archKey}`,
+        packageName: '@agent-browser/cli-darwin-arm64',
         file: 'agent-browser',
-        binaryName: `agent-browser-darwin-${archKey}`,
-        candidates: [`agent-browser-darwin-${archKey}`],
+        binaryName: 'agent-browser-darwin-arm64',
       };
     case 'linux': {
       const musl = libc === 'musl';
-      const binaryName = `agent-browser-linux-${musl ? 'musl-' : ''}${archKey}`;
       return {
         packageName: `@agent-browser/cli-linux-${archKey}-${musl ? 'musl' : 'gnu'}`,
         file: 'agent-browser',
-        binaryName,
-        candidates: [binaryName],
+        binaryName: `agent-browser-linux-${musl ? 'musl-' : ''}${archKey}`,
       };
     }
-    case 'android': {
-      const binaryName = `agent-browser-android-${archKey}`;
-      return { packageName: null, binaryName, candidates: [binaryName] };
-    }
-    case 'win32':
-      // Prefer a source-built native ARM64 executable when present. Otherwise,
-      // use the published x64 binary through Windows' built-in emulation.
-      return {
-        packageName: '@agent-browser/cli-win32-x64-msvc',
-        file: 'agent-browser.exe',
-        binaryName: 'agent-browser-win32-x64.exe',
-        candidates:
-          archKey === 'arm64'
-            ? ['agent-browser-win32-arm64.exe', 'agent-browser-win32-x64.exe']
-            : ['agent-browser-win32-x64.exe'],
-      };
+    case 'android':
+      return { packageName: null, binaryName: `agent-browser-android-${archKey}` };
     default:
       return null;
   }
@@ -107,7 +90,7 @@ function platformPackageBinaryPath(packageRoot, target) {
 
 // Returns existing zero-byte candidates, so callers can name them.
 export function emptyNativeBinaries(packageRoot, target) {
-  const paths = target.candidates.map((name) => join(packageRoot, 'bin', name));
+  const paths = [join(packageRoot, 'bin', target.binaryName)];
   const packaged = platformPackageBinaryPath(packageRoot, target);
   if (packaged) paths.push(packaged);
   return paths.filter((path) => existsSync(path) && !isUsableFile(path));
@@ -121,9 +104,6 @@ export function platformPackageBinary(packageRoot, target) {
 
 // Returns the binary to run: a file already in bin/, else the platform package.
 export function findNativeBinary(packageRoot, target) {
-  for (const name of target.candidates) {
-    const binary = join(packageRoot, 'bin', name);
-    if (isUsableFile(binary)) return binary;
-  }
-  return platformPackageBinary(packageRoot, target);
+  const binary = join(packageRoot, 'bin', target.binaryName);
+  return isUsableFile(binary) ? binary : platformPackageBinary(packageRoot, target);
 }

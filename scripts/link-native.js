@@ -11,7 +11,6 @@
 import {
   chmodSync,
   copyFileSync,
-  existsSync,
   linkSync,
   lstatSync,
   readFileSync,
@@ -22,7 +21,6 @@ import {
   writeFileSync,
 } from 'fs';
 import { basename, dirname, join, relative, resolve } from 'path';
-import { platform } from 'os';
 
 /**
  * Ensures the binary lives in this package's own bin/ directory and returns
@@ -42,7 +40,7 @@ export function materializeBinary(packageRoot, binary, target) {
     } catch {
       copyFileSync(binary, staged);
     }
-    if (platform() !== 'win32') chmodSync(staged, 0o755);
+    chmodSync(staged, 0o755);
     renameSync(staged, destination);
   } finally {
     rmSync(staged, { force: true });
@@ -126,59 +124,6 @@ function relinkPnpmShim(shim, launcher, binary) {
   return replaceFile(shim, `#!/bin/sh\n${marker}\nexec ${shellQuote(binary)} "$@"\n`, { mode: 0o755 });
 }
 
-/** Returns the launcher path an npm Windows shim runs, or null. */
-function windowsShimTarget(shim, shimDir) {
-  let content;
-  try {
-    content = readFileSync(shim, 'utf8');
-  } catch {
-    return null;
-  }
-  const patterns = [
-    /"%(?:~dp0|dp0%)\\([^"\r\n]+?)"\s+%\*/,
-    /"\$basedir[/\\]([^"\r\n]+?)"\s+\$args/,
-    /"\$basedir[/\\]([^"\r\n]+?)"\s+"\$@"/,
-  ];
-  for (const pattern of patterns) {
-    const match = content.match(pattern);
-    if (match) return resolve(shimDir, match[1].replace(/\\/g, '/'));
-  }
-  return null;
-}
-
-function windowsShimBody(shim, rel) {
-  const slash = rel.replace(/\\/g, '/');
-  const backslash = rel.replace(/\//g, '\\');
-  if (shim.endsWith('.cmd')) return `@ECHO off\r\n"%~dp0\\${backslash}" %*\r\n`;
-  if (shim.endsWith('.ps1')) {
-    return `#!/usr/bin/env pwsh\r\n$basedir = Split-Path $MyInvocation.MyCommand.Definition -Parent\r\n& "$basedir/${slash}" $args\r\nexit $LASTEXITCODE\r\n`;
-  }
-  return `#!/bin/sh\nbasedir=$(dirname "$(echo "$0" | sed -e 's,\\\\,/,g')")\nexec "$basedir/${slash}" "$@"\n`;
-}
-
-/**
- * Rewrites npm's Windows .cmd/.ps1/sh shims in the global prefix so they run
- * the native binary. Only a shim that resolves to this package's launcher is
- * touched, and each is replaced atomically.
- */
-function relinkWindowsShims(packageRoot, linked) {
-  const nodeModules = dirname(packageRoot);
-  if (basename(packageRoot) !== 'agent-browser' || basename(nodeModules) !== 'node_modules') return false;
-  const prefix = dirname(nodeModules);
-  const launcher = join(packageRoot, 'bin', 'agent-browser.js');
-
-  let binary;
-  let changed = false;
-  for (const name of ['agent-browser.cmd', 'agent-browser.ps1', 'agent-browser']) {
-    const shim = join(prefix, name);
-    const target = windowsShimTarget(shim, prefix);
-    if (!target || !sameFile(target, launcher)) continue;
-    binary ??= linked();
-    changed = replaceFile(shim, windowsShimBody(shim, relative(prefix, binary))) || changed;
-  }
-  return changed;
-}
-
 /**
  * Rewrites every bin entry that runs the launcher so it runs the native
  * binary from this package's own bin/, which keeps skills/, skill-data/ and
@@ -195,10 +140,6 @@ function relinkWindowsShims(packageRoot, linked) {
 export function linkNative({ packageRoot, binary, target, entries = [] }) {
   const launcher = join(packageRoot, 'bin', 'agent-browser.js');
   const linked = () => materializeBinary(packageRoot, binary, target);
-
-  if (platform() === 'win32') {
-    return relinkWindowsShims(packageRoot, linked);
-  }
 
   let changed = false;
   for (const entry of entries) {

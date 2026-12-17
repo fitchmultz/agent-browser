@@ -6,7 +6,7 @@
  * Usage: node scripts/stage-native-packages.js <artifacts-dir>
  *
  * The artifacts directory holds the files built by the release workflow
- * (agent-browser-linux-x64, agent-browser-win32-x64.exe, ...), in any layout.
+ * (agent-browser-linux-x64, agent-browser-darwin-arm64, ...), in any layout.
  * Each one is copied to packages/@agent-browser/cli-<key>/bin/. Exits non-zero
  * if any binary is missing or implausibly small.
  */
@@ -21,12 +21,10 @@ const MIN_SIZE = 100000;
 // Release artifact name -> platform package directory and executable name
 const NATIVE_PACKAGES = [
   ['agent-browser-darwin-arm64', 'cli-darwin-arm64', 'agent-browser'],
-  ['agent-browser-darwin-x64', 'cli-darwin-x64', 'agent-browser'],
   ['agent-browser-linux-x64', 'cli-linux-x64-gnu', 'agent-browser'],
   ['agent-browser-linux-arm64', 'cli-linux-arm64-gnu', 'agent-browser'],
   ['agent-browser-linux-musl-x64', 'cli-linux-x64-musl', 'agent-browser'],
   ['agent-browser-linux-musl-arm64', 'cli-linux-arm64-musl', 'agent-browser'],
-  ['agent-browser-win32-x64.exe', 'cli-win32-x64-msvc', 'agent-browser.exe'],
 ];
 
 function findFiles(directory) {

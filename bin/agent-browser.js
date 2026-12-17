@@ -51,18 +51,16 @@ async function main() {
 
   // Ensure binary is executable (fixes EACCES on macOS/Linux when the package
   // manager didn't preserve the execute bit)
-  if (platform() !== 'win32') {
+  try {
+    accessSync(binaryPath, constants.X_OK);
+  } catch {
+    // Binary exists but isn't executable - fix it
     try {
-      accessSync(binaryPath, constants.X_OK);
-    } catch {
-      // Binary exists but isn't executable - fix it
-      try {
-        chmodSync(binaryPath, 0o755);
-      } catch (chmodErr) {
-        console.error(`Error: Cannot make binary executable: ${chmodErr.message}`);
-        console.error('Try running: chmod +x ' + binaryPath);
-        process.exit(1);
-      }
+      chmodSync(binaryPath, 0o755);
+    } catch (chmodErr) {
+      console.error(`Error: Cannot make binary executable: ${chmodErr.message}`);
+      console.error('Try running: chmod +x ' + binaryPath);
+      process.exit(1);
     }
   }
 
@@ -82,7 +80,6 @@ async function main() {
   // Spawn the native binary with inherited stdio
   const child = spawn(runPath, process.argv.slice(2), {
     stdio: 'inherit',
-    windowsHide: false,
   });
 
   child.on('error', (err) => {

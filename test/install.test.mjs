@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { findNativeBinary, nativeTarget } from '../scripts/native.js';
 
 const repositoryRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const scriptsDir = join(repositoryRoot, 'scripts');
@@ -17,7 +18,7 @@ async function tempDir(t, prefix) {
   return directory;
 }
 
-test('bin entry link survives the install directory being renamed', { skip: process.platform === 'win32' }, async (t) => {
+test('bin entry link survives the install directory being renamed', async (t) => {
   const { linkNative } = await import(pathToFileURL(join(scriptsDir, 'link-native.js')).href);
   const root = await realpath(await tempDir(t, 'agent-browser-link-'));
   const staging = join(root, 'tmp', '.tmpABC123');
@@ -40,9 +41,8 @@ test('bin entry link survives the install directory being renamed', { skip: proc
   assert.equal(resolved, join(final, 'lib', 'node_modules', 'agent-browser', 'bin', 'agent-browser-darwin-arm64'));
 });
 
-test('an empty platform package binary is skipped and named by the launcher', { skip: process.platform === 'win32' }, async (t) => {
+test('an empty platform package binary is skipped and named by the launcher', { skip: !nativeTarget()?.packageName }, async (t) => {
   const packageRoot = await tempDir(t, 'agent-browser-empty-pkg-');
-  const { nativeTarget } = await import(pathToFileURL(join(scriptsDir, 'native.js')).href);
   const target = nativeTarget();
   await mkdir(join(packageRoot, 'bin'));
   await copyFile(join(repositoryRoot, 'bin', 'agent-browser.js'), join(packageRoot, 'bin', 'agent-browser.js'));
@@ -70,17 +70,20 @@ test('an empty platform package binary is skipped and named by the launcher', { 
   assert.match(result.stderr, new RegExp(target.file.replace('.', '\\.')));
 });
 
-test('findNativeBinary skips empty candidates', async (t) => {
-  const { findNativeBinary } = await import(pathToFileURL(join(scriptsDir, 'native.js')).href);
+test('findNativeBinary skips an empty local binary and uses the platform package', async (t) => {
   const packageRoot = await tempDir(t, 'agent-browser-native-');
   await mkdir(join(packageRoot, 'bin'));
-  const target = { packageName: '@agent-browser/none', candidates: ['empty', 'valid'] };
+  const target = nativeTarget('linux', 'arm64', 'glibc');
 
-  await writeFile(join(packageRoot, 'bin', 'empty'), '');
+  await writeFile(join(packageRoot, 'bin', target.binaryName), '');
   assert.equal(findNativeBinary(packageRoot, target), null);
 
-  await writeFile(join(packageRoot, 'bin', 'valid'), payload);
-  assert.equal(findNativeBinary(packageRoot, target), join(packageRoot, 'bin', 'valid'));
+  const packageDir = join(packageRoot, 'node_modules', target.packageName);
+  await mkdir(join(packageDir, 'bin'), { recursive: true });
+  await writeFile(join(packageDir, 'package.json'), JSON.stringify({ name: target.packageName }));
+  const packaged = join(packageDir, 'bin', target.file);
+  await writeFile(packaged, payload);
+  assert.equal(findNativeBinary(packageRoot, target), await realpath(packaged));
 });
 
 // A regression must fail red, not hang CI.

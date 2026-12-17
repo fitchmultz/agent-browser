@@ -372,9 +372,8 @@ jobs:
           echo "Symlink correctly points to native binary"
         shell: bash
 
-
       - name: Verify skills resolve from the linked binary
-        run: agent-browser skills list | grep -qE '^[[:space:]]*core[[:space:]]'
+        run: agent-browser skills list | grep -E '^[[:space:]]*core[[:space:]]'
         shell: bash
 
       - name: Verify uninstall removes the linked bin entry

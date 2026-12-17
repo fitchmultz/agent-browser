@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { nativeTarget } from '../scripts/native.js';
 
 const repositoryRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const launcherPath = join(repositoryRoot, 'bin', 'agent-browser.js');
@@ -143,17 +144,20 @@ test('launcher reports a missing platform package', async (t) => {
   assert.match(result.stderr, /@agent-browser\/cli-darwin-arm64/);
 });
 
-// The remaining tests run the launcher on the real host, the way a package
-// manager's bin entry does, so they only apply where bin links are symlinks.
-const posix = process.platform !== 'win32';
+test('optional dependencies match the supported native packages', async () => {
+  const { optionalDependencies } = JSON.parse(await readFile(join(repositoryRoot, 'package.json'), 'utf8'));
+  const targets = [
+    nativeTarget('darwin', 'arm64'),
+    ...['x64', 'arm64'].flatMap((arch) => ['glibc', 'musl'].map((libc) => nativeTarget('linux', arch, libc))),
+  ];
+  assert.deepEqual(Object.keys(optionalDependencies).sort(), targets.map((t) => t.packageName).sort());
+  assert.equal(nativeTarget('android', 'arm64').packageName, null);
+});
 
-async function hostTarget() {
-  const { nativeTarget } = await import('../scripts/native.js');
-  return nativeTarget();
-}
+// The remaining tests install a platform package for the real host.
+const target = nativeTarget();
 
-test('first run through a bin symlink relinks it to the native binary', { skip: !posix }, async (t) => {
-  const target = await hostTarget();
+test('first run through a bin symlink relinks it to the native binary', { skip: !target?.packageName }, async (t) => {
   const prefix = await mkdtemp(join(tmpdir(), 'agent-browser-global-'));
   t.after(() => rm(prefix, { recursive: true, force: true }));
   const packageRoot = await createPackage(t, join(prefix, 'lib', 'node_modules', 'agent-browser'));
@@ -177,8 +181,7 @@ test('first run through a bin symlink relinks it to the native binary', { skip: 
   assert.deepEqual(second.stdout.trim().split('\n'), ['native-ran', 'snapshot']);
 });
 
-test('linkNative leaves bin entries that do not target the launcher', { skip: !posix }, async (t) => {
-  const target = await hostTarget();
+test('linkNative leaves bin entries that do not target the launcher', { skip: !target?.packageName }, async (t) => {
   const { linkNative } = await import('../scripts/link-native.js');
   const packageRoot = await realpath(await createPackage(t));
   const binary = await writePlatformPackage(packageRoot, target.packageName, target.file, 'native-ran');
@@ -196,8 +199,7 @@ test('linkNative leaves bin entries that do not target the launcher', { skip: !p
   assert.equal(await readFile(regularFile, 'utf8'), await readFile(launcherPath, 'utf8'));
 });
 
-test('linkNative rewrites the pnpm shim that runs this launcher', { skip: !posix }, async (t) => {
-  const target = await hostTarget();
+test('linkNative rewrites the pnpm shim that runs this launcher', { skip: !target?.packageName }, async (t) => {
   const { linkNative } = await import('../scripts/link-native.js');
   const pnpmHome = await mkdtemp(join(tmpdir(), 'agent-browser-pnpm-'));
   t.after(() => rm(pnpmHome, { recursive: true, force: true }));
@@ -219,8 +221,7 @@ test('linkNative rewrites the pnpm shim that runs this launcher', { skip: !posix
   assert.deepEqual(result.stdout.trim().split('\n'), ['native-ran', '--version']);
 });
 
-test('linkNative leaves a pnpm shim for another target untouched', { skip: !posix }, async (t) => {
-  const target = await hostTarget();
+test('linkNative leaves a pnpm shim for another target untouched', { skip: !target?.packageName }, async (t) => {
   const { linkNative } = await import('../scripts/link-native.js');
   const pnpmHome = await mkdtemp(join(tmpdir(), 'agent-browser-pnpm-'));
   t.after(() => rm(pnpmHome, { recursive: true, force: true }));

@@ -53,12 +53,10 @@
   "homepage": "https://agent-browser.dev",
   "optionalDependencies": {
     "@agent-browser/cli-darwin-arm64": "workspace:*",
-    "@agent-browser/cli-darwin-x64": "workspace:*",
     "@agent-browser/cli-linux-x64-gnu": "workspace:*",
     "@agent-browser/cli-linux-arm64-gnu": "workspace:*",
     "@agent-browser/cli-linux-x64-musl": "workspace:*",
-    "@agent-browser/cli-linux-arm64-musl": "workspace:*",
-    "@agent-browser/cli-win32-x64-msvc": "workspace:*"
+    "@agent-browser/cli-linux-arm64-musl": "workspace:*"
   },
   "devDependencies": {}
 }

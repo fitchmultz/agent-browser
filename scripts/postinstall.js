@@ -5,9 +5,7 @@
  *
  * Finds the native binary from the platform package (an optional dependency),
  * downloading it from the GitHub release only when that package is missing.
- * Then points the package manager's bin entry at the native binary:
- * - Windows: Overwrites npm's .cmd/.ps1 shims
- * - Mac/Linux: Replaces the npm/yarn/bun symlink or the pnpm shim
+ * Then points the package manager's symlink or pnpm shim at the binary.
  *
  * Install scripts are blocked by default in npm 12, pnpm and bun; the launcher
  * (bin/agent-browser.js) then performs the same linking on its first run.
@@ -28,8 +26,6 @@ const projectRoot = join(__dirname, '..');
 const binDir = join(projectRoot, 'bin');
 
 const target = nativeTarget();
-// Windows ARM64 falls back to x64 binary (no native ARM64 build available).
-// x64 binaries run via Windows' built-in emulation on ARM64.
 const binaryName = target?.binaryName ?? `agent-browser-${platform()}-${arch()}`;
 const binaryPath = join(binDir, binaryName);
 
@@ -127,12 +123,10 @@ async function main() {
 
   if (binary) {
     // Ensure binary is executable (npm doesn't preserve execute bit)
-    if (platform() !== 'win32') {
-      try {
-        chmodSync(binary, 0o755);
-      } catch {
-        // Read-only package store; the launcher retries before running it
-      }
+    try {
+      chmodSync(binary, 0o755);
+    } catch {
+      // Read-only package store; the launcher retries before running it
     }
     console.log(`✓ Native binary ready: ${dirname(binary) === binDir ? binaryName : target.packageName}`);
   } else if (!target.packageName) {
@@ -147,18 +141,12 @@ async function main() {
     }
 
     console.log(`Downloading native binary for ${platform()}-${arch()}...`);
-    if (platform() === 'win32' && arch() === 'arm64') {
-      console.log(`  Note: Using x64 binary on ARM64 Windows (runs via emulation)`);
-    }
     console.log(`URL: ${DOWNLOAD_URL}`);
 
     try {
       await downloadFile(DOWNLOAD_URL, binaryPath);
 
-      // Make executable on Unix
-      if (platform() !== 'win32') {
-        chmodSync(binaryPath, 0o755);
-      }
+      chmodSync(binaryPath, 0o755);
 
       console.log(`✓ Downloaded native binary: ${binaryName}`);
       binary = binaryPath;
@@ -174,7 +162,6 @@ async function main() {
   writeInstallMethod();
 
   // On global installs, point the bin entry at the native binary directly.
-  // This avoids the /bin/sh error on Windows and provides zero-overhead execution.
   if (binary) {
     fixGlobalInstallBin(binary);
   }
@@ -201,14 +188,6 @@ function findSystemChrome() {
       } catch {}
     }
     return null;
-  }
-  if (os === 'win32') {
-    const candidates = [
-      `${process.env.LOCALAPPDATA}\\Google\\Chrome\\Application\\chrome.exe`,
-      'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-      'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
-    ];
-    return candidates.find(p => p && existsSync(p)) || null;
   }
   return null;
 }
@@ -249,11 +228,6 @@ function detectManager() {
   return ['pnpm', 'yarn', 'bun', 'npm'].find((name) => ua.startsWith(`${name}/`)) || '';
 }
 
-/** A manager's global bin directory sits at the prefix itself on Windows. */
-function prefixToBin(prefix) {
-  return platform() === 'win32' ? prefix : join(prefix, 'bin');
-}
-
 /**
  * True when this package is being installed globally. Only npm reports it
  * directly; the others are recognised by the global store their files land in.
@@ -285,7 +259,7 @@ function globalBinCandidates() {
   const candidates = [];
   const prefix = process.env.npm_config_prefix;
   if (prefix) {
-    candidates.push(prefixToBin(prefix));
+    candidates.push(join(prefix, 'bin'));
   }
 
   const probes = {
@@ -306,7 +280,7 @@ function globalBinCandidates() {
       });
       const line = out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).pop();
       if (line && isAbsolute(line)) {
-        candidates.push(manager === 'npm' ? prefixToBin(line) : line);
+        candidates.push(manager === 'npm' ? join(line, 'bin') : line);
       }
     } catch {
       return candidates;
