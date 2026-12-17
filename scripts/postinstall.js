@@ -135,6 +135,10 @@ async function main() {
       }
     }
     console.log(`✓ Native binary ready: ${dirname(binary) === binDir ? binaryName : target.packageName}`);
+  } else if (!target.packageName) {
+    console.log('No prebuilt Android binary is published. Build from source in Termux.');
+    console.log('See docs/content/docs/installation.mdx in fitchmultz/agent-browser.');
+    return;
   } else {
     // The platform package is missing, e.g. --omit=optional or a lockfile
     // created on another platform. Fall back to the GitHub release asset.
@@ -188,7 +192,7 @@ function findSystemChrome() {
     ];
     return candidates.find(p => existsSync(p)) || null;
   }
-  if (os === 'linux') {
+  if (os === 'linux' || os === 'android') {
     const names = ['google-chrome', 'google-chrome-stable', 'chromium-browser', 'chromium'];
     for (const name of names) {
       try {
@@ -221,6 +225,10 @@ function showInstallReminder() {
 
   console.log('');
   console.log('  ⚠ No Chrome installation detected.');
+  if (platform() === 'android') {
+    console.log('  Run pkg install x11-repo && pkg install chromium which');
+    return;
+  }
   console.log('  If you plan to use a local browser, run:');
   console.log('');
   console.log('    agent-browser install');

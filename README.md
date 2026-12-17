@@ -103,7 +103,7 @@ Flags, environment variables, and `agent-browser.json` are documented in [Config
 
 ## Platforms
 
-This fork supports Apple Silicon macOS and Linux (ARM64 and x64, glibc and musl).
+This fork supports Apple Silicon macOS and Linux (ARM64 and x64, glibc and musl). Android ARM64 needs a [native Termux source build](docs/content/docs/installation.mdx#androidtermux) and Termux Chromium.
 
 ## Development
 

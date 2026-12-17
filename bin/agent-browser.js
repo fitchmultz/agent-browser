@@ -35,7 +35,12 @@ async function main() {
     if (empty.length > 0) {
       console.error(`The binary is empty (0 bytes): ${empty.join(', ')}`);
       console.error('The install is incomplete.');
-    } else {
+    }
+    if (!target.packageName) {
+      console.error('Build from source in Termux. See docs/content/docs/installation.mdx in fitchmultz/agent-browser.');
+      process.exit(1);
+    }
+    if (empty.length === 0) {
       console.error(`Expected the ${target.packageName} package to be installed.`);
     }
     console.error('');

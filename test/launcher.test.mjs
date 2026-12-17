@@ -47,8 +47,11 @@ async function writePlatformPackage(packageRoot, packageName, file, marker) {
   return join(directory, 'bin', file);
 }
 
-async function runLauncher(t, { platform, arch, binaries = [], platformPackage, args }) {
+async function runLauncher(t, { platform, arch, binaries = [], platformPackage, args, postinstall = false }) {
   const packageRoot = await createPackage(t);
+  if (postinstall) {
+    await copyFile(join(repositoryRoot, 'scripts/postinstall.js'), join(packageRoot, 'scripts/postinstall.js'));
+  }
   const bootstrapPath = join(packageRoot, 'bootstrap.mjs');
 
   await writeFile(
@@ -61,11 +64,13 @@ os.platform = () => ${JSON.stringify(platform)};
 os.arch = () => ${JSON.stringify(arch)};
 syncBuiltinESMExports();
 
-await import('./bin/agent-browser.js');
+await import('${postinstall ? './scripts/postinstall.js' : './bin/agent-browser.js'}');
 `,
   );
   for (const { name, marker } of binaries) {
-    await writeFakeBinary(join(packageRoot, 'bin', name), marker);
+    const path = join(packageRoot, 'bin', name);
+    if (marker) await writeFakeBinary(path, marker);
+    else await writeFile(path, '');
   }
   if (platformPackage) {
     await writePlatformPackage(packageRoot, platformPackage.name, platformPackage.file, platformPackage.marker);
@@ -76,6 +81,32 @@ await import('./bin/agent-browser.js');
     encoding: 'utf8',
   });
 }
+
+test('Android runs the source-built binary instead of Linux musl', async (t) => {
+  const result = await runLauncher(t, {
+    platform: 'android', arch: 'arm64', args: ['--version'],
+    binaries: [
+      { name: 'agent-browser-android-arm64', marker: 'native' },
+      { name: 'agent-browser-linux-musl-arm64', marker: 'musl' },
+    ],
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), 'native\n--version');
+});
+
+test('Android rejects empty binaries and postinstall skips downloads', async (t) => {
+  const options = {
+    platform: 'android', arch: 'arm64', args: [],
+    binaries: [{ name: 'agent-browser-android-arm64' }],
+  };
+  const launch = await runLauncher(t, options);
+  assert.equal(launch.status, 1);
+  assert.match(launch.stderr, /empty .*\n.*\n.*Termux/);
+  const install = await runLauncher(t, { ...options, postinstall: true });
+  assert.equal(install.status, 0, install.stderr);
+  assert.match(install.stdout, /No prebuilt Android binary/);
+  assert.doesNotMatch(install.stdout, /Downloading native binary|Native binary ready/);
+});
 
 test('macOS ARM64 launcher keeps selecting the ARM64 executable', async (t) => {
   const args = ['--version'];

@@ -63,6 +63,10 @@ export function nativeTarget(os = platform(), cpuArch = arch(), libc = os === 'l
         candidates: [binaryName],
       };
     }
+    case 'android': {
+      const binaryName = `agent-browser-android-${archKey}`;
+      return { packageName: null, binaryName, candidates: [binaryName] };
+    }
     case 'win32':
       // Prefer a source-built native ARM64 executable when present. Otherwise,
       // use the published x64 binary through Windows' built-in emulation.
@@ -91,6 +95,7 @@ function isUsableFile(path) {
 
 // Returns the platform package binary path whether or not it exists, or null.
 function platformPackageBinaryPath(packageRoot, target) {
+  if (!target.packageName) return null;
   try {
     const require = createRequire(join(packageRoot, 'package.json'));
     const manifest = require.resolve(`${target.packageName}/package.json`);
@@ -110,14 +115,8 @@ export function emptyNativeBinaries(packageRoot, target) {
 
 // Returns the binary inside the installed platform package, or null.
 export function platformPackageBinary(packageRoot, target) {
-  try {
-    const require = createRequire(join(packageRoot, 'package.json'));
-    const manifest = require.resolve(`${target.packageName}/package.json`);
-    const binary = join(dirname(manifest), 'bin', target.file);
-    return isUsableFile(binary) ? binary : null;
-  } catch {
-    return null;
-  }
+  const binary = platformPackageBinaryPath(packageRoot, target);
+  return binary && isUsableFile(binary) ? binary : null;
 }
 
 // Returns the binary to run: a file already in bin/, else the platform package.

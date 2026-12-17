@@ -1547,8 +1547,8 @@ fn apparmor_sandbox_hint_for(
     })
 }
 
-/// Browser binaries looked up on PATH on Linux, in order of preference.
-#[cfg(target_os = "linux")]
+/// Browser binaries looked up on PATH on Linux and Android, in order of preference.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const LINUX_BROWSER_CANDIDATES: [&str; 6] = [
     "google-chrome",
     "google-chrome-stable",
@@ -1559,7 +1559,7 @@ const LINUX_BROWSER_CANDIDATES: [&str; 6] = [
 ];
 
 /// Returns the first of `names` found on PATH.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn find_linux_browser<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<PathBuf> {
     for name in names {
         if let Ok(output) = Command::new("which").arg(name).output() {
@@ -1604,7 +1604,7 @@ pub fn find_chrome() -> Option<PathBuf> {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         if let Some(path) = find_linux_browser(LINUX_BROWSER_CANDIDATES) {
             return Some(path);
@@ -1640,6 +1640,7 @@ pub fn find_chrome() -> Option<PathBuf> {
     if let Some(p) = find_puppeteer_chrome() {
         return Some(p);
     }
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     if let Some(p) = find_playwright_chromium() {
         return Some(p);
     }
@@ -2497,6 +2498,7 @@ fn build_puppeteer_binary_path(version_dir: &Path) -> PathBuf {
 
 /// Search Playwright's browser cache for a Chromium binary.
 /// Legacy fallback for users who previously installed Chromium via Playwright.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn find_playwright_chromium() -> Option<PathBuf> {
     let mut search_dirs = Vec::new();
 
