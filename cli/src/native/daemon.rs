@@ -365,13 +365,8 @@ async fn run_socket_server(
     let security = startup.settings.security();
     let store = startup.store.clone();
     idle_activity.set_timeout(idle_timeout);
-    let idle_timeout_ms = idle_timeout.map(|t| t.ms);
 
     repair_stored_security(store.as_ref(), &security);
-
-    // Listen before accepting any command that might launch a browser.
-    let mut child_exit = signal::unix::signal(signal::unix::SignalKind::child())
-        .map_err(|e| format!("Failed to listen for browser exits: {e}"))?;
 
     let state = DaemonState::new_with_stream(
         startup.settings,
@@ -380,6 +375,28 @@ async fn run_socket_server(
         stream_server,
         idle_activity.clone(),
     );
+    serve_connections(
+        listener,
+        session,
+        state,
+        idle_activity,
+        autosave_interval_ms,
+    )
+    .await
+}
+
+#[cfg(unix)]
+async fn serve_connections(
+    listener: tokio::net::UnixListener,
+    session: &str,
+    state: DaemonState,
+    idle_activity: Arc<IdleActivity>,
+    autosave_interval_ms: u64,
+) -> Result<(), String> {
+    // Listen before accepting any command that might launch a browser.
+    let mut child_exit = signal::unix::signal(signal::unix::SignalKind::child())
+        .map_err(|e| format!("Failed to listen for browser exits: {e}"))?;
+    let idle_timeout_ms = idle_activity.timeout().map(|t| t.ms);
     let maintenance_wake = state.maintenance_wake.clone();
     let state = Arc::new(Mutex::new(state));
     let maintenance = tokio::spawn(browser_maintenance(
@@ -1252,44 +1269,62 @@ mod tests {
         assert!(futures_util::poll!(disconnect).is_ready());
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn disconnect_completes_an_in_flight_close_handshake() {
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_disconnect_drains_the_accept_loops_pending_reply() {
         use tokio::io::AsyncReadExt;
+        use tokio::net::{UnixListener, UnixStream};
 
         let dir = tempfile::tempdir().unwrap();
-        let env = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR"]);
-        env.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
-        let state = Arc::new(Mutex::new(maintenance_state()));
-        let close = Arc::new(CloseHandshake::default());
-        let mut connections = JoinSet::new();
-        let (mut client, stream) = tokio::io::duplex(1024);
-        connections.spawn(handle_connection(
-            stream,
-            state.clone(),
+        let path = dir.path().join("attached.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let mut state = maintenance_state();
+        let browser = external_browser().await;
+        let transport = browser.client.clone();
+        state.browser = Some(browser);
+        let server = serve_connections(
+            listener,
+            "attached",
+            state,
             Arc::new(IdleActivity::new()),
-            close.clone(),
-            Arc::new(Notify::new()),
-        ));
-        client
-            .write_all(b"{\"id\":\"end\",\"action\":\"close\"}\n")
-            .await
-            .unwrap();
+            0,
+        );
+        let clients = async {
+            let mut idle = BufReader::new(UnixStream::connect(&path).await.unwrap());
+            idle.get_mut()
+                .write_all(b"{\"action\":\"cdp_url\"}\n")
+                .await
+                .unwrap();
+            let mut first = String::new();
+            idle.read_line(&mut first).await.unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&first).unwrap()["success"],
+                true
+            );
 
-        // Disconnect wins the accept loop just as the close handler parks.
-        tokio::time::timeout(CloseHandshake::REPLY_TIMEOUT, close.requested.notified())
-            .await
-            .expect("close handler did not reach the handshake");
-        let _held = state.lock().await;
-        let start = Instant::now();
-        close.drain_on_disconnect((), &mut connections).await;
-        assert_eq!(Instant::now(), start);
-        assert!(close.replied.notified().now_or_never().is_some());
-        let mut reply = Vec::new();
-        client.read_to_end(&mut reply).await.unwrap();
-        assert!(close_completed_response(
-            "close",
-            &serde_json::from_slice(&reply).unwrap()
-        ));
+            // The echoed ID exceeds the Unix socket buffer. Hold the reader
+            // after one byte until the idle peer sees the watcher start draining.
+            let mut client = UnixStream::connect(&path).await.unwrap();
+            let id = "x".repeat(1024 * 1024);
+            let request = serde_json::json!({ "id": id, "action": "cdp_url" });
+            client
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut reply = vec![client.read_u8().await.unwrap()];
+            transport.close().await;
+            assert_eq!(idle.read(&mut [0]).await.unwrap(), 0);
+            client.read_to_end(&mut reply).await.unwrap();
+            let reply: Value = serde_json::from_slice(&reply).unwrap();
+            assert_eq!(reply["success"], true);
+            assert!(reply["id"] == id);
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (result, ()) = tokio::join!(server, clients);
+            result.unwrap();
+        })
+        .await
+        .expect("attached server did not retire on disconnect");
     }
 
     #[tokio::test(start_paused = true)]
