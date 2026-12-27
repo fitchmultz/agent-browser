@@ -15,8 +15,8 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use super::actions::{
-    auto_save_restore_state, close_all_browser_backends, collect_teardown_retry, execute_command,
-    maybe_autosave_restore_state, next_autosave_deadline, retry_pending_teardowns, DaemonState,
+    auto_save_restore_state, close_all_browser_backends, execute_command,
+    maybe_autosave_restore_state, next_autosave_deadline, DaemonState,
 };
 use super::browser_process::ProcessState;
 use super::cdp::client::CdpClient;
@@ -486,9 +486,10 @@ async fn serve_connections(
             }
             mut s = &mut disconnect_wait => {
                 // Keep the state locked until queued commands can no longer run.
-                maintenance.abort();
                 close.drain_on_disconnect(listener, &mut connections).await;
-                let _ = close_all_browser_backends(&mut s).await;
+                shutdown_backends(&mut s).await;
+                maintenance.abort();
+                let _ = maintenance.await;
                 return Ok(());
             }
             _ = async {
@@ -536,7 +537,7 @@ async fn serve_connections(
                     );
                 }
                 let _ = auto_save_restore_state(&mut s).await;
-                let _ = close_all_browser_backends(&mut s).await;
+                shutdown_backends(&mut s).await;
                 break;
             }
             _ = idle_activity.notified() => {
@@ -560,13 +561,14 @@ async fn serve_connections(
                     None => state.clone().lock_owned().await,
                 };
                 let _ = auto_save_restore_state(&mut s).await;
-                let _ = close_all_browser_backends(&mut s).await;
+                shutdown_backends(&mut s).await;
                 break;
             }
         }
     }
 
     maintenance.abort();
+    let _ = maintenance.await;
     if closed_by_command {
         close.finish(listener, session).await;
     }
@@ -648,7 +650,7 @@ async fn run_socket_server(
                 }
             }
             mut s = &mut disconnect_wait => {
-                let _ = close_all_browser_backends(&mut s).await;
+                shutdown_backends(&mut s).await;
                 break;
             }
             _ = async {
@@ -693,7 +695,7 @@ async fn run_socket_server(
                     );
                 }
                 let _ = auto_save_restore_state(&mut s).await;
-                let _ = close_all_browser_backends(&mut s).await;
+                shutdown_backends(&mut s).await;
                 break;
             }
             _ = idle_activity.notified() => {
@@ -714,18 +716,31 @@ async fn run_socket_server(
                     None => state.clone().lock_owned().await,
                 };
                 let _ = auto_save_restore_state(&mut s).await;
-                let _ = close_all_browser_backends(&mut s).await;
+                shutdown_backends(&mut s).await;
                 break;
             }
         }
     }
 
     maintenance.abort();
+    let _ = maintenance.await;
     if closed_by_command {
         close.finish(listener, session).await;
     }
 
     Ok(())
+}
+
+/// With the command lock held, reclaim any batch maintenance is finishing
+/// before it can be aborted. No retry owner remains after daemon shutdown.
+async fn shutdown_backends(state: &mut DaemonState) {
+    let _ = close_all_browser_backends(state).await;
+    state.pending_teardown.join_workers().await;
+    let pending = state.pending_teardown.take();
+    if !pending.is_empty() {
+        // Each process destructor performs its terminal kill and leader reap.
+        let _ = tokio::task::spawn_blocking(move || drop(pending)).await;
+    }
 }
 
 type IdleLock = std::pin::Pin<
@@ -799,17 +814,10 @@ async fn maintain_browser(
     if state.pending_teardown.is_empty() {
         return deadline;
     }
-    let mut pending = std::mem::take(&mut state.pending_teardown);
-    let (send, receive) = tokio::sync::oneshot::channel();
-    state.teardown_retry = Some(receive);
+    let retry = state.pending_teardown.start_retry();
     drop(state);
-
-    let _ = retry_pending_teardowns(&mut pending).await;
-    // A concurrent explicit close can collect these handles under the lock.
-    // Publish them first so neither side needs the other's lock to finish.
-    let _ = send.send(pending);
-    let mut state = shared.lock().await;
-    let _ = collect_teardown_retry(&mut state).await;
+    let _ = retry.await;
+    let state = shared.lock().await;
     if state.pending_teardown.is_empty() {
         deadline
     } else {
@@ -1725,13 +1733,11 @@ mod tests {
                 let mut guard = state.try_lock().expect("maintenance held the daemon lock");
                 assert!(guard.browser.as_ref().unwrap().client.is_transport_open());
                 assert!(guard.pending_teardown.is_empty());
-                assert!(guard.teardown_retry.is_some());
 
                 // A close arriving now must see the outstanding work and be
                 // able to collect it even while holding the command lock.
                 let mut close = std::pin::pin!(async move {
-                    collect_teardown_retry(&mut guard).await.unwrap();
-                    assert!(guard.teardown_retry.is_none());
+                    guard.pending_teardown.retry().await.unwrap();
                     assert!(guard.pending_teardown.is_empty());
                 });
                 assert!(futures_util::poll!(&mut close).is_pending());
@@ -1740,6 +1746,60 @@ mod tests {
                 let (deadline, ()) = tokio::join!(worker, close);
                 assert!(deadline.is_none());
             });
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_joins_late_chrome_and_cancelled_teardowns() {
+        use crate::native::{
+            browser_process::{leader_exited, GroupChild},
+            cdp::chrome::ChromeProcess,
+        };
+        let mut state = maintenance_state();
+        let late = process::Command::new("sleep").arg("30").spawn().unwrap();
+        let startup = GroupChild::spawn(process::Command::new("sleep").arg("30")).unwrap();
+        let retry = GroupChild::spawn(process::Command::new("sleep").arg("30")).unwrap();
+        let ids = [late.id(), startup.id(), retry.id()];
+        let pending = &state.pending_teardown;
+        pending.push(retry.into());
+        drop(pending.start_retry());
+        drop(pending.stop(startup.into()));
+        pending.defer_chrome(tokio::task::spawn_blocking(move || {
+            Ok(ChromeProcess::for_test(late))
+        }));
+        shutdown_backends(&mut state).await;
+        assert!(state.pending_teardown.is_empty());
+        for id in ids {
+            assert_eq!(
+                leader_exited(id).unwrap_err().raw_os_error(),
+                Some(libc::ECHILD)
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn cancelled_teardown_receipts_preserve_unresolved_groups() {
+        use crate::native::browser_process::{leader_exited, GroupChild};
+        let (process, mut helper) = GroupChild::exited_with_zombie();
+        let id = process.id();
+        let mut state = maintenance_state();
+        let pending = &mut state.pending_teardown;
+        drop(pending.stop(process.into()));
+        pending.join_workers().await;
+        let after_stop = pending.len();
+        drop(pending.start_retry());
+        pending.join_workers().await;
+        let after_retry = pending.len();
+        let reserved = leader_exited(id);
+        helper.wait().unwrap();
+        shutdown_backends(&mut state).await;
+        assert_eq!((after_stop, after_retry), (1, 1));
+        assert!(reserved.unwrap());
+        assert_eq!(
+            leader_exited(id).unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
     }
 
     #[cfg(unix)]

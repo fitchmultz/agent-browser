@@ -941,26 +941,7 @@ fn kill_stale_daemon(session: &str) {
             .filter(|p| is_agent_browser_process(*p))
         {
             #[cfg(unix)]
-            if let Some(pid) = positive_pid(pid) {
-                // SAFETY: All signals here target only the validated daemon PID.
-                unsafe {
-                    libc::kill(pid, libc::SIGTERM);
-                }
-                // Wait up to 1s for graceful shutdown, then force-kill
-                for _ in 0..10 {
-                    thread::sleep(Duration::from_millis(100));
-                    if unsafe { libc::kill(pid, 0) } != 0 {
-                        break;
-                    }
-                }
-                // Force-kill if still alive
-                if unsafe { libc::kill(pid, 0) } == 0 {
-                    unsafe {
-                        libc::kill(pid, libc::SIGKILL);
-                    }
-                    thread::sleep(Duration::from_millis(100));
-                }
-            }
+            terminate_stale_daemon(pid);
             #[cfg(windows)]
             {
                 let _ = Command::new("taskkill")
@@ -975,6 +956,33 @@ fn kill_stale_daemon(session: &str) {
 
     // Clean up leftover files regardless
     cleanup_stale_files(session);
+}
+
+#[cfg(unix)]
+fn terminate_stale_daemon(id: u32) {
+    let Some(pid) = positive_pid(id) else {
+        return;
+    };
+    // SAFETY: All signals here target only the validated daemon PID.
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    // Wait up to 1s for graceful shutdown, then force-kill
+    for _ in 0..10 {
+        thread::sleep(Duration::from_millis(100));
+        // SAFETY: Signal zero checks only the validated positive PID.
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return;
+        }
+    }
+    // The PID may have changed hands during the grace period.
+    if is_agent_browser_process(id) {
+        // SAFETY: The positive PID still identifies an agent-browser image.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
 }
 
 fn wait_for_daemon_exit(session: &str, timeout: Duration) -> bool {
@@ -1799,6 +1807,28 @@ mod tests {
                 "invalid PID {pid} passed a liveness probe"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_daemon_does_not_force_kill_a_changed_image() {
+        use std::io::BufRead;
+        // Simulate the PID having changed hands after its initial check.
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "trap '' TERM; echo ready; exec sleep 30"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line.trim(), "ready");
+        terminate_stale_daemon(child.id());
+        let survived = child.try_wait().unwrap().is_none();
+        let _ = child.kill();
+        child.wait().unwrap();
+        assert!(survived, "sent SIGKILL to the replacement image");
     }
 
     #[cfg(unix)]

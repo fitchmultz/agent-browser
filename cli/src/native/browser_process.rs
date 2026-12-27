@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::native::actions::{ProcessGuard, TeardownQueue};
 use crate::native::error_code;
 
 pub(crate) const MAX_ATTEMPTS: usize = 3;
@@ -27,14 +28,6 @@ pub(crate) enum LaunchFailure {
 }
 
 impl LaunchFailure {
-    pub(crate) fn conflict(message: String) -> Self {
-        Self::BindConflict(message)
-    }
-
-    pub(crate) fn fatal(message: String) -> Self {
-        Self::Fatal(message)
-    }
-
     pub(crate) fn is_bind_conflict(&self) -> bool {
         matches!(self, Self::BindConflict(_))
     }
@@ -112,22 +105,39 @@ pub(crate) fn spawn_failure(label: &str, path: &Path, error: std::io::Error) -> 
     }
 }
 
-/// The failure for a child that exited before it was ready, classified from the
-/// output it wrote.
-pub(crate) async fn exited(
-    message: String,
-    child: &mut GroupChild,
-    output: &ChildOutput,
-) -> LaunchFailure {
-    if let Err(error) = child.kill_tree() {
-        return LaunchFailure::Fatal(format!("{message}: {error}"));
+/// A cancelled probe returns the child to maintenance rather than running
+/// synchronous group teardown on the runtime worker dropping the future.
+pub(crate) struct StartingChild<'a> {
+    child: ProcessGuard<'a, GroupChild>,
+    output: ChildOutput,
+}
+
+impl<'a> StartingChild<'a> {
+    pub(crate) fn new(mut child: GroupChild, pending: &'a TeardownQueue) -> Self {
+        let output = ChildOutput::capture(&mut child);
+        Self {
+            child: ProcessGuard::new(child, pending),
+            output,
+        }
     }
-    output.wait_for_eof().await;
-    let message = format!("{message}{}", output.detail());
-    if output.is_bind_conflict() {
-        LaunchFailure::BindConflict(message)
-    } else {
-        LaunchFailure::Fatal(message)
+
+    pub(crate) fn child(&mut self) -> &mut GroupChild {
+        self.child.get()
+    }
+
+    pub(crate) fn ready(self) -> GroupChild {
+        self.child.ready()
+    }
+
+    pub(crate) async fn failed(self, message: String, competing_listener: bool) -> LaunchFailure {
+        let message = self.child.failed(message).await;
+        self.output.wait_for_eof().await;
+        let message = format!("{message}{}", self.output.detail());
+        if self.output.is_bind_conflict() || competing_listener {
+            LaunchFailure::BindConflict(message)
+        } else {
+            LaunchFailure::Fatal(message)
+        }
     }
 }
 
@@ -332,7 +342,8 @@ fn linux_process_stat(stat: &[u8]) -> Option<LinuxProcessStat> {
     Some(LinuxProcessStat {
         ppid,
         pgrp,
-        // A thread-group leader can be a zombie while its workers still run.
+        // A zombie with no remaining workers holds no execution resources,
+        // even if a container's PID 1 never reaps it.
         dead: matches!(state, "Z" | "X") && threads <= 1,
     })
 }
@@ -354,15 +365,32 @@ pub(crate) fn process_exited_or_zombie(pid: u32) -> bool {
 }
 
 #[cfg(any(target_os = "linux", all(test, unix)))]
-fn linux_group_lookup_error(error: std::io::Error) -> std::io::Result<()> {
+fn linux_can_skip_pid(
+    error: std::io::Error,
+    unrelated_uid: impl FnOnce() -> std::io::Result<bool>,
+) -> std::io::Result<bool> {
     match error.raw_os_error() {
-        Some(libc::ESRCH | libc::EACCES | libc::EPERM) => Ok(()),
+        Some(libc::ESRCH | libc::ENOENT) => Ok(true),
+        // A confirmed member or a same-UID candidate may still be running.
+        // hidepid can also hide the directory metadata of unrelated users.
+        Some(libc::EACCES | libc::EPERM) => match unrelated_uid() {
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::ENOENT | libc::ESRCH | libc::EACCES | libc::EPERM)
+                ) =>
+            {
+                Ok(true)
+            }
+            other => other,
+        },
         _ => Err(error),
     }
 }
 
 #[cfg(target_os = "linux")]
 fn only_zombies_in_group(pgid: i32) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
     // A container's PID 1 may never reap adopted helpers. Signal zero still
     // finds them, so require positive evidence of a zombie and no live member.
     let mut found = false;
@@ -380,8 +408,12 @@ fn only_zombies_in_group(pgid: i32) -> std::io::Result<bool> {
         // SAFETY: getpgid only queries the process identified by this PID.
         let group = unsafe { libc::getpgid(pid) };
         if group == -1 {
-            // /proc also lists unrelated processes we may not inspect.
-            linux_group_lookup_error(std::io::Error::last_os_error())?;
+            if !linux_can_skip_pid(std::io::Error::last_os_error(), || {
+                // SAFETY: geteuid has no arguments or preconditions.
+                Ok(entry.metadata()?.uid() != unsafe { libc::geteuid() })
+            })? {
+                return Ok(false);
+            }
             continue;
         }
         if group != pgid {
@@ -389,11 +421,12 @@ fn only_zombies_in_group(pgid: i32) -> std::io::Result<bool> {
         }
         let stat = match std::fs::read(entry.path().join("stat")) {
             Ok(stat) => stat,
-            // Processes can disappear between listing /proc and reading stat.
-            Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {
-                continue
+            Err(error) => {
+                if linux_can_skip_pid(error, || Ok(false))? {
+                    continue;
+                }
+                return Ok(false);
             }
-            Err(error) => return Err(error),
         };
         let stat = linux_process_stat(&stat)
             .ok_or_else(|| std::io::Error::other("invalid /proc process stat"))?;
@@ -421,6 +454,10 @@ fn group_exited(pgid: i32) -> std::io::Result<bool> {
         return Ok(false);
     }
     let error = std::io::Error::last_os_error();
+    #[cfg(target_os = "linux")]
+    if error.raw_os_error() == Some(libc::EPERM) {
+        return Ok(false);
+    }
     if error.raw_os_error() == Some(libc::ESRCH) {
         Ok(true)
     } else {
@@ -457,6 +494,7 @@ fn wait_for_process_group_exit(pgid: i32) -> Result<(), String> {
 
 /// Keep the raw child private: every path that reaps it must also retire
 /// permission to signal the group, even during startup or cancellation.
+#[derive(Debug)]
 pub(crate) struct GroupChild {
     child: Child,
     pub(crate) stderr: Option<ChildStderr>,
@@ -563,11 +601,17 @@ impl GroupChild {
     }
 
     /// Final teardown when no caller can take the process back. Keep the
-    /// reservation throughout this attempt, then leave only the direct child
-    /// for Drop to reap if group cleanup failed.
+    /// reservation throughout this attempt and reap the direct child before
+    /// its owner can remove its profile, even if group cleanup failed.
     pub(crate) fn finish_tree(&mut self) -> Result<(), String> {
         #[cfg(unix)]
-        return kill_group_and_wait(&mut self.child, &mut self.group.take());
+        {
+            let result = kill_group_and_wait(&mut self.child, &mut self.group.take());
+            if result.is_err() && self.child.kill().is_ok() {
+                let _ = self.child.wait();
+            }
+            result
+        }
         #[cfg(not(unix))]
         self.kill_tree()
     }
@@ -575,16 +619,12 @@ impl GroupChild {
 
 impl Drop for GroupChild {
     fn drop(&mut self) {
-        if let Err(error) = self.kill_tree() {
+        if let Err(error) = self.finish_tree() {
             use std::io::Write;
             let _ = writeln!(
                 std::io::stderr(),
                 "Failed to stop browser process tree: {error}"
             );
-            // No caller remains to retry. At least reap the leader we own.
-            if self.child.kill().is_ok() {
-                let _ = self.child.wait();
-            }
         }
     }
 }
@@ -866,11 +906,15 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn linux_group_scan_skips_private_and_vanished_pids_only() {
-        for code in [libc::ESRCH, libc::EACCES, libc::EPERM] {
-            linux_group_lookup_error(std::io::Error::from_raw_os_error(code)).unwrap();
+        let error = std::io::Error::from_raw_os_error;
+        for code in [libc::EACCES, libc::EPERM] {
+            assert!(!linux_can_skip_pid(error(code), || Ok(false)).unwrap());
+            assert!(linux_can_skip_pid(error(code), || Ok(true)).unwrap());
+            assert!(linux_can_skip_pid(error(code), || Err(error(libc::ENOENT))).unwrap());
+            assert!(linux_can_skip_pid(error(code), || Err(error(code))).unwrap());
         }
-        let error =
-            linux_group_lookup_error(std::io::Error::from_raw_os_error(libc::EIO)).unwrap_err();
+        assert!(linux_can_skip_pid(error(libc::ESRCH), || unreachable!()).unwrap());
+        let error = linux_can_skip_pid(error(libc::EIO), || unreachable!()).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EIO));
     }
 
@@ -1082,9 +1126,57 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn startup_cleanup_waits_for_the_blocking_pool() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (release, wait) = tokio::sync::oneshot::channel::<()>();
+                let (ready, started) = tokio::sync::oneshot::channel();
+                let occupied = tokio::task::spawn_blocking(move || {
+                    ready.send(()).unwrap();
+                    let _ = wait.blocking_recv();
+                });
+                started.await.unwrap();
+                let child = GroupChild::spawn(Command::new("sleep").arg("30")).unwrap();
+                let id = child.id();
+                let pending = TeardownQueue::default();
+                let mut failure =
+                    Box::pin(StartingChild::new(child, &pending).failed("startup".into(), false));
+                let pending = futures_util::poll!(&mut failure).is_pending();
+                let alive = crate::connection::is_pid_alive(id);
+                release.send(()).unwrap();
+                occupied.await.unwrap();
+                assert!(pending && alive, "startup blocked the runtime worker");
+                failure.await;
+                assert!(!crate::connection::is_pid_alive(id));
+            });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn startup_failure_retains_output_on_cleanup_error() {
+        let (child, mut helper) = GroupChild::exited_with_zombie();
+        let mut pending = TeardownQueue::default();
+        let failure = StartingChild::new(child, &pending)
+            .failed("startup".into(), true)
+            .await;
+        helper.wait().unwrap();
+        assert_eq!(pending.len(), 1);
+        pending.retry().await.unwrap();
+        assert!(failure.is_bind_conflict());
+        let message = failure.into_message();
+        assert!(message.contains("startup-error"), "{message}");
+        assert!(message.contains("browser process group"), "{message}");
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_child_with_no_output_is_a_fatal_exit() {
-        let mut child = GroupChild::spawn(
+        let child = GroupChild::spawn(
             Command::new("/bin/sh")
                 .args(["-c", "exit 1"])
                 .stdin(Stdio::null())
@@ -1092,14 +1184,9 @@ mod tests {
                 .stderr(Stdio::piped()),
         )
         .unwrap();
-        let output = ChildOutput::capture(&mut child);
-
-        let failure = exited(
-            "Lightpanda exited before it was ready".to_string(),
-            &mut child,
-            &output,
-        )
-        .await;
+        let failure = StartingChild::new(child, &TeardownQueue::default())
+            .failed("Lightpanda exited before it was ready".to_string(), false)
+            .await;
 
         assert!(!failure.is_bind_conflict());
         assert_eq!(
@@ -1119,10 +1206,11 @@ mod tests {
                 .stderr(Stdio::piped()),
         )
         .unwrap();
-        let output = ChildOutput::capture(&mut child);
         wait_for_exit(&mut child).await;
 
-        let failure = exited("Safari exited".to_string(), &mut child, &output).await;
+        let failure = StartingChild::new(child, &TeardownQueue::default())
+            .failed("Safari exited".to_string(), false)
+            .await;
 
         assert!(failure.is_bind_conflict());
         assert!(failure.into_message().contains("Address already in use"));

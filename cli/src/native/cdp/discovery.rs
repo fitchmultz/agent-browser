@@ -4,7 +4,7 @@ use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::types::BrowserVersionInfo;
-use crate::native::browser_process::{self, ChildOutput, GroupChild as Child, LaunchFailure};
+use crate::native::browser_process::{self, GroupChild, LaunchFailure, StartingChild};
 use crate::native::connect::{format_transport_error, is_tls_failure, read_bounded_body};
 
 /// Default timeout for CDP discovery HTTP requests.
@@ -513,20 +513,24 @@ fn redirects_to_origin(previous: &[url::Url], next: &url::Url) -> bool {
 /// answer that does not come from this launch's own process.
 pub(crate) async fn wait_for_cdp(
     label: &str,
-    child: &mut Child,
+    mut startup: StartingChild<'_>,
     port: u16,
-    output: &ChildOutput,
     startup_timeout: Duration,
     poll_interval: Duration,
     discovery_timeout: Duration,
-) -> Result<String, LaunchFailure> {
+) -> Result<(GroupChild, String), LaunchFailure> {
     let deadline = Instant::now() + startup_timeout;
     let mut last_probe = None;
     let mut competing_listener = false;
 
     loop {
-        if let Ok(Some(status)) = child.try_wait() {
-            return Err(exited(label, Some(status), last_probe.as_deref(), child, output).await);
+        if let Ok(Some(status)) = startup.child().try_wait() {
+            return Err(startup
+                .failed(
+                    exit_message(label, Some(status), last_probe.as_deref()),
+                    competing_listener,
+                )
+                .await);
         }
 
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -536,11 +540,15 @@ pub(crate) async fn wait_for_cdp(
         )
         .await
         {
-            Ok(Ok(url)) => match child.try_wait() {
+            Ok(Ok(url)) => match startup.child().try_wait() {
                 Ok(None) => {
-                    match browser_process::listening_port_ownership(child.id(), port).await {
+                    match browser_process::listening_port_ownership(startup.child().id(), port)
+                        .await
+                    {
                         browser_process::PortOwnership::Owned
-                        | browser_process::PortOwnership::Unknown => return Ok(url),
+                        | browser_process::PortOwnership::Unknown => {
+                            return Ok((startup.ready(), url))
+                        }
                         browser_process::PortOwnership::OtherProcess => {
                             competing_listener = true;
                             last_probe =
@@ -548,7 +556,14 @@ pub(crate) async fn wait_for_cdp(
                         }
                     }
                 }
-                _ => return Err(exited(label, None, last_probe.as_deref(), child, output).await),
+                _ => {
+                    return Err(startup
+                        .failed(
+                            exit_message(label, None, last_probe.as_deref()),
+                            competing_listener,
+                        )
+                        .await)
+                }
             },
             Ok(Err(error)) => last_probe = Some(error),
             Err(_) => last_probe = Some("CDP discovery exceeded the startup deadline".to_string()),
@@ -556,16 +571,11 @@ pub(crate) async fn wait_for_cdp(
 
         if Instant::now() >= deadline {
             let message = format!(
-                "driver_failed_to_start: Timed out after {}ms waiting for {label} CDP endpoint on port {port}{}{}",
+                "driver_failed_to_start: Timed out after {}ms waiting for {label} CDP endpoint on port {port}{}",
                 startup_timeout.as_millis(),
                 probe_detail(last_probe.as_deref()),
-                output.detail()
             );
-            return Err(if competing_listener {
-                LaunchFailure::conflict(message)
-            } else {
-                LaunchFailure::fatal(message)
-            });
+            return Err(startup.failed(message, competing_listener).await);
         }
 
         tokio::time::sleep(poll_interval.min(deadline.saturating_duration_since(Instant::now())))
@@ -573,25 +583,18 @@ pub(crate) async fn wait_for_cdp(
     }
 }
 
-async fn exited(
+fn exit_message(
     label: &str,
     status: Option<std::process::ExitStatus>,
     last_probe: Option<&str>,
-    child: &mut Child,
-    output: &ChildOutput,
-) -> LaunchFailure {
+) -> String {
     let status = status
         .map(|status| format!(" (status: {status})"))
         .unwrap_or_default();
-    browser_process::exited(
-        format!(
-            "driver_failed_to_start: {label} exited before CDP became ready{status}{}",
-            probe_detail(last_probe)
-        ),
-        child,
-        output,
+    format!(
+        "driver_failed_to_start: {label} exited before CDP became ready{status}{}",
+        probe_detail(last_probe)
     )
-    .await
 }
 
 fn probe_detail(last_probe: Option<&str>) -> String {

@@ -582,7 +582,7 @@ impl FirefoxProcess {
 
 impl Drop for FirefoxProcess {
     fn drop(&mut self) {
-        if let Err(error) = self.kill() {
+        if let Err(error) = self.finish_process() {
             use std::io::Write;
             let _ = writeln!(std::io::stderr(), "Failed to stop Firefox: {error}");
         }
@@ -1052,6 +1052,39 @@ mod tests {
         process.kill().unwrap();
         assert_eq!(
             leader_exited(id).unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn firefox_drop_attempts_terminal_group_cleanup_once() {
+        const CHILD: &str = "AGENT_BROWSER_TEST_FIREFOX_DROP";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--nocapture", "--exact", "native::bidi::firefox::tests::firefox_drop_attempts_terminal_group_cleanup_once"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                stderr.matches("browser process group").count(),
+                1,
+                "{stderr}"
+            );
+            return;
+        }
+        let (process, mut helper) = FirefoxProcess::draining_for_test();
+        let id = process.child.id();
+        let profile = process.profile_dir.clone();
+        drop(process);
+        helper.wait().unwrap();
+        assert!(!profile.exists());
+        assert_eq!(
+            crate::native::browser_process::leader_exited(id)
+                .unwrap_err()
+                .raw_os_error(),
             Some(libc::ECHILD)
         );
     }

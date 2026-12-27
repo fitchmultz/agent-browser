@@ -1071,7 +1071,7 @@ impl BrowserManager {
         options: LaunchOptions,
         engine: Option<&str>,
         background: bool,
-        mut defer_teardown: impl FnMut(BrowserProcess),
+        pending: &super::actions::TeardownQueue,
     ) -> Result<Self, String> {
         let engine = engine.unwrap_or("chrome");
         let deadline = Instant::now() + CHROME_STARTUP_BUDGET;
@@ -1120,7 +1120,7 @@ impl BrowserManager {
                     proxy: options.proxy.clone(),
                     port: None,
                 };
-                let lp = launch_lightpanda(&lp_options).await?;
+                let lp = launch_lightpanda(&lp_options, pending).await?;
                 let url = lp.ws_url.clone();
                 (url, BrowserProcess::Lightpanda(lp))
             }
@@ -1131,7 +1131,7 @@ impl BrowserManager {
                     port: None,
                     stealth: obscura_stealth_from_env(),
                 };
-                let ob = launch_obscura(&obscura_options).await?;
+                let ob = launch_obscura(&obscura_options, pending).await?;
                 let url = ob.ws_url.clone();
                 (url, BrowserProcess::Obscura(ob))
             }
@@ -1143,9 +1143,7 @@ impl BrowserManager {
                     Ok(Ok(Err(error))) => return Err(error),
                     Ok(Err(join)) => return Err(format!("Chrome launch task failed: {}", join)),
                     Err(_) => {
-                        tokio::spawn(async move {
-                            let _ = launch.await;
-                        });
+                        pending.defer_chrome(launch);
                         return Err(chrome_startup_timeout());
                     }
                 };
@@ -1154,6 +1152,8 @@ impl BrowserManager {
             }
         };
 
+        let mut defer_teardown =
+            |process| pending.push(super::actions::PendingTeardown::Browser(process));
         let manager = if engine == "lightpanda" {
             initialize_lightpanda_manager(ws_url, process, background, &mut defer_teardown).await?
         } else if engine == "obscura" {
@@ -5631,10 +5631,11 @@ mod tests {
         ];
         for (mut options, expected) in cases {
             options.executable_path = Some("/nonexistent/obscura".into());
-            let error = BrowserManager::launch(options, Some("obscura"), false, drop)
-                .await
-                .err()
-                .expect("unsupported option must fail before spawn");
+            let error =
+                BrowserManager::launch(options, Some("obscura"), false, &Default::default())
+                    .await
+                    .err()
+                    .expect("unsupported option must fail before spawn");
             assert!(error.contains(expected), "{error}");
         }
         assert!(validate_obscura_options(&LaunchOptions {
@@ -6587,12 +6588,12 @@ mod tests {
         ] {
             let (url, server) = initialization_server(method, false, 1, ignore_close).await;
             let (dir, options) = initialization_process(&url);
-            let error = BrowserManager::launch(options, None, false, |_| {
-                panic!("unexpected pending teardown")
-            })
-            .await
-            .err()
-            .expect("launch should fail");
+            let pending = super::super::actions::TeardownQueue::default();
+            let error = BrowserManager::launch(options, None, false, &pending)
+                .await
+                .err()
+                .expect("launch should fail");
+            assert!(pending.is_empty());
             assert!(error.contains("injected initialization failure"), "{error}");
             let observed = server.await.unwrap();
             assert!(observed[0].iter().any(|method| method == "Browser.close"));
@@ -6604,7 +6605,7 @@ mod tests {
     #[tokio::test]
     async fn failed_initialization_reserves_the_leader_until_maintenance_succeeds() {
         use crate::native::{
-            actions::{retry_pending_teardowns, tests::mock_cdp, DaemonState},
+            actions::{tests::mock_cdp, DaemonState},
             browser_process::leader_exited,
             cdp::chrome::tests::exited_chrome_with_unreaped_helper,
         };
@@ -6631,9 +6632,7 @@ mod tests {
         assert!(reserved.unwrap());
         assert_eq!(state.pending_teardown.len(), 1);
         assert!(state.browser.is_none());
-        retry_pending_teardowns(&mut state.pending_teardown)
-            .await
-            .unwrap();
+        state.pending_teardown.retry().await.unwrap();
         assert!(state.pending_teardown.is_empty());
         assert_eq!(
             leader_exited(id).unwrap_err().raw_os_error(),

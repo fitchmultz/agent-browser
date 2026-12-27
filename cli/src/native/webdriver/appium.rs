@@ -372,7 +372,7 @@ mod tests {
         assert!(alive);
         assert_eq!(session.process_state(), ProcessState::Exited);
         assert!(session.has_exited());
-        let (_, mut driver) = session.close_with_driver().await;
+        let (_, mut driver) = session.close_with_driver(None).await;
         driver.as_mut().unwrap().kill_process().unwrap();
     }
 
@@ -396,7 +396,7 @@ mod tests {
         assert_eq!(session.process_state(), ProcessState::Draining);
         session.client.mark_dead();
         let state = session.process_state();
-        let (_, driver) = session.close_with_driver().await;
+        let (_, driver) = session.close_with_driver(None).await;
         let mut driver = driver.unwrap();
         let result = driver.kill_process();
         let reserved = leader_exited(id);

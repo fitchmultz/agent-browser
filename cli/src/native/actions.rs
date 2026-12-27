@@ -768,11 +768,196 @@ pub(crate) struct ObservationCheckpoint {
 pub(super) enum PendingTeardown {
     Browser(super::browser::BrowserProcess),
     Session(SessionProcess),
+    Startup(browser_process::GroupChild),
+}
+
+#[derive(Clone, Default)]
+struct PendingProcesses {
+    handles: Arc<std::sync::Mutex<Vec<PendingTeardown>>>,
+    wake: Arc<Notify>,
+}
+
+impl PendingProcesses {
+    fn push(&self, process: PendingTeardown) {
+        self.handles.lock().unwrap().push(process);
+        self.wake.notify_one();
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct TeardownQueue {
+    pending: PendingProcesses,
+    workers: std::sync::Mutex<tokio::task::JoinSet<()>>,
+}
+
+impl TeardownQueue {
+    pub(super) fn push(&self, process: PendingTeardown) {
+        self.pending.push(process);
+    }
+
+    pub(super) fn take(&self) -> Vec<PendingTeardown> {
+        std::mem::take(&mut *self.pending.handles.lock().unwrap())
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.pending.handles.lock().unwrap().is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.pending.handles.lock().unwrap().len()
+    }
+
+    pub(super) fn defer_chrome(
+        &self,
+        launch: tokio::task::JoinHandle<Result<super::cdp::chrome::ChromeProcess, String>>,
+    ) {
+        let pending = self.pending.clone();
+        self.workers.lock().unwrap().spawn(async move {
+            if let Ok(Ok(chrome)) = launch.await {
+                pending.push(PendingTeardown::Browser(
+                    super::browser::BrowserProcess::Chrome(chrome),
+                ));
+            }
+        });
+    }
+
+    /// Schedule the entire batch before returning a future. Cancellation can
+    /// discard a receipt but never drops a process on the runtime thread.
+    fn submit(
+        &self,
+        batch: Vec<PendingTeardown>,
+        wake_on_failure: bool,
+    ) -> impl std::future::Future<Output = Result<(), String>> + 'static {
+        let pending = self.pending.clone();
+        let (tx, rx) = oneshot::channel();
+        let mut workers = self.workers.lock().unwrap();
+        while workers.try_join_next().is_some() {}
+        workers.spawn_blocking(move || {
+            let mut result = Ok(());
+            for mut process in batch {
+                if let Err(error) = process.kill() {
+                    pending.handles.lock().unwrap().push(process);
+                    result = result.and(Err(error));
+                }
+            }
+            if wake_on_failure && result.is_err() {
+                pending.wake.notify_one();
+            }
+            let _ = tx.send(result);
+        });
+        async move {
+            rx.await
+                .map_err(|_| "browser kill task was interrupted".to_string())?
+        }
+    }
+
+    pub(super) fn stop(
+        &self,
+        process: PendingTeardown,
+    ) -> impl std::future::Future<Output = Result<(), String>> + 'static {
+        self.submit(vec![process], true)
+    }
+
+    pub(super) fn start_retry(
+        &self,
+    ) -> impl std::future::Future<Output = Result<(), String>> + 'static {
+        // Maintenance arms a retry deadline. Don't wake it into a busy loop.
+        self.submit(self.take(), false)
+    }
+
+    pub(super) async fn join_workers(&mut self) {
+        while self.workers.get_mut().unwrap().join_next().await.is_some() {}
+    }
+
+    pub(super) async fn retry(&mut self) -> Result<(), String> {
+        self.join_workers().await;
+        if self.is_empty() {
+            Ok(())
+        } else {
+            self.start_retry().await
+        }
+    }
 }
 
 pub(super) enum SessionProcess {
     Driver(OwnedDriver),
     Firefox(bidi::firefox::FirefoxProcess),
+}
+
+/// Keep process ownership with the daemon across cancellable protocol operations.
+pub(super) struct ProcessGuard<'a, T: Into<PendingTeardown>> {
+    process: Option<T>,
+    pending: Option<&'a TeardownQueue>,
+}
+
+impl<'a, T: Into<PendingTeardown>> ProcessGuard<'a, T> {
+    pub(super) fn new(process: T, pending: impl Into<Option<&'a TeardownQueue>>) -> Self {
+        Self {
+            process: Some(process),
+            pending: pending.into(),
+        }
+    }
+
+    pub(super) fn get(&mut self) -> &mut T {
+        self.process.as_mut().expect("guard owns the process")
+    }
+
+    pub(super) fn ready(mut self) -> T {
+        self.process.take().expect("guard owns the process")
+    }
+
+    pub(super) async fn failed(mut self, message: String) -> String {
+        let process = self.process.take().expect("guard owns the process");
+        match self
+            .pending
+            .expect("startup has a retry owner")
+            .stop(process.into())
+            .await
+        {
+            Ok(()) => message,
+            Err(cleanup) => format!("{message}; {cleanup}"),
+        }
+    }
+}
+
+impl<T: Into<PendingTeardown>> Drop for ProcessGuard<'_, T> {
+    fn drop(&mut self) {
+        if let Some(process) = self.process.take() {
+            let process = process.into();
+            match self.pending {
+                Some(pending) => pending.push(process),
+                None => {
+                    // Standalone close was cancelled. No daemon can retry.
+                    tokio::task::spawn_blocking(move || drop(process));
+                }
+            }
+        }
+    }
+}
+
+impl From<SessionProcess> for PendingTeardown {
+    fn from(process: SessionProcess) -> Self {
+        Self::Session(process)
+    }
+}
+
+impl From<browser_process::GroupChild> for PendingTeardown {
+    fn from(child: browser_process::GroupChild) -> Self {
+        Self::Startup(child)
+    }
+}
+
+impl From<OwnedDriver> for PendingTeardown {
+    fn from(driver: OwnedDriver) -> Self {
+        Self::Session(SessionProcess::Driver(driver))
+    }
+}
+
+impl From<bidi::firefox::FirefoxProcess> for PendingTeardown {
+    fn from(firefox: bidi::firefox::FirefoxProcess) -> Self {
+        Self::Session(SessionProcess::Firefox(firefox))
+    }
 }
 
 impl PendingTeardown {
@@ -781,6 +966,7 @@ impl PendingTeardown {
             Self::Browser(process) => process.kill_and_wait(),
             Self::Session(SessionProcess::Driver(driver)) => driver.kill_process(),
             Self::Session(SessionProcess::Firefox(process)) => process.kill(),
+            Self::Startup(child) => child.kill_tree(),
         }
     }
 }
@@ -808,10 +994,7 @@ impl SessionProcess {
 pub struct DaemonState {
     pub browser: Option<BrowserManager>,
     /// Processes with closed transports are never candidates for commands.
-    pub(super) pending_teardown: Vec<PendingTeardown>,
-    /// An explicit close can collect a maintenance pass before the worker
-    /// regains the daemon lock. Its result must be sent without that lock.
-    pub(super) teardown_retry: Option<oneshot::Receiver<Vec<PendingTeardown>>>,
+    pub(super) pending_teardown: TeardownQueue,
     pub webdriver: Option<WebDriverSession>,
     pub bidi: Option<bidi::session::BidiSession>,
     pub bidi_poller: Option<bidi::stream::Poller>,
@@ -1076,7 +1259,6 @@ impl DaemonState {
     pub(super) fn defer_browser_teardown(&mut self, process: super::browser::BrowserProcess) {
         self.pending_teardown
             .push(PendingTeardown::Browser(process));
-        self.maintenance_wake.notify_one();
     }
 
     pub fn protocol(&self) -> Option<Protocol> {
@@ -1363,16 +1545,16 @@ impl DaemonState {
         if pin_tab {
             settings.set(Key::PinTab, Value::Bool(true));
         }
+        let pending_teardown = TeardownQueue::default();
         Self {
             browser: None,
-            pending_teardown: Vec::new(),
-            teardown_retry: None,
+            maintenance_wake: pending_teardown.pending.wake.clone(),
+            pending_teardown,
             webdriver: None,
             bidi: None,
             bidi_poller: None,
             #[cfg(test)]
             session_key_override: None,
-            maintenance_wake: Arc::new(Notify::new()),
             ref_map: RefMap::new(),
             snapshot_revisions: HashMap::new(),
             error_data: None,
@@ -4333,23 +4515,15 @@ pub(super) async fn stop_poppy_proxies(state: &mut DaemonState) {
     state.poppy_proxy_auth.write().await.clear();
 }
 
-async fn finish_process_close(
-    state: &mut DaemonState,
+pub(super) async fn finish_process_close(
+    pending: &TeardownQueue,
     result: Result<(), String>,
     process: Option<SessionProcess>,
 ) -> Result<(), String> {
     let Some(process) = process else {
         return result;
     };
-    let (leftover, cleanup) = super::browser::kill_shared_process(
-        PendingTeardown::Session(process),
-        PendingTeardown::kill,
-    )
-    .await;
-    if let Some(process) = leftover {
-        state.pending_teardown.push(process);
-        state.maintenance_wake.notify_one();
-    }
+    let cleanup = pending.stop(PendingTeardown::Session(process)).await;
     combine_close_results(result, cleanup)
 }
 
@@ -4363,43 +4537,16 @@ fn combine_close_results(
     }
 }
 
-pub(super) async fn retry_pending_teardowns(
-    pending: &mut Vec<PendingTeardown>,
-) -> Result<(), String> {
-    // Retry each handle once per pass, even when its leader is still alive.
-    // A failed attempt stays queued for the maintenance timer, not a busy loop.
-    let mut result = Ok(());
-    for index in (0..pending.len()).rev() {
-        let process = pending.swap_remove(index);
-        let (leftover, attempt) =
-            super::browser::kill_shared_process(process, PendingTeardown::kill).await;
-        result = result.and(attempt);
-        if let Some(process) = leftover {
-            pending.push(process);
-        }
-    }
-    result
-}
-
-pub(super) async fn collect_teardown_retry(state: &mut DaemonState) -> Result<(), String> {
-    if let Some(retry) = state.teardown_retry.as_mut() {
-        let leftovers = retry.await;
-        state.teardown_retry = None;
-        state
-            .pending_teardown
-            .extend(leftovers.map_err(|_| "browser teardown was interrupted")?);
-    }
-    Ok(())
-}
-
 pub(crate) async fn close_current_browser(state: &mut DaemonState) -> Result<(), String> {
     stop_poppy_proxies(state).await;
     let bidi_error = match state.bidi.take() {
         Some(ff) => {
             state.bidi_poller = None;
             state.pending_dialog = None;
-            let (result, process) = ff.close_for_teardown().await;
-            finish_process_close(state, result, process).await.err()
+            let (result, process) = ff.close_for_teardown(Some(&state.pending_teardown)).await;
+            finish_process_close(&state.pending_teardown, result, process)
+                .await
+                .err()
         }
         None => None,
     };
@@ -4549,9 +4696,11 @@ pub(crate) async fn close_all_browser_backends(state: &mut DaemonState) -> Resul
     let webdriver_result = match state.webdriver.take() {
         Some(mut webdriver) => {
             let exited = webdriver.has_exited();
-            let (result, driver) = webdriver.close_with_driver().await;
+            let (result, driver) = webdriver
+                .close_with_driver(Some(&state.pending_teardown))
+                .await;
             finish_process_close(
-                state,
+                &state.pending_teardown,
                 if exited { Ok(()) } else { result },
                 driver.map(SessionProcess::Driver),
             )
@@ -8183,7 +8332,7 @@ async fn launch_browser_from_settings(
         options,
         engine.as_deref(),
         state.settings.background(),
-        |process| state.defer_browser_teardown(process),
+        &state.pending_teardown,
     )
     .await?;
     let rollback_setup = state.session_setup.clone();
@@ -9382,8 +9531,15 @@ async fn launch_bidi_session(
     let require_firefox = state.settings.engine().as_deref() == Some("firefox");
     let mut session = match attach {
         Some(BidiAttach { link }) => {
-            match open_attached_bidi(link, &options, net, state.auto_dialog, require_firefox)
-                .await?
+            match open_attached_bidi(
+                link,
+                &options,
+                net,
+                state.auto_dialog,
+                require_firefox,
+                &state.pending_teardown,
+            )
+            .await?
             {
                 AttachedWebDriver::Bidi(session) => *session,
                 AttachedWebDriver::Classic(classic) => {
@@ -9396,7 +9552,16 @@ async fn launch_bidi_session(
                 }
             }
         }
-        None => BidiSession::launch(&options, net, state.auto_dialog, (&setup).into()).await?,
+        None => {
+            BidiSession::launch(
+                &options,
+                net,
+                state.auto_dialog,
+                (&setup).into(),
+                &state.pending_teardown,
+            )
+            .await?
+        }
     };
     if contained
         || state.proxy_credentials.read().await.is_some()
@@ -9404,8 +9569,7 @@ async fn launch_bidi_session(
         || !state.origin_headers.read().await.is_empty()
     {
         if let Err(error) = bidi::network::ensure_intercept(&mut session).await {
-            session.close().await;
-            return Err(error);
+            return Err(session.rollback(&state.pending_teardown, error).await);
         }
     }
     state.engine = if attached {
@@ -9425,7 +9589,7 @@ async fn launch_bidi_session(
     state.bidi = Some(session);
     if let Err(error) = set_session_pin(state, state.pin_tab) {
         if let Some(session) = state.bidi.take() {
-            session.close().await;
+            return Err(session.rollback(&state.pending_teardown, error).await);
         }
         return Err(error);
     }
@@ -9684,8 +9848,13 @@ async fn reject_bidi_link(link: BidiLink, error: String) -> String {
 
 /// Closes a WebDriver session an attach will not adopt and returns `error`,
 /// with any close failure added to it.
-async fn reject_webdriver_session(session: WebDriverSession, error: &str) -> String {
-    match session.close().await {
+async fn reject_webdriver_session(
+    pending: &TeardownQueue,
+    session: WebDriverSession,
+    error: &str,
+) -> String {
+    let (result, driver) = session.close_with_driver(Some(pending)).await;
+    match finish_process_close(pending, result, driver.map(SessionProcess::Driver)).await {
         Ok(()) => error.to_string(),
         Err(close_error) => format!(
             "{} (also failed to close the WebDriver session: {})",
@@ -9705,6 +9874,7 @@ async fn open_attached_bidi(
     net: bidi::network::NetContext,
     auto_dialog: bool,
     require_firefox: bool,
+    pending: &TeardownQueue,
 ) -> Result<AttachedWebDriver, String> {
     let needs_interception = net.needs_request_intercept().await;
     match BidiSession::open_with_fallback(
@@ -9714,6 +9884,7 @@ async fn open_attached_bidi(
         auto_dialog,
         bidi::emulation::Settings::default(),
         require_firefox,
+        pending,
     )
     .await
     {
@@ -9723,7 +9894,7 @@ async fn open_attached_bidi(
             let classic = *classic;
             let session = WebDriverSession::with_driver(classic.client, classic.owned_driver);
             if require_firefox || needs_interception {
-                Err(reject_webdriver_session(session, &message).await)
+                Err(reject_webdriver_session(pending, session, &message).await)
             } else {
                 Ok(AttachedWebDriver::Classic(Box::new(session)))
             }
@@ -9742,10 +9913,16 @@ async fn adopt_webdriver_session(
     provider: Option<&str>,
 ) -> Result<(), String> {
     if state.settings.pin_tab() && !session.is_owned_session() {
-        return Err(reject_webdriver_session(session, ATTACH_PIN_TAB_ERROR).await);
+        return Err(reject_webdriver_session(
+            &state.pending_teardown,
+            session,
+            ATTACH_PIN_TAB_ERROR,
+        )
+        .await);
     }
     if state.domain_filter.read().await.is_some() {
         return Err(reject_webdriver_session(
+            &state.pending_teardown,
             session,
             "--allowed-domains is not supported with WebDriver Classic because containment cannot be enforced",
         )
@@ -9753,6 +9930,7 @@ async fn adopt_webdriver_session(
     }
     if !state.routes.read().await.is_empty() {
         return Err(reject_webdriver_session(
+            &state.pending_teardown,
             session,
             "Active network routes are not supported with WebDriver Classic because request interception cannot be enforced",
         )
@@ -9782,6 +9960,7 @@ async fn adopt_provider_webdriver(
         Opened::Classic(session) => {
             if state.settings.engine().as_deref() == Some("firefox") {
                 return Err(reject_webdriver_session(
+                    &state.pending_teardown,
                     session,
                     "Provider did not offer WebDriver BiDi for Firefox",
                 )
@@ -9815,21 +9994,28 @@ async fn adopt_provider_bidi(
         .unwrap_or_default();
     let net = bidi::network::NetContext::from_state(state, headers);
     let require_firefox = state.settings.engine().as_deref() == Some("firefox");
-    let mut session =
-        match open_attached_bidi(link, &options, net, state.auto_dialog, require_firefox).await? {
-            AttachedWebDriver::Bidi(session) => *session,
-            AttachedWebDriver::Classic(classic) => {
-                adopt_webdriver_session(state, *classic, engine, Some(provider)).await?;
-                return Ok("webdriver");
-            }
-        };
+    let mut session = match open_attached_bidi(
+        link,
+        &options,
+        net,
+        state.auto_dialog,
+        require_firefox,
+        &state.pending_teardown,
+    )
+    .await?
+    {
+        AttachedWebDriver::Bidi(session) => *session,
+        AttachedWebDriver::Classic(classic) => {
+            adopt_webdriver_session(state, *classic, engine, Some(provider)).await?;
+            return Ok("webdriver");
+        }
+    };
     if state.proxy_credentials.read().await.is_some()
         || !state.routes.read().await.is_empty()
         || !state.origin_headers.read().await.is_empty()
     {
         if let Err(error) = bidi::network::ensure_intercept(&mut session).await {
-            session.close().await;
-            return Err(error);
+            return Err(session.rollback(&state.pending_teardown, error).await);
         }
     }
     state.engine = engine.to_string();
@@ -9843,7 +10029,7 @@ async fn adopt_provider_bidi(
     state.bidi = Some(session);
     if let Err(error) = set_session_pin(state, state.pin_tab || state.settings.pin_tab()) {
         if let Some(session) = state.bidi.take() {
-            session.close().await;
+            return Err(session.rollback(&state.pending_teardown, error).await);
         }
         return Err(error);
     }
@@ -10918,7 +11104,6 @@ async fn launch_ios(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
         ios::boot_simulator(&device.udid)?;
     }
 
-    let (appium, endpoint) = AppiumManager::connect_or_launch(Some(&device.udid)).await?;
     let defaults = AppiumManager::build_ios_capabilities(
         Some(&device.udid),
         Some(&device.name),
@@ -10926,7 +11111,13 @@ async fn launch_ios(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
     );
     let capabilities = requested_capabilities(state, cmd);
     let merged = merge_capabilities(Some(&defaults), capabilities.as_ref())?;
-    let opened = open_webdriver(&endpoint, merged, Some(OwnedDriver::Appium(appium))).await?;
+    let (appium, endpoint) = AppiumManager::connect_or_launch(Some(&device.udid)).await?;
+    let opened = open_webdriver(
+        &endpoint,
+        merged,
+        Some((OwnedDriver::Appium(appium), &state.pending_teardown)),
+    )
+    .await?;
     let backend = adopt_provider_webdriver(state, opened, "safari", "ios").await?;
     remember_webdriver_capabilities(state, capabilities);
 
@@ -10961,14 +11152,14 @@ async fn launch_local_driver(
 ) -> Result<Value, String> {
     let ((driver, endpoint), actual_port) =
         browser_process::launch_with_fresh_port(requested_driver_port(cmd)?, |port| {
-            local.launch(port, headless)
+            local.launch(port, headless, &state.pending_teardown)
         })
         .await?;
     let capabilities = requested_capabilities(state, cmd);
     let opened = open_webdriver(
         &endpoint,
         webdriver_capabilities(Some(local.name()), capabilities.as_ref()),
-        Some(OwnedDriver::Local(driver)),
+        Some((OwnedDriver::Local(driver), &state.pending_teardown)),
     )
     .await?;
     let backend = adopt_provider_webdriver(state, opened, local.name(), local.name()).await?;
@@ -11367,8 +11558,7 @@ async fn close_session(state: &mut DaemonState, session_ended: bool) -> Result<V
     close_all_browser_backends(state).await?;
     // A second close must not report success and stop maintenance while a
     // previous browser still has an unconfirmed teardown.
-    collect_teardown_retry(state).await?;
-    retry_pending_teardowns(&mut state.pending_teardown).await?;
+    state.pending_teardown.retry().await?;
     *state.poppy_guard.write().await = None;
     state.attached_target = None;
     state.active_capabilities = None;
@@ -23603,10 +23793,14 @@ pub(crate) mod tests {
     #[tokio::test]
     #[ignore = "requires Chrome"]
     async fn e2e_attached_download_fails_before_browser_or_filesystem_changes() {
-        let mut producer =
-            super::BrowserManager::launch(super::LaunchOptions::default(), None, false, drop)
-                .await
-                .unwrap();
+        let mut producer = super::BrowserManager::launch(
+            super::LaunchOptions::default(),
+            None,
+            false,
+            &Default::default(),
+        )
+        .await
+        .unwrap();
         let mut state = super::DaemonState::new();
         state.browser = Some(
             super::BrowserManager::connect_cdp(producer.get_cdp_url())
@@ -33714,9 +33908,10 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
     #[tokio::test]
     #[ignore = "requires Chrome"]
     async fn e2e_browser_use_owned_connection_preserves_plain_command_state() {
-        let mut producer = BrowserManager::launch(LaunchOptions::default(), None, false, drop)
-            .await
-            .unwrap();
+        let mut producer =
+            BrowserManager::launch(LaunchOptions::default(), None, false, &Default::default())
+                .await
+                .unwrap();
         let mut state = DaemonState::new();
         state.browser = Some(
             BrowserManager::connect_cdp(producer.get_cdp_url())
