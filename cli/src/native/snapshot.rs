@@ -4921,9 +4921,7 @@ mod perf_regressions {
                     _ => json!({}),
                 };
                 ws.send(tokio_tungstenite::tungstenite::Message::Text(
-                    json!({ "id": req["id"], "result": result })
-                        .to_string()
-                        .into(),
+                    json!({ "id": req["id"], "result": result }).to_string(),
                 ))
                 .await
                 .unwrap();
@@ -4944,29 +4942,31 @@ mod perf_regressions {
             ]
         );
 
-        let reqs = requests.lock().unwrap();
-        let groups: HashSet<String> = reqs
-            .iter()
-            .filter(|(m, _)| m == "DOM.resolveNode")
-            .filter_map(|(_, p)| p["objectGroup"].as_str().map(str::to_string))
-            .collect();
-        assert_eq!(groups.len(), 1, "all resolved nodes share one group");
-        let group = groups.into_iter().next().unwrap();
-        assert!(
-            reqs.iter().any(|(m, p)| {
-                m == "Runtime.releaseObjectGroup"
-                    && p["objectGroup"].as_str() == Some(group.as_str())
-            }),
-            "resolved object group must be released"
-        );
-        let batch_calls = reqs
-            .iter()
-            .filter(|(m, p)| m == "Runtime.callFunctionOn" && p.get("arguments").is_some())
-            .count();
-        assert_eq!(
-            batch_calls, 2,
-            "one batch call per parsed execution context"
-        );
+        {
+            let reqs = requests.lock().unwrap();
+            let groups: HashSet<String> = reqs
+                .iter()
+                .filter(|(m, _)| m == "DOM.resolveNode")
+                .filter_map(|(_, p)| p["objectGroup"].as_str().map(str::to_string))
+                .collect();
+            assert_eq!(groups.len(), 1, "all resolved nodes share one group");
+            let group = groups.into_iter().next().unwrap();
+            assert!(
+                reqs.iter().any(|(m, p)| {
+                    m == "Runtime.releaseObjectGroup"
+                        && p["objectGroup"].as_str() == Some(group.as_str())
+                }),
+                "resolved object group must be released"
+            );
+            let batch_calls = reqs
+                .iter()
+                .filter(|(m, p)| m == "Runtime.callFunctionOn" && p.get("arguments").is_some())
+                .count();
+            assert_eq!(
+                batch_calls, 2,
+                "one batch call per parsed execution context"
+            );
+        }
 
         client.close().await;
         server.abort();
@@ -5033,7 +5033,7 @@ mod perf_regressions {
                             .lock()
                             .await
                             .send(tokio_tungstenite::tungstenite::Message::Text(
-                                payload.to_string().into(),
+                                payload.to_string(),
                             ))
                             .await;
                     });
@@ -5066,7 +5066,7 @@ mod perf_regressions {
                     .lock()
                     .await
                     .send(tokio_tungstenite::tungstenite::Message::Text(
-                        json!({ "id": id, "result": result }).to_string().into(),
+                        json!({ "id": id, "result": result }).to_string(),
                     ))
                     .await
                     .unwrap();
@@ -5187,7 +5187,7 @@ mod perf_regressions {
                     _ => json!({}),
                 };
                 ws.send(tokio_tungstenite::tungstenite::Message::Text(
-                    json!({ "id": id, "result": result }).to_string().into(),
+                    json!({ "id": id, "result": result }).to_string(),
                 ))
                 .await
                 .unwrap();
@@ -5248,7 +5248,7 @@ mod perf_regressions {
                     json!({ "id": id, "result": {} })
                 };
                 ws.send(tokio_tungstenite::tungstenite::Message::Text(
-                    reply.to_string().into(),
+                    reply.to_string(),
                 ))
                 .await
                 .unwrap();
@@ -5265,19 +5265,21 @@ mod perf_regressions {
         .await;
         assert!(out.is_empty());
 
-        let reqs = requests.lock().unwrap();
-        let resolve_group = reqs
-            .iter()
-            .find(|(m, _)| m == "DOM.resolveNode")
-            .and_then(|(_, p)| p["objectGroup"].as_str())
-            .expect("expected DOM.resolveNode with objectGroup");
-        assert!(
-            reqs.iter().any(|(m, p)| {
-                m == "Runtime.releaseObjectGroup"
-                    && p["objectGroup"].as_str() == Some(resolve_group)
-            }),
-            "objectGroup must be released even when every resolve fails"
-        );
+        {
+            let reqs = requests.lock().unwrap();
+            let resolve_group = reqs
+                .iter()
+                .find(|(m, _)| m == "DOM.resolveNode")
+                .and_then(|(_, p)| p["objectGroup"].as_str())
+                .expect("expected DOM.resolveNode with objectGroup");
+            assert!(
+                reqs.iter().any(|(m, p)| {
+                    m == "Runtime.releaseObjectGroup"
+                        && p["objectGroup"].as_str() == Some(resolve_group)
+                }),
+                "objectGroup must be released even when every resolve fails"
+            );
+        }
 
         client.close().await;
         server.abort();
@@ -5329,7 +5331,7 @@ mod perf_regressions {
                                 .lock()
                                 .await
                                 .send(tokio_tungstenite::tungstenite::Message::Text(
-                                    reply.to_string().into(),
+                                    reply.to_string(),
                                 ))
                                 .await;
                         });
@@ -5372,7 +5374,7 @@ mod perf_regressions {
                     .lock()
                     .await
                     .send(tokio_tungstenite::tungstenite::Message::Text(
-                        json!({ "id": id, "result": result }).to_string().into(),
+                        json!({ "id": id, "result": result }).to_string(),
                     ))
                     .await
                     .unwrap();
