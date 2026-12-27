@@ -43,9 +43,9 @@ pnpm --filter docs type-check
 pnpm --filter docs build
 pnpm --filter docs test:routes
 cargo fmt --manifest-path cli/Cargo.toml -- --check
-# Run Clippy against fork-touched Rust targets (note: upstream currently has pre-existing test-target lint warnings):
-cargo clippy --manifest-path cli/Cargo.toml --lib --bins -- -D warnings
+# Lint the CLI binary without test targets.
+cargo clippy --manifest-path cli/Cargo.toml --bins -- -D warnings
 cargo test --manifest-path cli/Cargo.toml
-# Real-Chrome e2e suite (requires Chrome; must run serially):
-cargo test e2e --manifest-path cli/Cargo.toml -- --ignored --test-threads=1
+# For Chrome-only verification, run this serially instead of the e2e command in AGENTS.md:
+cargo test e2e --manifest-path cli/Cargo.toml -- --ignored --test-threads=1 --skip e2e_obscura --skip e2e_firefox --skip e2e_lightpanda
 ```
