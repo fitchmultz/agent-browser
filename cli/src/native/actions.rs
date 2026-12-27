@@ -765,8 +765,24 @@ pub(crate) struct ObservationCheckpoint {
     firefox: Option<super::bidi::snapshot::SnapshotCheckpoint>,
 }
 
+pub(super) enum PendingTeardown {
+    Browser(super::browser::BrowserProcess),
+    Driver(OwnedDriver),
+}
+
+impl PendingTeardown {
+    fn kill(&mut self) -> Result<(), String> {
+        match self {
+            Self::Browser(process) => process.kill_and_wait(),
+            Self::Driver(driver) => driver.kill_process(),
+        }
+    }
+}
+
 pub struct DaemonState {
     pub browser: Option<BrowserManager>,
+    /// Processes with closed transports are never candidates for commands.
+    pub(super) pending_teardown: Vec<PendingTeardown>,
     pub webdriver: Option<WebDriverSession>,
     pub bidi: Option<bidi::session::BidiSession>,
     pub bidi_poller: Option<bidi::stream::Poller>,
@@ -1314,6 +1330,7 @@ impl DaemonState {
         }
         Self {
             browser: None,
+            pending_teardown: Vec::new(),
             webdriver: None,
             bidi: None,
             bidi_poller: None,
@@ -4280,13 +4297,51 @@ pub(super) async fn stop_poppy_proxies(state: &mut DaemonState) {
     state.poppy_proxy_auth.write().await.clear();
 }
 
+async fn finish_driver_close(
+    state: &mut DaemonState,
+    result: Result<(), String>,
+    driver: Option<OwnedDriver>,
+) -> Result<(), String> {
+    let Some(driver) = driver else {
+        return result;
+    };
+    let (leftover, cleanup) =
+        super::browser::kill_shared_process(PendingTeardown::Driver(driver), PendingTeardown::kill)
+            .await;
+    if let Some(process) = leftover {
+        state.pending_teardown.push(process);
+        state.maintenance_wake.notify_one();
+    }
+    match (result, cleanup) {
+        (Err(session), Err(process)) => Err(format!("{session}; {process}")),
+        (result, Ok(())) | (Ok(()), result) => result,
+    }
+}
+
+pub(super) async fn retry_pending_teardowns(state: &mut DaemonState) -> Result<(), String> {
+    // Retry each handle once per pass, even when its leader is still alive.
+    // A failed attempt stays queued for the maintenance timer, not a busy loop.
+    let mut result = Ok(());
+    for index in (0..state.pending_teardown.len()).rev() {
+        let process = state.pending_teardown.swap_remove(index);
+        let (leftover, attempt) =
+            super::browser::kill_shared_process(process, PendingTeardown::kill).await;
+        result = result.and(attempt);
+        if let Some(process) = leftover {
+            state.pending_teardown.push(process);
+        }
+    }
+    result
+}
+
 pub(crate) async fn close_current_browser(state: &mut DaemonState) -> Result<(), String> {
     stop_poppy_proxies(state).await;
     let bidi_error = match state.bidi.take() {
         Some(ff) => {
             state.bidi_poller = None;
             state.pending_dialog = None;
-            ff.close_checked().await.err()
+            let (result, driver) = ff.close_with_driver().await;
+            finish_driver_close(state, result, driver).await.err()
         }
         None => None,
     };
@@ -4295,10 +4350,10 @@ pub(crate) async fn close_current_browser(state: &mut DaemonState) -> Result<(),
 
     let close_error = if let Some(mut mgr) = browser {
         let error = mgr.close().await.err();
-        if error.is_some() && mgr.owns_browser() {
-            // The group is still reserved by its unreaped leader. Let
-            // maintenance retry rather than blocking this worker in Drop.
-            state.browser = Some(mgr);
+        if let Some(process) = mgr.take_browser_process() {
+            state
+                .pending_teardown
+                .push(PendingTeardown::Browser(process));
             state.maintenance_wake.notify_one();
         }
         error
@@ -4439,11 +4494,8 @@ pub(crate) async fn close_all_browser_backends(state: &mut DaemonState) -> Resul
     let webdriver_result = match state.webdriver.take() {
         Some(mut webdriver) => {
             let exited = webdriver.has_exited();
-            match webdriver.close().await {
-                Ok(()) => Ok(()),
-                Err(_) if exited => Ok(()),
-                Err(error) => Err(error),
-            }
+            let (result, driver) = webdriver.close_with_driver().await;
+            finish_driver_close(state, if exited { Ok(()) } else { result }, driver).await
         }
         None => Ok(()),
     };
@@ -11248,6 +11300,9 @@ async fn close_session(state: &mut DaemonState, session_ended: bool) -> Result<V
         None => None,
     };
     close_all_browser_backends(state).await?;
+    // A second close must not report success and stop maintenance while a
+    // previous browser still has an unconfirmed teardown.
+    retry_pending_teardowns(state).await?;
     *state.poppy_guard.write().await = None;
     state.attached_target = None;
     state.active_capabilities = None;

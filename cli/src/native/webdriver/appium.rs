@@ -70,8 +70,12 @@ impl AppiumManager {
 
     async fn failed_start(&mut self, error: String) -> String {
         let mut message = format!("driver_failed_to_start: Appium failed to become ready: {error}");
-        if let Err(cleanup) = self.kill_process().await {
-            message.push_str(&format!("; {cleanup}"));
+        if let Some(mut child) = self.appium_process.take() {
+            match tokio::task::spawn_blocking(move || child.finish_tree()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(cleanup)) => message.push_str(&format!("; {cleanup}")),
+                Err(error) => message.push_str(&format!("; Appium cleanup task failed: {error}")),
+            }
         }
         if let Some(output) = &self.output {
             output.wait_for_eof().await;
@@ -158,11 +162,10 @@ impl AppiumManager {
     /// `has_exited` already reaped is only dropped: its pid may belong to
     /// another process by now, so signalling its old process group could kill
     /// something unrelated.
-    async fn kill_process(&mut self) -> Result<(), String> {
-        if let Some(mut child) = self.appium_process.take() {
-            tokio::task::spawn_blocking(move || child.finish_tree())
-                .await
-                .map_err(|error| format!("Appium cleanup task failed: {error}"))??;
+    pub(super) fn kill_process(&mut self) -> Result<(), String> {
+        if let Some(child) = self.appium_process.as_mut() {
+            child.kill_tree()?;
+            self.appium_process = None;
         }
         Ok(())
     }
@@ -382,6 +385,35 @@ mod tests {
         assert!(!manager.owns_process());
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn appium_teardown_preserves_the_group_until_retry_succeeds() {
+        use crate::native::browser_process::leader_exited;
+
+        let (child, mut helper) = Child::exited_with_zombie();
+        let id = child.id();
+        let mut manager = AppiumManager {
+            appium_process: Some(child),
+            output: None,
+            device_udid: None,
+        };
+        for _ in 0..2 {
+            assert!(manager
+                .kill_process()
+                .unwrap_err()
+                .contains("browser process group"));
+            assert!(manager.owns_process());
+            assert!(leader_exited(id).unwrap());
+        }
+        helper.wait().unwrap();
+        manager.kill_process().unwrap();
+        assert!(!manager.owns_process());
+        assert_eq!(
+            leader_exited(id).unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn kill_process_stops_the_whole_server_tree() {
@@ -393,7 +425,7 @@ mod tests {
             .parse()
             .expect("the stub server prints its child pid");
 
-        manager.kill_process().await.unwrap();
+        manager.kill_process().unwrap();
 
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while unsafe { libc::kill(grandchild, 0) } == 0 {
@@ -428,7 +460,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
-        manager.kill_process().await.unwrap();
+        manager.kill_process().unwrap();
 
         // Give the process group time to receive a signal it should never get.
         let deadline = std::time::Instant::now() + Duration::from_secs(2);

@@ -16,7 +16,7 @@ use tokio::time::Instant;
 
 use super::actions::{
     auto_save_restore_state, close_all_browser_backends, execute_command,
-    maybe_autosave_restore_state, next_autosave_deadline, DaemonState,
+    maybe_autosave_restore_state, next_autosave_deadline, retry_pending_teardowns, DaemonState,
 };
 use super::browser_process::ProcessState;
 use super::cdp::client::CdpClient;
@@ -793,6 +793,20 @@ async fn browser_maintenance(
 }
 
 async fn maintain_browser(state: &mut DaemonState, autosave_interval_ms: u64) -> Option<Instant> {
+    let _ = retry_pending_teardowns(state).await;
+    let deadline = maintain_active_browser(state, autosave_interval_ms).await;
+    if state.pending_teardown.is_empty() {
+        deadline
+    } else {
+        let retry = Instant::now() + Duration::from_millis(100);
+        Some(deadline.map_or(retry, |due| due.min(retry)))
+    }
+}
+
+async fn maintain_active_browser(
+    state: &mut DaemonState,
+    autosave_interval_ms: u64,
+) -> Option<Instant> {
     // Only reap children this daemon owns. A closed CDP transport alone says
     // nothing about whether its process exited.
     let process_state = state
@@ -1636,20 +1650,61 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn failed_close_keeps_the_unreaped_manager_for_retry() {
+    async fn failed_close_retries_without_reinstalling_the_closed_browser() {
         use crate::native::{actions::close_current_browser, browser_process::leader_exited};
 
         let (mut state, mut helper, id) = draining_browser().await;
         let result = close_current_browser(&mut state).await;
-        helper.wait().unwrap();
         assert!(result.unwrap_err().contains("browser process group"));
-        assert_eq!(
-            state.browser.as_ref().and_then(BrowserManager::process_id),
-            Some(id)
-        );
-        assert!(leader_exited(id).unwrap());
-        close_current_browser(&mut state).await.unwrap();
         assert!(state.browser.is_none());
+        assert_eq!(state.pending_teardown.len(), 1);
+        assert!(maintain_browser(&mut state, 0).await.is_some());
+        assert_eq!(state.pending_teardown.len(), 1);
+        let retry = crate::native::actions::handle_close(&mut state).await;
+        assert!(retry.unwrap_err().contains("browser process group"));
+        assert_eq!(state.pending_teardown.len(), 1);
+        assert!(leader_exited(id).unwrap());
+        helper.wait().unwrap();
+        assert!(maintain_browser(&mut state, 0).await.is_none());
+        assert!(state.pending_teardown.is_empty());
+        assert!(state.browser.is_none());
+        assert_eq!(
+            leader_exited(id).unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pending_teardown_kills_live_leaders_without_closing_the_replacement() {
+        use crate::native::{
+            actions::PendingTeardown, browser::BrowserProcess, browser_process::leader_exited,
+            cdp::chrome::ChromeProcess,
+        };
+
+        let mut state = maintenance_state();
+        let replacement = external_browser().await;
+        let client = replacement.client.clone();
+        state.browser = Some(replacement);
+        let child = process::Command::new("sleep").arg("60").spawn().unwrap();
+        let id = child.id();
+        assert!(!leader_exited(id).unwrap());
+        state
+            .pending_teardown
+            .push(PendingTeardown::Browser(BrowserProcess::Chrome(
+                ChromeProcess::for_test(child),
+            )));
+        assert_eq!(maintain_browser(&mut state, 0).await, None);
+        assert_eq!(
+            leader_exited(id).unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        assert!(state.pending_teardown.is_empty());
+        assert!(Arc::ptr_eq(
+            &state.browser.as_ref().unwrap().client,
+            &client
+        ));
+        assert!(client.is_transport_open());
     }
 
     #[cfg(target_os = "macos")]

@@ -1015,10 +1015,10 @@ const LIVENESS_PING_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Runs `kill` on the browser process off the async runtime. The handle lives in
 /// a shared slot, so it is handed back even when the blocking task panics or is
 /// cancelled: the caller never loses its only way to retry the kill.
-pub(crate) async fn kill_shared_process(
-    process: BrowserProcess,
-    kill: impl FnOnce(&mut BrowserProcess) -> Result<(), String> + Send + 'static,
-) -> (Option<BrowserProcess>, Result<(), String>) {
+pub(crate) async fn kill_shared_process<T: Send + 'static>(
+    process: T,
+    kill: impl FnOnce(&mut T) -> Result<(), String> + Send + 'static,
+) -> (Option<T>, Result<(), String>) {
     let shared = std::sync::Arc::new(std::sync::Mutex::new(Some(process)));
     let worker = std::sync::Arc::clone(&shared);
     let task = tokio::task::spawn_blocking(move || {

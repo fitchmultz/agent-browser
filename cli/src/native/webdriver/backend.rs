@@ -182,6 +182,13 @@ pub(crate) enum OwnedDriver {
 }
 
 impl OwnedDriver {
+    pub(crate) fn kill_process(&mut self) -> Result<(), String> {
+        match self {
+            Self::Local(driver) => driver.kill_process(),
+            Self::Appium(manager) => manager.kill_process(),
+        }
+    }
+
     pub(crate) fn process_state(&mut self) -> ProcessState {
         match self {
             Self::Local(driver) => driver.process_state(),
@@ -1075,10 +1082,12 @@ impl WebDriverSession {
         self.perform(ref_map, selector, Action::Fill(value)).await
     }
 
-    pub async fn close(mut self) -> Result<(), String> {
-        let result = self.client.delete_session().await;
-        let _ = self.owned_driver.take();
-        result
+    pub async fn close(self) -> Result<(), String> {
+        self.close_with_driver().await.0
+    }
+
+    pub(crate) async fn close_with_driver(mut self) -> (Result<(), String>, Option<OwnedDriver>) {
+        (self.client.delete_session().await, self.owned_driver.take())
     }
 
     pub async fn back(&self) -> Result<(), String> {

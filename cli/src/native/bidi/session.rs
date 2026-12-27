@@ -1047,7 +1047,11 @@ impl BidiSession {
     /// Undoes what it changed, releases the requests it holds for a socket that outlives this
     /// session, then runs the teardown its link owes the browser, reporting a failed teardown
     /// instead of hiding it.
-    pub async fn close_checked(mut self) -> Result<(), String> {
+    pub async fn close_checked(self) -> Result<(), String> {
+        self.close_with_driver().await.0
+    }
+
+    pub(crate) async fn close_with_driver(mut self) -> (Result<(), String>, Option<OwnedDriver>) {
         if self.started {
             self.undo_attached_changes().await;
         }
@@ -1055,6 +1059,12 @@ impl BidiSession {
             self.release_network().await.err()
         } else {
             None
+        };
+        // Keep ownership visible to undo_attached_changes above, then hand
+        // the driver to the caller for retryable process teardown.
+        let driver = match &mut self.end {
+            SessionEnd::HttpDelete(_, driver) => driver.take(),
+            _ => None,
         };
         let Self {
             end,
@@ -1064,12 +1074,13 @@ impl BidiSession {
         } = self;
         drop(dispatcher);
         let end_result = end.run(bidi).await;
-        match (release_err, end_result) {
+        let result = match (release_err, end_result) {
             (None, Ok(())) => Ok(()),
             (Some(release), Ok(())) => Err(release),
             (None, Err(end)) => Err(end),
             (Some(release), Err(end)) => Err(format!("{release}; {end}")),
-        }
+        };
+        (result, driver)
     }
 
     /// Undoes what it changed, then runs the teardown its link owes the browser.

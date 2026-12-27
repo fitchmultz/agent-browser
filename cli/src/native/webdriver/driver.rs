@@ -19,6 +19,10 @@ pub struct DriverProcess {
 }
 
 impl DriverProcess {
+    pub(super) fn kill_process(&mut self) -> Result<(), String> {
+        self.child.kill_tree()
+    }
+
     pub(crate) fn process_state(&mut self) -> browser_process::ProcessState {
         browser_process::ProcessState::from_wait(self.child.try_wait())
     }
