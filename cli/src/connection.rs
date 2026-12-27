@@ -381,9 +381,9 @@ fn loopback_endpoint_stale(port: u16) -> bool {
 }
 
 fn walk_daemons_with(check_image: impl Fn(u32) -> std::io::Result<bool>) -> DaemonInventory {
-    // current_exe() can launch a renamed CLI. Only a known name mismatch
-    // warrants probing its endpoint; unknown images never authorize signals.
-    let other_image = |pid| matches!(check_image(pid), Ok(false));
+    // A renamed or inaccessible executable can still be a live daemon.
+    // Probe the endpoint for inventory, never to authorize signals.
+    let needs_probe = |pid| !matches!(check_image(pid), Ok(true));
     let socket_dir = get_socket_dir();
     let mut inventory = DaemonInventory::default();
 
@@ -399,7 +399,7 @@ fn walk_daemons_with(check_image: impl Fn(u32) -> std::io::Result<bool>) -> Daem
             if let Ok(s) = fs::read_to_string(entry.path()) {
                 if let Ok(pid) = s.trim().parse::<u32>() {
                     let alive = is_pid_alive(pid)
-                        && !(other_image(pid)
+                        && !(needs_probe(pid)
                             && crate::read_dashboard_config()
                                 .is_some_and(|config| loopback_endpoint_stale(config.port)));
                     inventory.dashboard = Some(DashboardInfo { pid, alive });
@@ -439,7 +439,7 @@ fn walk_daemons_with(check_image: impl Fn(u32) -> std::io::Result<bool>) -> Daem
             }
         };
 
-        if !is_pid_alive(pid) || (other_image(pid) && session_endpoint_stale(&session_name)) {
+        if !is_pid_alive(pid) || (needs_probe(pid) && session_endpoint_stale(&session_name)) {
             cleanup_stale_files(&session_name);
             inventory.cleaned.push(CleanedSession {
                 name: session_name,
@@ -2398,7 +2398,9 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn walk_daemons_preserves_live_processes_with_private_images() {
+    fn walk_daemons_probes_live_and_stale_endpoints_for_unknown_images() {
+        use std::os::unix::net::UnixListener;
+
         let guard = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR", "AGENT_BROWSER_NAMESPACE"]);
         let dir = tempfile::tempdir().unwrap();
         guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
@@ -2410,18 +2412,11 @@ mod tests {
             "dashboard.pid",
             "dashboard.config",
         ];
-        for file in files {
-            fs::write(dir.path().join(file), std::process::id().to_string()).unwrap();
+        for session in ["private", "missing", "dashboard"] {
+            fs::write(get_pid_path(session), std::process::id().to_string()).unwrap();
         }
-        for code in [libc::EACCES, libc::EPERM, libc::ENOTSUP] {
-            let inventory = walk_daemons_with(|_| Err(std::io::Error::from_raw_os_error(code)));
-            assert!(inventory.cleaned.is_empty());
-            assert_eq!(inventory.sessions.len(), 1);
-            assert!(inventory.dashboard.unwrap().alive);
-            for file in files {
-                assert!(dir.path().join(file).exists(), "{file}");
-            }
-        }
+        fs::write(get_version_path("private"), "1.2.3").unwrap();
+        let private = UnixListener::bind(get_socket_path("private")).unwrap();
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         fs::write(
             dir.path().join("dashboard.config"),
@@ -2432,11 +2427,24 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let inventory = walk_daemons_with(|_| Ok(false));
+        for code in [libc::EACCES, libc::EPERM, libc::ENOTSUP] {
+            let inventory = walk_daemons_with(|_| Err(std::io::Error::from_raw_os_error(code)));
+            assert_eq!(inventory.sessions.len(), 1);
+            assert_eq!(inventory.sessions[0].name, "private");
+            assert!(!get_pid_path("missing").exists());
+            assert!(inventory.dashboard.unwrap().alive);
+            for file in files {
+                assert!(dir.path().join(file).exists(), "{file}");
+            }
+        }
+        drop(private);
+        let unknown = |_| Err(std::io::ErrorKind::PermissionDenied.into());
+        let inventory = walk_daemons_with(unknown);
+        assert!(inventory.sessions.is_empty());
         assert!(inventory.dashboard.unwrap().alive);
         assert_eq!(inventory.cleaned.len(), 1);
         drop(listener);
-        let inventory = walk_daemons_with(|_| Ok(false));
+        let inventory = walk_daemons_with(unknown);
         assert!(!inventory.dashboard.unwrap().alive);
         assert_eq!(inventory.cleaned.len(), 1);
         for file in files {
