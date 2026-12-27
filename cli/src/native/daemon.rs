@@ -1,4 +1,4 @@
-use futures_util::FutureExt;
+use futures_util::{future::FusedFuture, FutureExt};
 use serde_json::Value;
 use std::env;
 use std::fs;
@@ -18,6 +18,7 @@ use super::actions::{
     auto_save_restore_state, close_all_browser_backends, execute_command,
     maybe_autosave_restore_state, next_autosave_deadline, DaemonState,
 };
+use super::browser_process::ProcessState;
 use super::cdp::client::CdpClient;
 use super::state;
 use super::stream::{IdleActivity, StreamServer};
@@ -32,6 +33,57 @@ use crate::validation::{is_valid_session_name, session_name_error};
 pub(super) struct Startup {
     pub settings: Running,
     pub store: Arc<dyn Store>,
+}
+
+#[cfg(unix)]
+fn redirect_fd(
+    file: fs::File,
+    target: std::os::fd::RawFd,
+) -> Result<(), (std::io::Error, fs::File)> {
+    use std::os::fd::{AsRawFd, IntoRawFd};
+    let fd = file.as_raw_fd();
+    loop {
+        // SAFETY: The file owns fd throughout the call. Only daemon stdio
+        // is replaced. dup2(fd, fd) would leave FD_CLOEXEC set.
+        let result = unsafe {
+            if fd == target {
+                libc::fcntl(fd, libc::F_SETFD, 0)
+            } else {
+                libc::dup2(fd, target)
+            }
+        };
+        if result != -1 {
+            if fd == target {
+                let _ = file.into_raw_fd();
+            }
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err((error, file));
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn fill_closed_stdio() -> std::io::Result<()> {
+    // The CLI normally supplies null handles. Preserve any open descriptors
+    // when the daemon is started directly, before opening sockets or logs.
+    for target in [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+        // SAFETY: F_GETFD queries the descriptor without taking ownership.
+        if unsafe { libc::fcntl(target, libc::F_GETFD) } == -1 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EBADF) {
+                return Err(error);
+            }
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/null")?;
+            redirect_fd(file, target).map_err(|(e, _)| e)?;
+        }
+    }
+    Ok(())
 }
 
 pub async fn run_daemon(session: &str) {
@@ -112,12 +164,7 @@ pub async fn run_daemon(session: &str) {
     if env::var("AGENT_BROWSER_DEBUG").is_ok() {
         let log_path = SessionFile::Log.path_in(&socket_dir, session);
         if let Ok(file) = fs::File::create(&log_path) {
-            use std::os::unix::io::IntoRawFd;
-            let fd = file.into_raw_fd();
-            unsafe {
-                libc::dup2(fd, 2);
-                libc::close(fd);
-            }
+            let _ = redirect_fd(file, libc::STDERR_FILENO);
             let _ = writeln!(
                 std::io::stderr(),
                 "[daemon] Debug logging started for session: {}",
@@ -129,16 +176,8 @@ pub async fn run_daemon(session: &str) {
         // parent CLI drops the piped stderr handle after startup.  Cloud
         // providers (AgentCore, Browserbase, etc.) may write to stderr
         // during connection setup; a broken pipe would kill the daemon.
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::IntoRawFd;
-            if let Ok(devnull) = fs::File::create("/dev/null") {
-                let fd = devnull.into_raw_fd();
-                unsafe {
-                    libc::dup2(fd, 2);
-                    libc::close(fd);
-                }
-            }
+        if let Ok(devnull) = fs::File::create("/dev/null") {
+            let _ = redirect_fd(devnull, libc::STDERR_FILENO);
         }
     }
 
@@ -250,7 +289,7 @@ pub async fn run_daemon(session: &str) {
 
 /// Where the socket is bound until the daemon's files are written.
 #[cfg(unix)]
-fn pending_socket_path(socket_path: &std::path::Path) -> PathBuf {
+pub(crate) fn pending_socket_path(socket_path: &std::path::Path) -> PathBuf {
     socket_path.with_extension("tmp")
 }
 
@@ -396,6 +435,9 @@ async fn serve_connections(
     // Listen before accepting any command that might launch a browser.
     let mut child_exit = signal::unix::signal(signal::unix::SignalKind::child())
         .map_err(|e| format!("Failed to listen for browser exits: {e}"))?;
+    // If another branch wins the race with SIGTERM, a fresh subscription
+    // would miss the signal already delivered to the original receiver.
+    let mut shutdown = std::pin::pin!(shutdown_signal());
     let idle_timeout_ms = idle_activity.timeout().map(|t| t.ms);
     let maintenance_wake = state.maintenance_wake.clone();
     let state = Arc::new(Mutex::new(state));
@@ -444,9 +486,10 @@ async fn serve_connections(
             }
             mut s = &mut disconnect_wait => {
                 // Keep the state locked until queued commands can no longer run.
-                maintenance.abort();
                 close.drain_on_disconnect(listener, &mut connections).await;
-                let _ = close_all_browser_backends(&mut s).await;
+                shutdown_backends(&mut s).await;
+                maintenance.abort();
+                let _ = maintenance.await;
                 return Ok(());
             }
             _ = async {
@@ -494,7 +537,7 @@ async fn serve_connections(
                     );
                 }
                 let _ = auto_save_restore_state(&mut s).await;
-                let _ = close_all_browser_backends(&mut s).await;
+                shutdown_backends(&mut s).await;
                 break;
             }
             _ = idle_activity.notified() => {
@@ -508,7 +551,7 @@ async fn serve_connections(
                 closed_by_command = true;
                 break;
             }
-            _ = shutdown_signal() => {
+            _ = &mut shutdown => {
                 // Release any place the disconnect watcher has in the lock queue.
                 drop(disconnect_wait);
                 // An armed idle lock already holds a place in the lock queue;
@@ -518,13 +561,14 @@ async fn serve_connections(
                     None => state.clone().lock_owned().await,
                 };
                 let _ = auto_save_restore_state(&mut s).await;
-                let _ = close_all_browser_backends(&mut s).await;
+                shutdown_backends(&mut s).await;
                 break;
             }
         }
     }
 
     maintenance.abort();
+    let _ = maintenance.await;
     if closed_by_command {
         close.finish(listener, session).await;
     }
@@ -606,7 +650,7 @@ async fn run_socket_server(
                 }
             }
             mut s = &mut disconnect_wait => {
-                let _ = close_all_browser_backends(&mut s).await;
+                shutdown_backends(&mut s).await;
                 break;
             }
             _ = async {
@@ -651,7 +695,7 @@ async fn run_socket_server(
                     );
                 }
                 let _ = auto_save_restore_state(&mut s).await;
-                let _ = close_all_browser_backends(&mut s).await;
+                shutdown_backends(&mut s).await;
                 break;
             }
             _ = idle_activity.notified() => {
@@ -672,18 +716,31 @@ async fn run_socket_server(
                     None => state.clone().lock_owned().await,
                 };
                 let _ = auto_save_restore_state(&mut s).await;
-                let _ = close_all_browser_backends(&mut s).await;
+                shutdown_backends(&mut s).await;
                 break;
             }
         }
     }
 
     maintenance.abort();
+    let _ = maintenance.await;
     if closed_by_command {
         close.finish(listener, session).await;
     }
 
     Ok(())
+}
+
+/// With the command lock held, reclaim any batch maintenance is finishing
+/// before it can be aborted. No retry owner remains after daemon shutdown.
+async fn shutdown_backends(state: &mut DaemonState) {
+    let _ = close_all_browser_backends(state).await;
+    state.pending_teardown.join_workers().await;
+    let pending = state.pending_teardown.take();
+    if !pending.is_empty() {
+        // Each process destructor performs its terminal kill and leader reap.
+        let _ = tokio::task::spawn_blocking(move || drop(pending)).await;
+    }
 }
 
 type IdleLock = std::pin::Pin<
@@ -735,37 +792,62 @@ async fn browser_maintenance(
     wake: Arc<Notify>,
     autosave_interval_ms: u64,
 ) {
-    let mut deadline = None;
+    let mut active_deadline = None;
+    let mut retry_after = None;
+    // The queue owns the blocking worker through shutdown. Only its receipt
+    // lives here, so an old group cannot stall a replacement's event drain.
+    let mut retry = std::pin::pin!(futures_util::future::Fuse::terminated());
     loop {
+        let deadline = [active_deadline, retry_after].into_iter().flatten().min();
         tokio::select! {
             _ = wake.notified() => {}
             _ = async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {}
+            _ = &mut retry => {
+                let next = Instant::now() + Duration::from_millis(100);
+                if !state.lock().await.pending_teardown.is_empty() {
+                    retry_after = Some(next);
+                }
+                continue;
+            }
         }
         let mut state = state.lock().await;
         // Fold in wakeups that arrived while waiting for the lock. The channels
         // still hold their events; wakeups during the drain queue another pass.
         let _ = wake.notified().now_or_never();
-
-        deadline = maintain_browser(&mut state, autosave_interval_ms).await;
+        active_deadline = maintain_active_browser(&mut state, autosave_interval_ms).await;
+        if retry.is_terminated() && retry_after.is_none_or(|at| at <= Instant::now()) {
+            retry_after = None;
+            if !state.pending_teardown.is_empty() {
+                retry.set(state.pending_teardown.start_retry().fuse());
+            }
+        }
     }
 }
 
-async fn maintain_browser(state: &mut DaemonState, autosave_interval_ms: u64) -> Option<Instant> {
+async fn maintain_active_browser(
+    state: &mut DaemonState,
+    autosave_interval_ms: u64,
+) -> Option<Instant> {
     // Only reap children this daemon owns. A closed CDP transport alone says
     // nothing about whether its process exited.
-    let process_exited = state
+    let process_state = state
         .browser
         .as_mut()
-        .map(|mgr| mgr.has_process_exited())
-        .or_else(|| state.bidi.as_mut().map(|ff| ff.has_exited()))
-        .or_else(|| state.webdriver.as_mut().map(|wb| wb.has_exited()))
-        .unwrap_or(false);
-    if process_exited {
-        let _ = close_all_browser_backends(state).await;
-        return None;
-    }
+        .map(|mgr| mgr.process_state())
+        .or_else(|| state.bidi.as_mut().map(|ff| ff.process_state()))
+        .or_else(|| state.webdriver.as_mut().map(|wb| wb.process_state()))
+        .unwrap_or(ProcessState::Running);
+    let draining_deadline = match process_state {
+        ProcessState::Exited => {
+            let _ = close_all_browser_backends(state).await;
+            return None;
+        }
+        // Orphaned helpers report to init, not to our SIGCHLD listener.
+        ProcessState::Draining => Some(Instant::now() + Duration::from_millis(100)),
+        ProcessState::Running => None,
+    };
     if state.browser.is_none() && state.bidi.is_none() {
-        return None;
+        return draining_deadline;
     }
 
     // Drain dialogs before checking the deadline, so a save never runs
@@ -792,11 +874,14 @@ async fn maintain_browser(state: &mut DaemonState, autosave_interval_ms: u64) ->
     } else {
         autosave
     };
-    if state.bidi_release_pending() {
-        Some(autosave.map_or(retry, |due| due.min(retry)))
-    } else {
-        autosave
-    }
+    [
+        autosave,
+        draining_deadline,
+        state.bidi_release_pending().then_some(retry),
+    ]
+    .into_iter()
+    .flatten()
+    .min()
 }
 
 /// Orders a `close` between the connection that handled it and the accept
@@ -961,7 +1046,7 @@ fn close_completed_response(action: &str, response: &Value) -> bool {
     result["success"] == true && result["data"]["closed"] == true
 }
 
-async fn shutdown_signal() {
+fn shutdown_signal() -> impl std::future::Future<Output = ()> {
     #[cfg(unix)]
     {
         let mut sigint = match signal::unix::signal(signal::unix::SignalKind::interrupt()) {
@@ -990,15 +1075,17 @@ async fn shutdown_signal() {
             }
         };
 
-        tokio::select! {
-            _ = sigint.recv() => {}
-            _ = sigterm.recv() => {}
-            _ = sighup.recv() => {}
+        async move {
+            tokio::select! {
+                _ = sigint.recv() => {}
+                _ = sigterm.recv() => {}
+                _ = sighup.recv() => {}
+            }
         }
     }
 
     #[cfg(windows)]
-    {
+    async {
         if let Err(e) = signal::ctrl_c().await {
             let _ = writeln!(std::io::stderr(), "Failed to install Ctrl+C handler: {}", e);
             process::exit(1);
@@ -1021,6 +1108,157 @@ mod tests {
     use super::*;
     use crate::native::{actions::tests::mock_cdp, browser::BrowserManager};
     use crate::session_settings::{resolve_idle_timeout, IdleTimeout, MemStore};
+
+    #[cfg(unix)]
+    #[test]
+    fn redirect_fd_keeps_reused_stdio_descriptors_open() {
+        use std::os::fd::AsRawFd;
+
+        // Only change the test subprocess's standard descriptors.
+        const LOG: &str = "TEST_DAEMON_STDERR_LOG";
+        if let Some(path) = env::var_os(LOG) {
+            for target in [libc::STDIN_FILENO, libc::STDOUT_FILENO] {
+                // SAFETY: This subprocess runs only this test and owns its stdio.
+                assert_eq!(unsafe { libc::close(target) }, 0);
+            }
+            fill_closed_stdio().unwrap();
+            // SAFETY: This subprocess owns stderr. Opening the log must obtain
+            // descriptor 2, proving that 0 and 1 remained open as well.
+            assert_eq!(unsafe { libc::close(libc::STDERR_FILENO) }, 0);
+            let file = fs::File::create(path).unwrap();
+            assert_eq!(file.as_raw_fd(), libc::STDERR_FILENO);
+            redirect_fd(file, libc::STDERR_FILENO).unwrap();
+            // exec must retain all three descriptors, including the aliases.
+            assert!(process::Command::new("sh")
+                .args(["-c", "true <&0 && true >&1 && printf ready >&2"])
+                .status()
+                .unwrap()
+                .success());
+            return;
+        }
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let status = process::Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "native::daemon::tests::redirect_fd_keeps_reused_stdio_descriptors_open",
+            ])
+            .env(LOG, log.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(fs::read(log.path()).unwrap(), b"ready");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_redirection_returns_the_open_source() {
+        let file = tempfile::tempfile().unwrap();
+        let (error, mut file) = redirect_fd(file, -1).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EBADF));
+        file.write_all(b"still open").unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closed_stderr_does_not_replace_the_runtime_reactor() {
+        const LOG: &str = "TEST_DAEMON_RUNTIME_LOG";
+        if let Some(path) = env::var_os(LOG) {
+            // Rust may have filled fd 2 at exec. Recreate the vacancy just
+            // before daemon startup in this isolated, single-test process.
+            // SAFETY: Only the subprocess's own stderr is closed.
+            unsafe { libc::close(libc::STDERR_FILENO) };
+            let runtime = crate::build_daemon_runtime();
+            // Check fd 2 before redirecting it: never overwrite a reactor fd
+            // even if startup regresses.
+            use std::os::unix::fs::MetadataExt;
+            let mut stat = std::mem::MaybeUninit::uninit();
+            // SAFETY: fstat initializes stat on success; the descriptor is only queried.
+            let device = unsafe {
+                assert_eq!(libc::fstat(libc::STDERR_FILENO, stat.as_mut_ptr()), 0);
+                stat.assume_init().st_rdev as u64
+            };
+            assert_eq!(device, fs::metadata("/dev/null").unwrap().rdev());
+            runtime.block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                redirect_fd(fs::File::create(path).unwrap(), libc::STDERR_FILENO).unwrap();
+                let addr = listener.local_addr().unwrap();
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    tokio::try_join!(listener.accept(), tokio::net::TcpStream::connect(addr))
+                        .unwrap();
+                    assert!(tokio::process::Command::new("sh")
+                        .args(["-c", "printf ready >&2"])
+                        .status()
+                        .await
+                        .unwrap()
+                        .success());
+                })
+                .await
+                .unwrap();
+            });
+            return;
+        }
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let status = process::Command::new("sh")
+            .args(["-c", "exec \"$@\" 2>&-", "sh"])
+            .arg(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "native::daemon::tests::closed_stderr_does_not_replace_the_runtime_reactor",
+            ])
+            .env(LOG, log.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(fs::read(log.path()).unwrap(), b"ready");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sigterm_survives_concurrent_daemon_activity() {
+        // Never deliver a real shutdown signal to a shared test process.
+        const CHILD: &str = "TEST_DAEMON_SIGNAL_CHILD";
+        if env::var_os(CHILD).is_none() {
+            let status = process::Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "native::daemon::tests::sigterm_survives_concurrent_daemon_activity",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        crate::build_daemon_runtime().block_on(async {
+            let mut delivered =
+                signal::unix::signal(signal::unix::SignalKind::terminate()).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            // select! randomizes its starting branch. Make activity and a
+            // delivered SIGTERM ready together, exercising both orders.
+            for round in 0..32 {
+                let listener =
+                    tokio::net::UnixListener::bind(dir.path().join(round.to_string())).unwrap();
+                let activity = Arc::new(IdleActivity::new());
+                let mut server = std::pin::pin!(serve_connections(
+                    listener,
+                    "test",
+                    maintenance_state(),
+                    activity.clone(),
+                    0
+                ));
+                assert!(futures_util::poll!(&mut server).is_pending());
+                activity.mark();
+                // SAFETY: This test subprocess has installed its SIGTERM listener.
+                assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    delivered.recv().await.unwrap();
+                    server.await.unwrap();
+                })
+                .await
+                .expect("concurrent activity lost SIGTERM");
+            }
+        });
+    }
 
     #[cfg(unix)]
     #[tokio::test]
@@ -1416,6 +1654,335 @@ mod tests {
         DaemonState::with_store(Running::defaults(), Arc::new(MemStore::default()))
     }
 
+    #[cfg(target_os = "macos")]
+    async fn draining_browser() -> (DaemonState, std::process::Child, u32) {
+        use crate::native::{
+            browser::BrowserProcess, cdp::chrome::tests::exited_chrome_with_unreaped_helper,
+        };
+
+        let (process, helper) = exited_chrome_with_unreaped_helper();
+        let id = process.id();
+        let (client, _) = mock_cdp(|_| Ok(Value::Null)).await;
+        let mut state = maintenance_state();
+        state.browser = Some(BrowserManager::for_test_with_process(
+            client,
+            String::new(),
+            BrowserProcess::Chrome(process),
+        ));
+        (state, helper, id)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(start_paused = true)]
+    async fn failed_close_retries_without_reinstalling_the_closed_browser() {
+        use crate::native::{actions::close_current_browser, browser_process::leader_exited};
+
+        let (mut state, mut helper, id) = draining_browser().await;
+        let result = close_current_browser(&mut state).await;
+        assert!(result.unwrap_err().contains("browser process group"));
+        assert!(state.browser.is_none());
+        assert_eq!(state.pending_teardown.len(), 1);
+        let retry = crate::native::actions::handle_close(&mut state).await;
+        assert!(retry.unwrap_err().contains("browser process group"));
+        assert_eq!(state.pending_teardown.len(), 1);
+        assert!(leader_exited(id).unwrap());
+        let wake = state.maintenance_wake.clone();
+        let shared = Arc::new(Mutex::new(state));
+        let mut worker = std::pin::pin!(browser_maintenance(shared.clone(), wake.clone(), 0));
+        assert!(futures_util::poll!(&mut worker).is_pending());
+        shared.lock().await.pending_teardown.join_workers().await;
+        assert!(futures_util::poll!(&mut worker).is_pending());
+        helper.wait().unwrap();
+
+        // A browser event must not bypass the backoff. Once it expires,
+        // maintenance should service the failed group without another event.
+        tokio::time::advance(Duration::from_millis(99)).await;
+        wake.notify_one();
+        assert!(futures_util::poll!(&mut worker).is_pending());
+        assert_eq!(shared.try_lock().unwrap().pending_teardown.len(), 1);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(futures_util::poll!(&mut worker).is_pending());
+        let mut state = shared.lock().await;
+        state.pending_teardown.join_workers().await;
+        assert!(state.pending_teardown.is_empty());
+        assert!(state.browser.is_none());
+        assert_eq!(
+            leader_exited(id).unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn browser_maintenance_services_replacement_during_a_blocked_teardown() {
+        use crate::native::browser_process::GroupChild;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (firefox, events, _) =
+                    crate::native::bidi::session::tests::fake_session().await;
+                let mut received = firefox.bidi.subscribe_matching(|_| true);
+                let mut state = maintenance_state();
+                let wake = state.maintenance_wake.clone();
+                firefox.bidi.wake_maintenance_on_events(wake.clone());
+                state.bidi = Some(firefox);
+                state.session_name = Some("replacement".into());
+                state.restore_save = "auto".into();
+                state.restore_load_failed = true;
+                let now = Instant::now();
+                state.last_autosave_attempt = Some(now);
+                let child = GroupChild::spawn(process::Command::new("sleep").arg("30")).unwrap();
+                state.pending_teardown.push(child.into());
+                let state = Arc::new(Mutex::new(state));
+                let (release, wait) = tokio::sync::oneshot::channel::<()>();
+                let blocker = tokio::task::spawn_blocking(move || wait.blocking_recv());
+                let mut worker = std::pin::pin!(browser_maintenance(state.clone(), wake, 25));
+                assert!(futures_util::poll!(&mut worker).is_pending());
+                assert!(state.try_lock().unwrap().pending_teardown.is_empty());
+                tokio::time::advance(Duration::from_millis(25)).await;
+                assert!(futures_util::poll!(&mut worker).is_pending());
+                let saved = state.try_lock().unwrap().last_autosave_attempt;
+                let event = serde_json::json!({
+                    "type": "event", "method": "browsingContext.userPromptOpened",
+                    "params": {"context": "ctx-active", "type": "confirm", "message": "replacement"}
+                });
+                events.send(event.clone()).unwrap();
+                assert_eq!(received.recv().await, Some(event));
+                assert!(futures_util::poll!(&mut worker).is_pending());
+                let dialog = state.try_lock().unwrap().pending_dialog.is_some();
+                release.send(()).unwrap();
+                blocker.await.unwrap().unwrap();
+                state.lock().await.pending_teardown.join_workers().await;
+                assert_eq!(saved, Some(now + Duration::from_millis(25)));
+                assert!(dialog, "the teardown receipt blocked a dialog wake");
+            });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_teardown_does_not_lock_out_replacement_commands() {
+        use crate::native::{
+            actions::PendingTeardown, browser::BrowserProcess, cdp::chrome::ChromeProcess,
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut state = maintenance_state();
+                state.browser = Some(external_browser().await);
+                let child = process::Command::new("sleep").arg("60").spawn().unwrap();
+                state
+                    .pending_teardown
+                    .push(PendingTeardown::Browser(BrowserProcess::Chrome(
+                        ChromeProcess::for_test(child),
+                    )));
+                let wake = state.maintenance_wake.clone();
+                let state = Arc::new(Mutex::new(state));
+                // Occupy the only blocking thread so a queued kill cannot finish.
+                let (release, wait) = tokio::sync::oneshot::channel::<()>();
+                let blocker = tokio::task::spawn_blocking(move || wait.blocking_recv());
+                let mut worker = std::pin::pin!(browser_maintenance(state.clone(), wake, 0));
+                assert!(futures_util::poll!(&mut worker).is_pending());
+                let mut guard = state.try_lock().expect("maintenance held the daemon lock");
+                assert!(guard.browser.as_ref().unwrap().client.is_transport_open());
+                assert!(guard.pending_teardown.is_empty());
+
+                // A close arriving now must see the outstanding work and be
+                // able to collect it even while holding the command lock.
+                let mut close = std::pin::pin!(async move {
+                    guard.pending_teardown.retry().await.unwrap();
+                    assert!(guard.pending_teardown.is_empty());
+                });
+                assert!(futures_util::poll!(&mut close).is_pending());
+                release.send(()).unwrap();
+                blocker.await.unwrap().unwrap();
+                close.await;
+                assert!(futures_util::poll!(&mut worker).is_pending());
+            });
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_joins_late_chrome_and_cancelled_teardowns() {
+        use crate::native::{
+            browser_process::{leader_exited, GroupChild},
+            cdp::chrome::ChromeProcess,
+        };
+        let mut state = maintenance_state();
+        let late = process::Command::new("sleep").arg("30").spawn().unwrap();
+        let startup = GroupChild::spawn(process::Command::new("sleep").arg("30")).unwrap();
+        let retry = GroupChild::spawn(process::Command::new("sleep").arg("30")).unwrap();
+        let ids = [late.id(), startup.id(), retry.id()];
+        let pending = &state.pending_teardown;
+        pending.push(retry.into());
+        drop(pending.start_retry());
+        drop(pending.stop(startup.into()));
+        pending.defer_chrome(tokio::task::spawn_blocking(move || {
+            Ok(ChromeProcess::for_test(late))
+        }));
+        shutdown_backends(&mut state).await;
+        assert!(state.pending_teardown.is_empty());
+        for id in ids {
+            assert_eq!(
+                leader_exited(id).unwrap_err().raw_os_error(),
+                Some(libc::ECHILD)
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn cancelled_teardown_receipts_preserve_unresolved_groups() {
+        use crate::native::browser_process::{leader_exited, GroupChild};
+        let (process, mut helper) = GroupChild::exited_with_zombie();
+        let id = process.id();
+        let mut state = maintenance_state();
+        let pending = &mut state.pending_teardown;
+        drop(pending.stop(process.into()));
+        pending.join_workers().await;
+        let after_stop = pending.len();
+        drop(pending.start_retry());
+        pending.join_workers().await;
+        let after_retry = pending.len();
+        let reserved = leader_exited(id);
+        helper.wait().unwrap();
+        shutdown_backends(&mut state).await;
+        assert_eq!((after_stop, after_retry), (1, 1));
+        assert!(reserved.unwrap());
+        assert_eq!(
+            leader_exited(id).unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pending_teardown_kills_live_leaders_without_closing_the_replacement() {
+        use crate::native::{
+            actions::PendingTeardown, browser::BrowserProcess, browser_process::leader_exited,
+            cdp::chrome::ChromeProcess,
+        };
+
+        let mut state = maintenance_state();
+        let replacement = external_browser().await;
+        let client = replacement.client.clone();
+        state.browser = Some(replacement);
+        let child = process::Command::new("sleep").arg("60").spawn().unwrap();
+        let id = child.id();
+        assert!(!leader_exited(id).unwrap());
+        state
+            .pending_teardown
+            .push(PendingTeardown::Browser(BrowserProcess::Chrome(
+                ChromeProcess::for_test(child),
+            )));
+        let wake = state.maintenance_wake.clone();
+        let shared = Arc::new(Mutex::new(state));
+        let mut worker = std::pin::pin!(browser_maintenance(shared.clone(), wake, 0));
+        assert!(futures_util::poll!(&mut worker).is_pending());
+        let mut state = shared.lock().await;
+        state.pending_teardown.join_workers().await;
+        assert_eq!(
+            leader_exited(id).unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        assert!(state.pending_teardown.is_empty());
+        assert!(Arc::ptr_eq(
+            &state.browser.as_ref().unwrap().client,
+            &client
+        ));
+        assert!(client.is_transport_open());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(start_paused = true)]
+    async fn draining_group_keeps_the_earlier_autosave_deadline() {
+        let (mut state, mut helper, _) = draining_browser().await;
+        state.session_name = Some("draining-autosave".into());
+        // Exercise the autosave policy without writing a session file.
+        state.restore_save = "auto".into();
+        state.restore_load_failed = true;
+        let now = Instant::now();
+        state.last_autosave_attempt = Some(now);
+        let due = maintain_active_browser(&mut state, 25).await;
+        tokio::time::advance(Duration::from_millis(25)).await;
+        maintain_active_browser(&mut state, 25).await;
+        let retry = maintain_active_browser(&mut state, 1_000).await;
+        helper.wait().unwrap();
+        assert_eq!(due, Some(now + Duration::from_millis(25)));
+        assert_eq!(state.last_autosave_attempt, due);
+        assert_eq!(state.restore_save_status, "skipped_restore_failed");
+        assert_eq!(retry, Some(Instant::now() + Duration::from_millis(100)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn idle_timeout_stops_a_draining_appium_session() {
+        use crate::native::webdriver::{
+            appium::AppiumManager,
+            backend::{OwnedDriver, WebDriverSession},
+            client::WebDriverClient,
+        };
+        use std::os::unix::process::ExitStatusExt;
+
+        let (manager, mut helper) = AppiumManager::draining_for_test();
+        let mut session = WebDriverSession::with_driver(
+            WebDriverClient::new_stub(),
+            Some(OwnedDriver::Appium(manager)),
+        );
+        assert_eq!(session.process_state(), ProcessState::Draining);
+        let mut state = maintenance_state();
+        state.webdriver = Some(session);
+        state.maintenance_wake.notify_one();
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::UnixListener::bind(dir.path().join("idle.sock")).unwrap();
+        let activity = Arc::new(IdleActivity::new());
+        activity.set_timeout(Some(IdleTimeout {
+            ms: 150,
+            is_default: false,
+        }));
+        let server = serve_connections(listener, "idle", state, activity, 0);
+        let exited = tokio::task::spawn_blocking(move || helper.wait().unwrap());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            server.await.unwrap();
+            assert_eq!(exited.await.unwrap().signal(), Some(libc::SIGKILL));
+        })
+        .await
+        .expect("draining session outlived its idle timeout");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(start_paused = true)]
+    async fn browser_maintenance_reaps_draining_group_without_another_wake() {
+        use crate::native::browser_process::leader_exited;
+
+        let (state, mut helper, id) = draining_browser().await;
+        let wake = state.maintenance_wake.clone();
+        let state = Arc::new(Mutex::new(state));
+        let mut worker = std::pin::pin!(browser_maintenance(state.clone(), wake.clone(), 0));
+        wake.notify_one();
+        assert!(futures_util::poll!(&mut worker).is_pending());
+        assert!(state.try_lock().unwrap().browser.is_some());
+        assert!(leader_exited(id).unwrap());
+        helper.wait().unwrap();
+        // No SIGCHLD listener or autosave timer to give the worker another pass.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::select! {
+            biased;
+            _ = &mut worker => panic!("maintenance stopped"),
+            state = state.lock() => assert!(state.browser.is_none()),
+        }
+        assert_eq!(
+            leader_exited(id).unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+
     #[tokio::test]
     async fn unsupported_collector_waits_for_new_work_instead_of_polling() {
         use crate::native::bidi::session::tests::{fake_session_with_replies, FakeReply};
@@ -1429,9 +1996,9 @@ mod tests {
         state.bidi = Some(firefox);
         state.request_tracking = true;
 
-        assert_eq!(maintain_browser(&mut state, 0).await, None);
+        assert_eq!(maintain_active_browser(&mut state, 0).await, None);
         state.har_recording = true;
-        assert_eq!(maintain_browser(&mut state, 0).await, None);
+        assert_eq!(maintain_active_browser(&mut state, 0).await, None);
         assert_eq!(
             calls.lock().unwrap().as_slice(),
             ["network.addDataCollector"; 2]

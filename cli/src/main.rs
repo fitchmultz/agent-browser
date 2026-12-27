@@ -1447,9 +1447,10 @@ fn run_dashboard_stop(json_mode: bool) {
     }
 
     #[cfg(unix)]
-    {
+    if let Some(pid) = connection::positive_pid(pid) {
+        // SAFETY: The target is a single validated dashboard PID.
         unsafe {
-            libc::kill(pid as i32, libc::SIGTERM);
+            libc::kill(pid, libc::SIGTERM);
         }
     }
     #[cfg(windows)]
@@ -1645,8 +1646,9 @@ fn run_close_all(flags: &Flags) {
                 let pid = &pid.unwrap_or_default();
                 if is_agent_browser_process(*pid) {
                     #[cfg(unix)]
-                    unsafe {
-                        libc::kill(*pid as i32, libc::SIGKILL);
+                    if let Some(pid) = connection::positive_pid(*pid) {
+                        // SAFETY: The target is a single validated daemon PID.
+                        unsafe { libc::kill(pid, libc::SIGKILL) };
                     }
                     #[cfg(windows)]
                     unsafe {
@@ -2773,6 +2775,12 @@ const DAEMON_WORKER_THREADS: usize = 2;
 const DAEMON_MAX_BLOCKING_THREADS: usize = 4;
 
 fn build_daemon_runtime() -> tokio::runtime::Runtime {
+    // Reserve stdio before Tokio can use a vacant slot for its reactor.
+    #[cfg(unix)]
+    if let Err(error) = native::daemon::fill_closed_stdio() {
+        eprintln!("Failed to initialize daemon stdio: {error}");
+        exit(1);
+    }
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(DAEMON_WORKER_THREADS)
         .max_blocking_threads(DAEMON_MAX_BLOCKING_THREADS)

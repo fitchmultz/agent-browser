@@ -1,9 +1,10 @@
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use super::discovery::wait_for_cdp;
-use crate::native::browser_process::{self, ChildOutput, LaunchFailure};
+use crate::native::actions::TeardownQueue;
+use crate::native::browser_process::{self, GroupChild as Child, LaunchFailure, StartingChild};
 
 const LIGHTPANDA_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const LIGHTPANDA_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -12,22 +13,21 @@ const LIGHTPANDA_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(500);
 pub struct LightpandaProcess {
     child: Child,
     pub ws_url: String,
-    output: ChildOutput,
 }
 
 impl LightpandaProcess {
-    pub fn has_exited(&mut self) -> bool {
-        self.child.try_wait().ok().flatten().is_some()
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn for_test(mut child: Child, ws_url: String) -> Self {
+        browser_process::ChildOutput::capture(&mut child);
+        Self { child, ws_url }
     }
 
-    pub fn kill(&mut self) {
-        browser_process::kill_process_tree(&mut self.child);
+    pub(crate) fn process_state(&mut self) -> browser_process::ProcessState {
+        browser_process::ProcessState::from_wait(self.child.try_wait())
     }
-}
 
-impl Drop for LightpandaProcess {
-    fn drop(&mut self) {
-        self.kill();
+    pub fn kill(&mut self) -> Result<(), String> {
+        self.child.kill_tree()
     }
 }
 
@@ -102,6 +102,7 @@ pub fn find_lightpanda() -> Option<PathBuf> {
 
 pub async fn launch_lightpanda(
     options: &LightpandaLaunchOptions,
+    pending: &TeardownQueue,
 ) -> Result<LightpandaProcess, String> {
     let binary_path = match &options.executable_path {
         Some(p) => PathBuf::from(p),
@@ -111,7 +112,7 @@ pub async fn launch_lightpanda(
     };
 
     let (process, _) = browser_process::launch_with_fresh_port(options.port, |port| {
-        launch_on_port(&binary_path, port, options)
+        launch_on_port(&binary_path, port, options, pending)
     })
     .await?;
     Ok(process)
@@ -121,6 +122,7 @@ async fn launch_on_port(
     binary_path: &Path,
     port: u16,
     options: &LightpandaLaunchOptions,
+    pending: &TeardownQueue,
 ) -> Result<LightpandaProcess, LaunchFailure> {
     let mut command = Command::new(binary_path);
     command
@@ -128,28 +130,19 @@ async fn launch_on_port(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    browser_process::own_process_group(&mut command);
-    let mut child = command
-        .spawn()
+    let child = Child::spawn(&mut command)
         .map_err(|error| browser_process::spawn_failure("Lightpanda", binary_path, error))?;
 
-    let output = ChildOutput::capture(&mut child);
-    let mut process = LightpandaProcess {
-        child,
-        ws_url: String::new(),
-        output,
-    };
-    process.ws_url = wait_for_cdp(
+    let (child, ws_url) = wait_for_cdp(
         "Lightpanda",
-        &mut process.child,
+        StartingChild::new(child, pending),
         port,
-        &process.output,
         LIGHTPANDA_STARTUP_TIMEOUT,
         LIGHTPANDA_POLL_INTERVAL,
         LIGHTPANDA_DISCOVERY_TIMEOUT,
     )
     .await?;
-    Ok(process)
+    Ok(LightpandaProcess { child, ws_url })
 }
 
 #[cfg(test)]
@@ -168,20 +161,21 @@ mod tests {
 
     #[cfg(unix)]
     fn stub_child(script: &str) -> Child {
-        Command::new("/bin/sh")
-            .args(["-c", script])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap()
+        Child::spawn(
+            Command::new("/bin/sh")
+                .args(["-c", script])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
+        .unwrap()
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn a_competing_cdp_server_never_hides_a_dead_child() {
-        let port = unused_port();
-        let listener = TokioTcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        let listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut buf = [0u8; 1024];
@@ -198,13 +192,12 @@ mod tests {
         while child.try_wait().unwrap().is_none() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let output = ChildOutput::capture(&mut child);
+        let pending = TeardownQueue::default();
 
         let failure = wait_for_cdp(
             "Lightpanda",
-            &mut child,
+            StartingChild::new(child, &pending),
             port,
-            &output,
             LIGHTPANDA_STARTUP_TIMEOUT,
             LIGHTPANDA_POLL_INTERVAL,
             LIGHTPANDA_DISCOVERY_TIMEOUT,
@@ -236,14 +229,13 @@ mod tests {
                 let _ = socket.write_all(response.as_bytes()).await;
             }
         });
-        let mut child = stub_child("sleep 0.3; echo 'bind: address already in use' >&2; exit 1");
-        let output = ChildOutput::capture(&mut child);
+        let child = stub_child("sleep 0.3; echo 'bind: address already in use' >&2; exit 1");
+        let pending = TeardownQueue::default();
 
         let failure = wait_for_cdp(
             "Lightpanda",
-            &mut child,
+            StartingChild::new(child, &pending),
             port,
-            &output,
             LIGHTPANDA_STARTUP_TIMEOUT,
             LIGHTPANDA_POLL_INTERVAL,
             LIGHTPANDA_DISCOVERY_TIMEOUT,
@@ -259,17 +251,17 @@ mod tests {
     #[tokio::test]
     async fn a_timeout_names_the_last_probe_error() {
         let port = unused_port();
-        let mut child = stub_child("sleep 30");
-        let output = ChildOutput::capture(&mut child);
+        let child = stub_child("sleep 30");
+        let id = child.id();
+        let pending = TeardownQueue::default();
         let deadline = Duration::from_millis(300);
 
         let failure = tokio::time::timeout(
             Duration::from_secs(2),
             wait_for_cdp(
                 "Lightpanda",
-                &mut child,
+                StartingChild::new(child, &pending),
                 port,
-                &output,
                 deadline,
                 LIGHTPANDA_POLL_INTERVAL,
                 LIGHTPANDA_DISCOVERY_TIMEOUT,
@@ -279,6 +271,10 @@ mod tests {
         .expect("the wait must return before the outer timeout")
         .unwrap_err();
 
+        assert!(
+            !crate::connection::is_pid_alive(id),
+            "CDP timeout left a live child"
+        );
         let message = failure.into_message();
         assert!(message.contains("Timed out after 300ms"), "{message}");
         assert!(

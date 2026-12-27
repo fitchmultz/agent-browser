@@ -9,7 +9,9 @@ use super::super::bidi::session::{BidiLink, SessionEnd, CORE_CONTEXT_EVENTS};
 use super::appium::AppiumManager;
 use super::client::{ProtocolError, WebDriverClient, ELEMENT_KEY};
 use super::driver::DriverProcess;
+use crate::native::actions::{ProcessGuard, TeardownQueue};
 use crate::native::browser::format_tab_id;
+use crate::native::browser_process::ProcessState;
 use crate::native::connect::{is_loopback_url, Endpoint};
 use crate::native::cookies::Cookie;
 use crate::native::dom_walk::DOM_ACCESS_JS;
@@ -181,6 +183,27 @@ pub(crate) enum OwnedDriver {
 }
 
 impl OwnedDriver {
+    pub(crate) fn finish_process(self) -> Result<(), String> {
+        match self {
+            Self::Local(driver) => driver.finish_process(),
+            Self::Appium(manager) => manager.finish_process(),
+        }
+    }
+
+    pub(crate) fn kill_process(&mut self) -> Result<(), String> {
+        match self {
+            Self::Local(driver) => driver.kill_process(),
+            Self::Appium(manager) => manager.kill_process(),
+        }
+    }
+
+    pub(crate) fn process_state(&mut self) -> ProcessState {
+        match self {
+            Self::Local(driver) => driver.process_state(),
+            Self::Appium(manager) => manager.process_state(),
+        }
+    }
+
     fn is_safari(&self) -> bool {
         matches!(self, OwnedDriver::Local(process) if process.driver.is_safari())
     }
@@ -390,7 +413,7 @@ impl WebDriverSession {
     pub async fn open(
         endpoint: &Endpoint,
         capabilities: Value,
-        owned_driver: Option<OwnedDriver>,
+        owned_driver: Option<(OwnedDriver, &TeardownQueue)>,
     ) -> Result<Opened, String> {
         crate::native::webdriver::backend::open(endpoint, capabilities, owned_driver).await
     }
@@ -444,14 +467,23 @@ impl WebDriverSession {
     /// Whether the driver this session spawned has exited, so callers can stop before their own
     /// timeouts. A session attached to a remote endpoint has no process of ours and never does.
     pub fn has_exited(&mut self) -> bool {
+        self.client.is_dead()
+            || match self.owned_driver.as_mut() {
+                Some(OwnedDriver::Appium(manager)) => manager.server_exited(),
+                Some(OwnedDriver::Local(driver)) => driver.leader_has_exited(),
+                None => false,
+            }
+    }
+
+    pub(crate) fn process_state(&mut self) -> ProcessState {
+        // A dead session needs explicit teardown even when an Appium server
+        // exited earlier and its helpers are still draining.
         if self.client.is_dead() {
-            return true;
+            return ProcessState::Exited;
         }
-        match self.owned_driver.as_mut() {
-            Some(OwnedDriver::Local(driver)) => driver.has_exited(),
-            Some(OwnedDriver::Appium(manager)) => manager.has_exited(),
-            None => false,
-        }
+        self.owned_driver
+            .as_mut()
+            .map_or(ProcessState::Running, OwnedDriver::process_state)
     }
 
     /// Whether the session's window is gone until the caller explicitly binds another one.
@@ -1057,10 +1089,24 @@ impl WebDriverSession {
         self.perform(ref_map, selector, Action::Fill(value)).await
     }
 
-    pub async fn close(mut self) -> Result<(), String> {
-        let result = self.client.delete_session().await;
-        let _ = self.owned_driver.take();
-        result
+    pub async fn close(self) -> Result<(), String> {
+        use crate::native::actions::SessionProcess;
+        let (result, driver) = self.close_with_driver(None).await;
+        SessionProcess::finish(result, driver.map(SessionProcess::Driver)).await
+    }
+
+    pub(crate) async fn close_with_driver(
+        mut self,
+        pending: Option<&TeardownQueue>,
+    ) -> (Result<(), String>, Option<OwnedDriver>) {
+        let driver = self
+            .owned_driver
+            .take()
+            .map(|driver| ProcessGuard::new(driver, pending));
+        (
+            self.client.delete_session().await,
+            driver.map(ProcessGuard::ready),
+        )
     }
 
     pub async fn back(&self) -> Result<(), String> {
@@ -1256,24 +1302,38 @@ impl WebDriverSession {
 pub async fn open(
     endpoint: &Endpoint,
     capabilities: Value,
-    owned_driver: Option<OwnedDriver>,
+    owned_driver: Option<(OwnedDriver, &TeardownQueue)>,
 ) -> Result<Opened, String> {
     let (retry_without_bidi, negotiated) = request_bidi(&capabilities);
-    let safari = owned_driver.as_ref().is_some_and(OwnedDriver::is_safari);
-    let client = match WebDriverClient::new_session(endpoint, negotiated).await {
+    let safari = owned_driver
+        .as_ref()
+        .is_some_and(|(driver, _)| driver.is_safari());
+    let mut startup = owned_driver.map(|(driver, pending)| ProcessGuard::new(driver, pending));
+    let mut client = WebDriverClient::new_session(endpoint, negotiated).await;
+    if retry_without_bidi
+        && client
+            .as_ref()
+            .is_err_and(|error| error.rejects_bidi_capability())
+    {
+        client = WebDriverClient::new_session(endpoint, capabilities).await;
+    }
+    let client = match client {
         Ok(client) => client,
-        Err(error) if retry_without_bidi && error.rejects_bidi_capability() => {
-            WebDriverClient::new_session(endpoint, capabilities)
-                .await
-                .map_err(|error| session_creation_error(error, safari))?
+        Err(error) => {
+            let message = session_creation_error(error, safari);
+            return Err(match startup {
+                Some(startup) => startup.failed(message).await,
+                None => message,
+            });
         }
-        Err(error) => return Err(session_creation_error(error, safari)),
     };
 
     if let Some(target) = bidi_target(
         endpoint,
         client.negotiated_capabilities(),
-        owned_driver.as_ref().is_some_and(OwnedDriver::owns_process),
+        startup
+            .as_mut()
+            .is_some_and(|guard| guard.get().owns_process()),
     ) {
         let upgrade = tokio::time::timeout(BIDI_UPGRADE_TIMEOUT, async {
             let bidi = BidiClient::connect_with_options(
@@ -1297,7 +1357,7 @@ pub async fn open(
             return Ok(Opened::Bidi {
                 link: BidiLink::new(
                     bidi,
-                    SessionEnd::HttpDelete(Box::new(client), owned_driver),
+                    SessionEnd::HttpDelete(Box::new(client), startup.map(ProcessGuard::ready)),
                     true,
                 ),
             });
@@ -1305,7 +1365,7 @@ pub async fn open(
     }
     Ok(Opened::Classic(WebDriverSession::with_driver(
         client,
-        owned_driver,
+        startup.map(ProcessGuard::ready),
     )))
 }
 
@@ -1854,6 +1914,37 @@ mod tests {
                 { "browserName": "chrome" },
             ])
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_open_failure_stops_the_owned_driver_and_retains_unresolved_groups() {
+        use std::os::unix::process::ExitStatusExt;
+        let server = spawn_scripted_http([HttpReply::status(
+            "500 Internal Server Error",
+            r#"{"value":{"error":"session not created","message":"browser crashed"}}"#,
+        )])
+        .await;
+        let (manager, mut helper) = AppiumManager::draining_for_test();
+        let mut pending = TeardownQueue::default();
+        let error = open(
+            &endpoint(server.port, Vec::new()),
+            json!({ "browserName": "safari" }),
+            Some((OwnedDriver::Appium(manager), &pending)),
+        )
+        .await
+        .err()
+        .expect("the driver rejected session creation");
+        let status = helper.wait().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        assert!(error.contains("session not created"), "{error}");
+        #[cfg(target_os = "macos")]
+        {
+            assert!(error.contains("browser process group"), "{error}");
+            assert_eq!(pending.len(), 1);
+        }
+        pending.retry().await.unwrap();
+        assert!(pending.is_empty());
     }
 
     /// An ordinary session failure must surface instead of being retried as a capability problem.

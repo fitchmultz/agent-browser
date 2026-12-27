@@ -1,9 +1,9 @@
 use serde_json::{json, Value};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use super::backend::whole;
-use crate::native::browser_process::{self, ChildOutput};
+use crate::native::browser_process::{ChildOutput, GroupChild as Child, ProcessState};
 use crate::native::connect::Endpoint;
 use crate::native::webdriver::client::WebDriverClient;
 use crate::tls::TrustOptions;
@@ -17,14 +17,21 @@ pub struct AppiumManager {
     appium_process: Option<Child>,
     /// The server's pipes, read so a chatty server cannot block on a full pipe.
     output: Option<ChildOutput>,
-    /// Whether `has_exited` already collected the server's exit status. An
-    /// unreaped child still holds its pid, so only then is the pid, and the
-    /// process group id that follows it, still ours to signal.
-    server_reaped: bool,
     pub device_udid: Option<String>,
 }
 
 impl AppiumManager {
+    #[cfg(all(test, unix))]
+    pub(crate) fn draining_for_test() -> (Self, std::process::Child) {
+        let (child, helper) = Child::exited_with_helper(Command::new("sleep").arg("30"));
+        let manager = Self {
+            appium_process: Some(child),
+            output: None,
+            device_udid: None,
+        };
+        (manager, helper)
+    }
+
     /// Connects to a running Appium server or starts one, returning the server
     /// endpoint so the caller can open the WebDriver session.
     pub async fn connect_or_launch(device_udid: Option<&str>) -> Result<(Self, Endpoint), String> {
@@ -42,7 +49,6 @@ impl AppiumManager {
                 Self {
                     appium_process: None,
                     output: None,
-                    server_reaped: false,
                     device_udid: device_udid.map(String::from),
                 },
                 endpoint,
@@ -53,24 +59,29 @@ impl AppiumManager {
         let mut manager = Self {
             appium_process: Some(child),
             output: Some(output),
-            server_reaped: false,
             device_udid: device_udid.map(String::from),
         };
         if let Err(error) = WebDriverClient::wait_until_ready(&endpoint, startup_timeout).await {
-            manager.kill_process();
-            let detail = match manager.output.as_ref() {
-                Some(output) => {
-                    output.wait_for_eof().await;
-                    output.detail()
-                }
-                None => String::new(),
-            };
-            return Err(format!(
-                "driver_failed_to_start: Appium failed to become ready: {error}{detail}"
-            ));
+            return Err(manager.failed_start(error).await);
         }
 
         Ok((manager, endpoint))
+    }
+
+    async fn failed_start(&mut self, error: String) -> String {
+        let mut message = format!("driver_failed_to_start: Appium failed to become ready: {error}");
+        if let Some(mut child) = self.appium_process.take() {
+            match tokio::task::spawn_blocking(move || child.finish_tree()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(cleanup)) => message.push_str(&format!("; {cleanup}")),
+                Err(error) => message.push_str(&format!("; Appium cleanup task failed: {error}")),
+            }
+        }
+        if let Some(output) = &self.output {
+            output.wait_for_eof().await;
+            message.push_str(&output.detail());
+        }
+        message
     }
 
     pub fn build_ios_capabilities(
@@ -146,19 +157,23 @@ impl AppiumManager {
         client.execute_actions(&actions).await
     }
 
+    pub(super) fn finish_process(mut self) -> Result<(), String> {
+        self.appium_process
+            .as_mut()
+            .map_or(Ok(()), Child::finish_tree)
+    }
+
     /// Stops the server this manager started and every process it spawned, so
     /// nothing keeps port 4723 bound after the manager goes away. A server
-    /// `has_exited` already reaped is only dropped: its pid may belong to
+    /// maintenance already reaped is only dropped: its pid may belong to
     /// another process by now, so signalling its old process group could kill
     /// something unrelated.
-    fn kill_process(&mut self) {
-        if let Some(mut child) = self.appium_process.take() {
-            if self.server_reaped {
-                let _ = child.wait();
-                return;
-            }
-            browser_process::kill_process_tree(&mut child);
+    pub(super) fn kill_process(&mut self) -> Result<(), String> {
+        if let Some(child) = self.appium_process.as_mut() {
+            child.kill_tree()?;
+            self.appium_process = None;
         }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -171,29 +186,17 @@ impl AppiumManager {
         self.appium_process.is_some()
     }
 
-    /// Whether the Appium server this manager started has exited. An attached server is never ours.
-    /// Collecting the exit status reaps the child, so teardown stops signalling
-    /// its process group from then on.
-    pub fn has_exited(&mut self) -> bool {
-        if self.server_reaped {
-            return true;
-        }
-        match self.appium_process.as_mut() {
-            Some(child) => match child.try_wait() {
-                Ok(Some(_)) => {
-                    self.server_reaped = true;
-                    true
-                }
-                Ok(None) | Err(_) => false,
-            },
-            None => false,
-        }
+    pub(crate) fn process_state(&mut self) -> ProcessState {
+        self.appium_process
+            .as_mut()
+            .map_or(ProcessState::Running, Child::observe_group)
     }
-}
 
-impl Drop for AppiumManager {
-    fn drop(&mut self) {
-        self.kill_process();
+    /// Check command usability without taking ownership away from teardown.
+    pub(super) fn server_exited(&mut self) -> bool {
+        self.appium_process
+            .as_mut()
+            .is_some_and(Child::leader_has_exited)
     }
 }
 
@@ -212,8 +215,7 @@ fn appium_command(program: &str, args: &[&str]) -> Command {
 /// pipes, so the server never blocks on a full pipe and its whole tree can be
 /// stopped later.
 fn spawn_server(command: &mut Command) -> std::io::Result<(Child, ChildOutput)> {
-    browser_process::own_process_group(command);
-    let mut child = command.spawn()?;
+    let mut child = Child::spawn(command)?;
     let output = ChildOutput::capture(&mut child);
     Ok((child, output))
 }
@@ -280,7 +282,6 @@ mod tests {
         AppiumManager {
             appium_process: Some(child),
             output: Some(output),
-            server_reaped: false,
             device_udid: None,
         }
     }
@@ -353,19 +354,126 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn webdriver_observes_appium_draining_without_stopping_sessions() {
+        use crate::native::webdriver::backend::{OwnedDriver, WebDriverSession};
+
+        let (manager, mut helper) = AppiumManager::draining_for_test();
+        let mut session = WebDriverSession::with_driver(
+            WebDriverClient::new_stub(),
+            Some(OwnedDriver::Appium(manager)),
+        );
+        let server_exited = session.has_exited();
+        let state = session.process_state();
+        let alive = helper.try_wait().unwrap().is_none();
+        helper.kill().unwrap();
+        helper.wait().unwrap();
+        assert!(server_exited);
+        assert_eq!(state, ProcessState::Draining);
+        assert!(alive);
+        assert_eq!(session.process_state(), ProcessState::Exited);
+        assert!(session.has_exited());
+        let (_, mut driver) = session.close_with_driver(None).await;
+        driver.as_mut().unwrap().kill_process().unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn dead_webdriver_client_stops_waiting_for_appium_helpers() {
+        use crate::native::browser_process::leader_exited;
+        use crate::native::webdriver::backend::{OwnedDriver, WebDriverSession};
+
+        let (child, mut helper) = Child::exited_with_zombie();
+        let id = child.id();
+        let manager = AppiumManager {
+            appium_process: Some(child),
+            output: None,
+            device_udid: None,
+        };
+        let mut session = WebDriverSession::with_driver(
+            WebDriverClient::new_stub(),
+            Some(OwnedDriver::Appium(manager)),
+        );
+        assert_eq!(session.process_state(), ProcessState::Draining);
+        session.client.mark_dead();
+        let state = session.process_state();
+        let (_, driver) = session.close_with_driver(None).await;
+        let mut driver = driver.unwrap();
+        let result = driver.kill_process();
+        let reserved = leader_exited(id);
+        helper.wait().unwrap();
+        assert_eq!(state, ProcessState::Exited);
+        assert!(result.unwrap_err().contains("browser process group"));
+        assert!(reserved.unwrap());
+        driver.kill_process().unwrap();
+        assert_eq!(
+            leader_exited(id).unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn appium_failed_cleanup_includes_server_output() {
+        let (mut child, mut helper) = Child::exited_with_zombie();
+        let output = ChildOutput::capture(&mut child);
+        let mut manager = AppiumManager {
+            appium_process: Some(child),
+            output: Some(output),
+            device_udid: None,
+        };
+        let error = manager.failed_start("probe failed".into()).await;
+        helper.wait().unwrap();
+        assert!(error.contains("probe failed"), "{error}");
+        assert!(error.contains("browser process group"), "{error}");
+        assert!(error.contains("startup-error"), "{error}");
+        assert!(!manager.owns_process());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn appium_teardown_preserves_the_group_until_retry_succeeds() {
+        use crate::native::browser_process::leader_exited;
+
+        let (child, mut helper) = Child::exited_with_zombie();
+        let id = child.id();
+        let mut manager = AppiumManager {
+            appium_process: Some(child),
+            output: None,
+            device_udid: None,
+        };
+        for _ in 0..2 {
+            assert!(manager.server_exited());
+            assert!(manager
+                .kill_process()
+                .unwrap_err()
+                .contains("browser process group"));
+            assert!(manager.owns_process());
+            assert!(leader_exited(id).unwrap());
+        }
+        helper.wait().unwrap();
+        manager.kill_process().unwrap();
+        assert!(!manager.owns_process());
+        assert_eq!(
+            leader_exited(id).unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn kill_process_stops_the_whole_server_tree() {
         // The background sleep stands in for the Appium server a wrapper
         // process starts: killing only the wrapper would orphan it.
         let mut manager = stub_manager("sleep 30 & echo $!; wait");
-        let grandchild: i32 = first_output_line(&manager)
+        let grandchild: u32 = first_output_line(&manager)
             .await
             .parse()
             .expect("the stub server prints its child pid");
 
-        manager.kill_process();
+        manager.kill_process().unwrap();
 
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while unsafe { libc::kill(grandchild, 0) } == 0 {
+        while !crate::native::browser_process::process_exited_or_zombie(grandchild) {
             assert!(
                 std::time::Instant::now() < deadline,
                 "kill_process orphaned process {grandchild}"
@@ -375,21 +483,15 @@ mod tests {
         assert!(!manager.owns_process());
     }
 
-    /// `has_exited` reaps the server, and a reaped pid can be handed to another
-    /// process, so teardown must never signal the old process group. The
-    /// background sleep stands in for whatever is still in that group: it keeps
-    /// the group alive, and signalling it would be the stale-pid kill.
+    /// A command can notice an exited server before explicit close. The
+    /// background session still belongs to us until the group drains.
     #[cfg(unix)]
     #[tokio::test]
-    async fn teardown_does_not_signal_the_group_of_a_reaped_server() {
-        let mut manager = stub_manager("sleep 30 & echo $!; sleep 0.2");
-        let leftover: i32 = first_output_line(&manager)
-            .await
-            .parse()
-            .expect("the stub server prints its child pid");
-
+    async fn teardown_stops_the_helpers_of_an_exited_server() {
+        let mut manager = stub_manager("sleep 30 & echo $!");
+        let helper: u32 = first_output_line(&manager).await.parse().unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !manager.has_exited() {
+        while !manager.server_exited() {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the stub server never exited"
@@ -397,17 +499,14 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
-        manager.kill_process();
-
-        // Give the process group time to receive a signal it should never get.
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while std::time::Instant::now() < deadline {
+        assert_eq!(manager.process_state(), ProcessState::Draining);
+        manager.kill_process().unwrap();
+        while !crate::native::browser_process::process_exited_or_zombie(helper) {
             assert!(
-                unsafe { libc::kill(leftover, 0) } == 0,
-                "teardown signalled the process group of a server it had already reaped"
+                std::time::Instant::now() < deadline,
+                "orphaned helper {helper}"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        unsafe { libc::kill(leftover, libc::SIGKILL) };
     }
 }

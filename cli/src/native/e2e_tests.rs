@@ -27416,7 +27416,9 @@ impl RunningFirefox {
 
 impl Drop for RunningFirefox {
     fn drop(&mut self) {
-        bidi_firefox::kill_tree(&mut self.child);
+        if let Err(error) = bidi_firefox::kill_tree(&mut self.child) {
+            eprintln!("Failed to stop the test Firefox: {error}");
+        }
     }
 }
 

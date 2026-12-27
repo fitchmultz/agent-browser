@@ -18,7 +18,10 @@ use super::network::{
 };
 use super::permissions;
 use super::types::UserPromptOpened;
-use crate::native::actions::{EmulatedMedia, PendingDialog};
+use crate::native::actions::{
+    finish_process_close, EmulatedMedia, PendingDialog, ProcessGuard, SessionProcess, TeardownQueue,
+};
+use crate::native::browser_process::ProcessState;
 use crate::native::cdp::chrome::LaunchOptions;
 use crate::native::interaction::PendingRelease;
 use crate::native::webdriver::backend::OwnedDriver;
@@ -148,8 +151,7 @@ impl BidiLink {
         Self::new(client, end, bound)
     }
 
-    /// Closes the socket and runs the teardown the link owes the browser. The result only reports
-    /// a failed WebDriver session deletion.
+    /// Closes the socket and reports any WebDriver session or driver cleanup failure.
     pub async fn close(self) -> Result<(), String> {
         self.end.run(self.client).await
     }
@@ -161,8 +163,7 @@ impl SessionEnd {
         matches!(self, Self::HttpDelete(_, Some(_)))
     }
 
-    /// Runs this teardown on `client`, closing the socket on every path and reporting a failed
-    /// session deletion.
+    /// Runs this teardown on `client`, closing the socket on every path.
     async fn run(self, client: Arc<BidiClient>) -> Result<(), String> {
         match self {
             SessionEnd::SessionEnd => {
@@ -176,8 +177,7 @@ impl SessionEnd {
                 client.close().await;
                 drop(client);
                 let deleted = session.delete_session().await;
-                drop(driver);
-                deleted
+                SessionProcess::finish(deleted, driver.map(SessionProcess::Driver)).await
             }
             SessionEnd::SocketOnly => {
                 client.close().await;
@@ -379,6 +379,7 @@ impl BidiSession {
         net: NetContext,
         auto_dialog: bool,
         emulation_settings: EmulationSettings,
+        pending: &TeardownQueue,
     ) -> Result<Self, String> {
         let path = find_firefox(options.executable_path.as_deref())?;
         let launch_options = options.clone();
@@ -389,13 +390,20 @@ impl BidiSession {
         .map_err(|e| format!("Firefox launch task failed: {e}"))??;
 
         let url = format!("{}/session", process.bidi_url);
-        let client = tokio::time::timeout(START_TIMEOUT, BidiClient::connect(&url))
-            .await
-            .map_err(|_| "Firefox BiDi connection timed out".to_string())??;
+        let startup = ProcessGuard::new(process, pending);
+        let client = match tokio::time::timeout(START_TIMEOUT, BidiClient::connect(&url)).await {
+            Ok(Ok(client)) => client,
+            Ok(Err(error)) => return Err(startup.failed(error).await),
+            Err(_) => {
+                return Err(startup
+                    .failed("Firefox BiDi connection timed out".into())
+                    .await)
+            }
+        };
         let link = BidiLink::new(client, SessionEnd::SessionEnd, false);
         Self::open(
             link,
-            Some(process),
+            Some((startup.ready(), pending)),
             options,
             net,
             auto_dialog,
@@ -405,18 +413,31 @@ impl BidiSession {
         .await
     }
 
+    pub(in crate::native) async fn rollback(
+        self,
+        pending: &TeardownQueue,
+        error: String,
+    ) -> String {
+        let (result, process) = self.close_for_teardown(Some(pending)).await;
+        match finish_process_close(pending, result, process).await {
+            Ok(()) => error,
+            Err(cleanup) => format!("{error}; closing the session also failed: {cleanup}"),
+        }
+    }
+
     /// Opens a session over an already-connected BiDi socket, so a probe's connection is reused
     /// instead of dialed again. `require_firefox` rejects a browser whose capabilities do not
     /// describe a supported Firefox; a pre-bound link has no capabilities to check.
     pub async fn open(
         link: BidiLink,
-        process: Option<FirefoxProcess>,
+        process: Option<(FirefoxProcess, &TeardownQueue)>,
         options: &LaunchOptions,
         net: NetContext,
         auto_dialog: bool,
         emulation_settings: EmulationSettings,
         require_firefox: bool,
     ) -> Result<Self, String> {
+        let (process, pending) = process.unzip();
         match Self::try_open(
             link,
             process,
@@ -431,7 +452,10 @@ impl BidiSession {
             Ok(session) => Ok(session),
             Err(failed) => {
                 let (session, error) = *failed;
-                Err(session.abandon(error).await)
+                Err(match pending {
+                    Some(queue) => session.rollback(queue, error).await,
+                    None => session.abandon(error).await,
+                })
             }
         }
     }
@@ -445,6 +469,7 @@ impl BidiSession {
         auto_dialog: bool,
         emulation_settings: EmulationSettings,
         require_firefox: bool,
+        pending: &TeardownQueue,
     ) -> Result<Self, OpenFallbackError> {
         match Self::try_open(
             link,
@@ -461,9 +486,9 @@ impl BidiSession {
             Err(failed) => {
                 let (session, error) = *failed;
                 Err(if require_firefox {
-                    OpenFallbackError::Failed(session.abandon(error).await)
+                    OpenFallbackError::Failed(session.rollback(pending, error).await)
                 } else {
-                    session.fall_back(error).await
+                    session.fall_back(pending, error).await
                 })
             }
         }
@@ -541,24 +566,27 @@ impl BidiSession {
 
     /// Hands back the classic session behind a link that never committed to BiDi, closing the
     /// session instead when it already owns the browser.
-    async fn fall_back(mut self, error: String) -> OpenFallbackError {
+    async fn fall_back(mut self, pending: &TeardownQueue, error: String) -> OpenFallbackError {
         if self.started {
-            return OpenFallbackError::Failed(self.abandon(error).await);
+            return OpenFallbackError::Failed(self.rollback(pending, error).await);
         }
         match std::mem::replace(&mut self.end, SessionEnd::SocketOnly).into_classic() {
-            Ok(classic) => {
+            Ok(mut classic) => {
+                let driver = classic
+                    .owned_driver
+                    .take()
+                    .map(|driver| ProcessGuard::new(driver, pending));
                 if let Err(cleanup) = self.release_network().await {
-                    self.bidi.close().await;
-                    let end =
-                        SessionEnd::HttpDelete(Box::new(classic.client), classic.owned_driver);
-                    let delete_err = end.run(self.bidi.clone()).await.err();
-                    let detail = match delete_err {
-                        Some(del) => format!("{error}; {cleanup}; {del}"),
-                        None => format!("{error}; {cleanup}"),
-                    };
-                    return OpenFallbackError::Failed(detail);
+                    self.end = SessionEnd::HttpDelete(
+                        Box::new(classic.client),
+                        driver.map(ProcessGuard::ready),
+                    );
+                    return OpenFallbackError::Failed(
+                        self.rollback(pending, format!("{error}; {cleanup}")).await,
+                    );
                 }
                 self.bidi.close().await;
+                classic.owned_driver = driver.map(ProcessGuard::ready);
                 OpenFallbackError::Fallback {
                     message: error,
                     classic: Box::new(classic),
@@ -566,7 +594,7 @@ impl BidiSession {
             }
             Err(end) => {
                 self.end = end;
-                OpenFallbackError::Failed(self.abandon(error).await)
+                OpenFallbackError::Failed(self.rollback(pending, error).await)
             }
         }
     }
@@ -838,12 +866,22 @@ impl BidiSession {
         }
     }
 
-    /// True once the Firefox process has exited or its BiDi connection has closed.
+    /// True once the browser has exited or its BiDi connection has closed.
     pub fn has_exited(&mut self) -> bool {
-        self.process
-            .as_mut()
-            .is_some_and(FirefoxProcess::has_exited)
-            || self.bidi.is_closed()
+        self.process_state() == ProcessState::Exited
+    }
+
+    pub(crate) fn process_state(&mut self) -> ProcessState {
+        // Teardown owns the group once the socket is gone. Only a live
+        // session should wait for helpers to drain on their own.
+        if self.bidi.is_closed() {
+            return ProcessState::Exited;
+        }
+        match (&mut self.process, &mut self.end) {
+            (Some(firefox), _) => firefox.process_state(),
+            (None, SessionEnd::HttpDelete(_, Some(driver))) => driver.process_state(),
+            _ => ProcessState::Running,
+        }
     }
 
     /// Whether this session drives a Gecko browser, which reports engine diagnostics as
@@ -991,9 +1029,6 @@ impl BidiSession {
     /// Puts the download folder back and clears the emulation overrides this session set in each
     /// tab of a browser it does not own, then takes its permission grants back.
     async fn undo_attached_changes(&self) {
-        if !self.is_attached() {
-            return;
-        }
         if self.attached_download_path.is_some() {
             let _ = self
                 .bidi
@@ -1036,8 +1071,23 @@ impl BidiSession {
     /// Undoes what it changed, releases the requests it holds for a socket that outlives this
     /// session, then runs the teardown its link owes the browser, reporting a failed teardown
     /// instead of hiding it.
-    pub async fn close_checked(mut self) -> Result<(), String> {
-        if self.started {
+    pub async fn close_checked(self) -> Result<(), String> {
+        let (result, process) = self.close_for_teardown(None).await;
+        SessionProcess::finish(result, process).await
+    }
+
+    pub(in crate::native) async fn close_for_teardown(
+        mut self,
+        pending: Option<&TeardownQueue>,
+    ) -> (Result<(), String>, Option<SessionProcess>) {
+        let reset_attached = self.started && self.is_attached();
+        let process = match (self.process.take(), &mut self.end) {
+            (Some(firefox), _) => Some(SessionProcess::Firefox(firefox)),
+            (None, SessionEnd::HttpDelete(_, driver)) => driver.take().map(SessionProcess::Driver),
+            _ => None,
+        }
+        .map(|process| ProcessGuard::new(process, pending));
+        if reset_attached {
             self.undo_attached_changes().await;
         }
         let release_err = if matches!(self.end, SessionEnd::SocketOnly) {
@@ -1053,15 +1103,17 @@ impl BidiSession {
         } = self;
         drop(dispatcher);
         let end_result = end.run(bidi).await;
-        match (release_err, end_result) {
+        let result = match (release_err, end_result) {
             (None, Ok(())) => Ok(()),
             (Some(release), Ok(())) => Err(release),
             (None, Err(end)) => Err(end),
             (Some(release), Err(end)) => Err(format!("{release}; {end}")),
-        }
+        };
+        (result, process.map(ProcessGuard::ready))
     }
 
     /// Undoes what it changed, then runs the teardown its link owes the browser.
+    #[cfg(test)]
     pub async fn close(self) {
         let _ = self.close_checked().await;
     }
@@ -1704,6 +1756,241 @@ pub(crate) mod tests {
         .await
         .unwrap();
         session_over_bidi(bidi).await
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn closed_bidi_is_unusable_while_firefox_helpers_drain() {
+        let mut session = fake_session_dead().await;
+        let (process, mut helper) = FirefoxProcess::draining_for_test();
+        session.process = Some(process);
+        let state = session.process_state();
+        let exited = session.has_exited();
+        helper.wait().unwrap();
+        assert_eq!(state, ProcessState::Exited);
+        assert!(exited);
+        session.close_checked().await.unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn close_checked_reports_unconfirmed_firefox_shutdown() {
+        // A second group kill from Drop reports its failure directly to
+        // stderr. Isolate the close so we can observe that independent path.
+        const CHILD: &str = "AGENT_BROWSER_TEST_FIREFOX_TERMINAL_CLOSE";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--nocapture", "--exact", "native::bidi::session::tests::close_checked_reports_unconfirmed_firefox_shutdown"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                stderr.matches("browser process group").count(),
+                1,
+                "{stderr}"
+            );
+            return;
+        }
+        let mut session = fake_session_dead().await;
+        let (process, mut helper) = FirefoxProcess::draining_for_test();
+        session.process = Some(process);
+        let result = session.close_checked().await;
+        helper.wait().unwrap();
+        // Count the returned failure alongside any duplicate Drop diagnostics.
+        eprintln!("{}", result.unwrap_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn cancelled_bidi_rollback_keeps_firefox_until_maintenance() {
+        let (mut session, _events, _) = fake_session_with_replies(|_| FakeReply::Silent).await;
+        let (process, mut helper) = FirefoxProcess::draining_for_test();
+        let profile = process.profile_dir.clone();
+        session.process = Some(process);
+        let mut pending = TeardownQueue::default();
+        let mut rollback = Box::pin(session.rollback(&pending, "interception failed".into()));
+        assert!(futures_util::poll!(&mut rollback).is_pending());
+        drop(rollback);
+        // The Firefox fixture holds an already-exited helper as a zombie.
+        assert!(helper.try_wait().unwrap().is_some());
+        assert!(profile.exists());
+        assert_eq!(pending.len(), 1);
+        pending.retry().await.unwrap();
+        assert!(!profile.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_bidi_rollback_hands_driver_back_during_http_delete() {
+        use crate::native::webdriver::appium::AppiumManager;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (mut session, _events, _) = fake_session().await;
+        let (manager, helper) = AppiumManager::draining_for_test();
+        session.end = SessionEnd::HttpDelete(
+            Box::new(WebDriverClient::new_stub_with_session(
+                port,
+                "driver".into(),
+            )),
+            Some(OwnedDriver::Appium(manager)),
+        );
+        let pending = TeardownQueue::default();
+        let mut rollback = Box::pin(session.rollback(&pending, "pin failed".into()));
+        tokio::select! {
+            result = &mut rollback => panic!("HTTP delete returned before the server replied: {result}"),
+            accepted = listener.accept() => { accepted.unwrap(); }
+        }
+        drop(rollback);
+        assert_driver_stopped_by_retry(pending, helper).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_bidi_fallback_keeps_the_driver_during_network_release() {
+        use crate::native::webdriver::appium::AppiumManager;
+        let (mut session, _events, _) = fake_session().await;
+        let (manager, helper) = AppiumManager::draining_for_test();
+        session.started = false;
+        session.end = SessionEnd::HttpDelete(
+            Box::new(WebDriverClient::new_stub()),
+            Some(OwnedDriver::Appium(manager)),
+        );
+        let pending = TeardownQueue::default();
+        // Hold the paused-request lock so release_network cannot finish.
+        let paused = session.net.paused.clone();
+        let lock = paused.lock().await;
+        let mut fallback = Box::pin(session.fall_back(&pending, "upgrade failed".into()));
+        assert!(futures_util::poll!(&mut fallback).is_pending());
+        drop(fallback);
+        drop(lock);
+        assert_driver_stopped_by_retry(pending, helper).await;
+    }
+
+    #[cfg(unix)]
+    async fn assert_driver_stopped_by_retry(
+        mut pending: TeardownQueue,
+        mut helper: std::process::Child,
+    ) {
+        use std::os::unix::process::ExitStatusExt;
+        let running = helper.try_wait().unwrap().is_none();
+        let queued = pending.len();
+        // macOS needs us to reap the helper while the blocking worker checks
+        // its group. Never stop the helper ourselves on the success path.
+        let (result, status) = tokio::join!(
+            pending.retry(),
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(status) = helper.try_wait().unwrap() {
+                        break status;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+        );
+        if status.is_err() {
+            let _ = helper.kill();
+            let _ = helper.wait();
+        }
+        assert!(running);
+        assert_eq!(queued, 1);
+        assert_eq!(
+            status.expect("retry left a live helper").signal(),
+            Some(libc::SIGKILL)
+        );
+        result.unwrap();
+        assert!(pending.is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn bidi_rollback_keeps_the_failed_process_and_diagnostics() {
+        let mut session = fake_session_dead().await;
+        let (process, mut helper) = FirefoxProcess::draining_for_test();
+        let profile = process.profile_dir.clone();
+        session.process = Some(process);
+        let mut pending = TeardownQueue::default();
+        let error = session
+            .rollback(&pending, "interception failed".into())
+            .await;
+        helper.wait().unwrap();
+        assert!(error.contains("interception failed"), "{error}");
+        assert!(error.contains("browser process group"), "{error}");
+        assert!(profile.exists());
+        assert_eq!(pending.len(), 1);
+        pending.retry().await.unwrap();
+        assert!(!profile.exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn firefox_teardown_keeps_the_profile_until_the_group_drains() {
+        use crate::native::actions::{close_current_browser, DaemonState};
+        use crate::session_settings::{MemStore, Running};
+
+        let mut session = fake_session_dead().await;
+        let (process, mut helper) = FirefoxProcess::draining_for_test();
+        let profile = process.profile_dir.clone();
+        session.process = Some(process);
+        let mut state = DaemonState::with_store(Running::defaults(), Arc::new(MemStore::default()));
+        state.bidi = Some(session);
+        let closed = close_current_browser(&mut state).await;
+        let retry = state.pending_teardown.retry().await;
+        helper.wait().unwrap();
+        assert!(closed.unwrap_err().contains("browser process group"));
+        assert!(state.bidi.is_none());
+        assert!(retry.unwrap_err().contains("browser process group"));
+        assert!(profile.exists());
+        state.pending_teardown.retry().await.unwrap();
+        assert!(state.pending_teardown.is_empty());
+        assert!(!profile.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn upgraded_webdriver_keeps_observing_appium_helpers() {
+        use crate::native::webdriver::appium::AppiumManager;
+
+        let (mut session, _events, _) = fake_session().await;
+        let (manager, mut helper) = AppiumManager::draining_for_test();
+        session.end = SessionEnd::HttpDelete(
+            Box::new(WebDriverClient::new_stub()),
+            Some(OwnedDriver::Appium(manager)),
+        );
+        let state = session.process_state();
+        helper.kill().unwrap();
+        helper.wait().unwrap();
+        assert_eq!(state, ProcessState::Draining);
+        assert_eq!(session.process_state(), ProcessState::Exited);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn closed_bidi_triggers_teardown_while_appium_helpers_drain() {
+        use crate::native::webdriver::appium::AppiumManager;
+
+        let (mut session, _events, _) = fake_session().await;
+        let (manager, mut helper) = AppiumManager::draining_for_test();
+        session.end = SessionEnd::HttpDelete(
+            Box::new(WebDriverClient::new_stub()),
+            Some(OwnedDriver::Appium(manager)),
+        );
+        let before = session.process_state();
+        session.bidi.close().await;
+        let after = session.process_state();
+        let (result, process) = session.close_for_teardown(None).await;
+        let Some(SessionProcess::Driver(mut driver)) = process else {
+            panic!("closed BiDi session lost its driver");
+        };
+        let group = driver.process_state();
+        helper.kill().unwrap();
+        helper.wait().unwrap();
+        driver.kill_process().unwrap();
+        result.unwrap();
+        assert_eq!(before, ProcessState::Draining);
+        assert_eq!(after, ProcessState::Exited);
+        assert_eq!(group, ProcessState::Draining);
     }
 
     async fn session_over_bidi(bidi: Arc<BidiClient>) -> BidiSession {
@@ -3018,6 +3305,7 @@ pub(crate) mod tests {
             false,
             EmulationSettings::default(),
             false,
+            &TeardownQueue::default(),
         )
         .await;
 

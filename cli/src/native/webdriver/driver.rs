@@ -1,8 +1,9 @@
 use std::path::PathBuf;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
 
-use crate::native::browser_process::{self, ChildOutput, LaunchFailure};
+use crate::native::actions::TeardownQueue;
+use crate::native::browser_process::{self, GroupChild as Child, LaunchFailure, StartingChild};
 use crate::native::connect::Endpoint;
 use crate::native::webdriver::client::WebDriverClient;
 use crate::tls::TrustOptions;
@@ -12,47 +13,36 @@ const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 pub struct DriverProcess {
     child: Child,
-    output: ChildOutput,
     pub(crate) driver: LocalDriver,
     /// True when the browser was launched without a window.
     pub headless: bool,
 }
 
 impl DriverProcess {
-    pub fn kill(&mut self) {
-        browser_process::kill_process_tree(&mut self.child);
+    pub(super) fn finish_process(mut self) -> Result<(), String> {
+        self.child.finish_tree()
     }
 
-    /// Whether the spawned driver has exited, so a command can stop before its own timeout.
-    pub fn has_exited(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(Some(_)))
+    pub(super) fn kill_process(&mut self) -> Result<(), String> {
+        self.child.kill_tree()
     }
 
-    /// Stops a driver that could not serve the launch and says why.
-    async fn failed(&mut self, message: String) -> LaunchFailure {
-        browser_process::exited(
-            format!("driver_failed_to_start: {message}"),
-            &mut self.child,
-            &self.output,
-        )
-        .await
+    pub(super) fn leader_has_exited(&mut self) -> bool {
+        self.child.leader_has_exited()
+    }
+
+    pub(crate) fn process_state(&mut self) -> browser_process::ProcessState {
+        browser_process::ProcessState::from_wait(self.child.try_wait())
     }
 
     #[cfg(test)]
     fn for_test(mut child: Child) -> Self {
-        let output = ChildOutput::capture(&mut child);
+        browser_process::ChildOutput::capture(&mut child);
         Self {
             child,
-            output,
             driver: LocalDriver::Safari,
             headless: false,
         }
-    }
-}
-
-impl Drop for DriverProcess {
-    fn drop(&mut self) {
-        self.kill();
     }
 }
 
@@ -134,6 +124,7 @@ impl LocalDriver {
         self,
         port: u16,
         headless: bool,
+        pending: &TeardownQueue,
     ) -> Result<(DriverProcess, Endpoint), LaunchFailure> {
         let driver_path = self.find().ok_or_else(|| {
             LaunchFailure::Fatal(match self {
@@ -159,8 +150,7 @@ impl LocalDriver {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        browser_process::own_process_group(&mut command);
-        let mut child = command.spawn().map_err(|error| match error.kind() {
+        let child = Child::spawn(&mut command).map_err(|error| match error.kind() {
             std::io::ErrorKind::NotFound => LaunchFailure::Fatal(format!(
                 "driver_not_installed: {} not found at {}",
                 self.label(),
@@ -172,15 +162,15 @@ impl LocalDriver {
             )),
         })?;
 
-        let output = ChildOutput::capture(&mut child);
-        let mut process = DriverProcess {
-            child,
-            output,
-            driver: self,
-            headless,
-        };
-        wait_until_ready(self, &mut process, &endpoint).await?;
-        Ok((process, endpoint))
+        let child = wait_until_ready(self, StartingChild::new(child, pending), &endpoint).await?;
+        Ok((
+            DriverProcess {
+                child,
+                driver: self,
+                headless,
+            },
+            endpoint,
+        ))
     }
 }
 
@@ -188,30 +178,23 @@ impl LocalDriver {
 /// from anything else when this launch's child is gone.
 async fn wait_until_ready(
     driver: LocalDriver,
-    process: &mut DriverProcess,
+    mut startup: StartingChild<'_>,
     endpoint: &Endpoint,
-) -> Result<(), LaunchFailure> {
-    let ready = tokio::select! {
+) -> Result<Child, LaunchFailure> {
+    let failure = tokio::select! {
         biased;
-        status = wait_for_exit(&mut process.child) => {
-            return Err(process.failed(exit_message(driver, status)).await);
+        status = wait_for_exit(startup.child()) => exit_message(driver, status),
+        ready = WebDriverClient::wait_until_ready(endpoint, STARTUP_TIMEOUT) => {
+            match ready {
+                Err(error) => format!("{} WebDriver failed to start: {error}", driver.label()),
+                Ok(_) if matches!(startup.child().try_wait(), Ok(None)) => return Ok(startup.ready()),
+                Ok(_) => format!("{} WebDriver exited before it was ready", driver.label()),
+            }
         }
-        ready = WebDriverClient::wait_until_ready(endpoint, STARTUP_TIMEOUT) => ready,
     };
-
-    if let Err(error) = ready {
-        let message = format!("{} WebDriver failed to start: {error}", driver.label());
-        return Err(process.failed(message).await);
-    }
-    if !matches!(process.child.try_wait(), Ok(None)) {
-        return Err(process
-            .failed(format!(
-                "{} WebDriver exited before it was ready",
-                driver.label()
-            ))
-            .await);
-    }
-    Ok(())
+    Err(startup
+        .failed(format!("driver_failed_to_start: {failure}"), false)
+        .await)
 }
 
 fn exit_message(driver: LocalDriver, status: std::io::Result<ExitStatus>) -> String {
@@ -255,15 +238,15 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn stub_child(script: &str) -> DriverProcess {
-        let child = Command::new("/bin/sh")
-            .args(["-c", script])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        DriverProcess::for_test(child)
+    fn stub_child(script: &str) -> Child {
+        Child::spawn(
+            Command::new("/bin/sh")
+                .args(["-c", script])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
+        .unwrap()
     }
 
     async fn ready_endpoint() -> (crate::native::test_wire::MockServer, Endpoint) {
@@ -279,16 +262,41 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn local_driver_exit_probe_leaves_helpers_and_leader_untouched() {
+        use crate::native::webdriver::backend::{OwnedDriver, WebDriverSession};
+        let (child, mut helper) =
+            Child::exited_with_helper(Command::new("cat").stdin(Stdio::piped()));
+        let id = child.id();
+        let mut session = WebDriverSession::with_driver(
+            WebDriverClient::new_stub(),
+            Some(OwnedDriver::Local(DriverProcess::for_test(child))),
+        );
+        let exited = session.has_exited();
+        let reserved = browser_process::leader_exited(id);
+        drop(helper.stdin.take());
+        let status = helper.wait().unwrap();
+        session.close().await.unwrap();
+        assert!(status.success(), "read-only probe killed the helper");
+        assert!(exited, "an exited driver must not accept more commands");
+        assert!(reserved.unwrap(), "command probe reaped the leader");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn a_competing_server_never_hides_a_dead_child() {
         let (_server, endpoint) = ready_endpoint().await;
         let mut process = stub_child("echo 'Address already in use' >&2; exit 1");
-        while process.child.try_wait().unwrap().is_none() {
+        while process.try_wait().unwrap().is_none() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
 
-        let failure = wait_until_ready(LocalDriver::Safari, &mut process, &endpoint)
-            .await
-            .unwrap_err();
+        let failure = wait_until_ready(
+            LocalDriver::Safari,
+            StartingChild::new(process, &TeardownQueue::default()),
+            &endpoint,
+        )
+        .await
+        .unwrap_err();
 
         assert!(failure.is_bind_conflict(), "{}", failure.into_message());
     }
@@ -297,13 +305,20 @@ mod tests {
     #[tokio::test]
     async fn a_live_child_serving_the_endpoint_is_ready() {
         let (_server, endpoint) = ready_endpoint().await;
-        let mut process = stub_child("sleep 5");
+        let process = stub_child("sleep 5");
 
-        wait_until_ready(LocalDriver::Safari, &mut process, &endpoint)
-            .await
-            .unwrap();
+        let mut process = wait_until_ready(
+            LocalDriver::Safari,
+            StartingChild::new(process, &TeardownQueue::default()),
+            &endpoint,
+        )
+        .await
+        .unwrap();
 
-        assert!(!process.has_exited());
+        assert_eq!(
+            browser_process::ProcessState::from_wait(process.try_wait()),
+            browser_process::ProcessState::Running
+        );
     }
 
     #[cfg(unix)]
@@ -311,13 +326,17 @@ mod tests {
     async fn an_early_exit_without_a_port_conflict_is_fatal() {
         let (_server, endpoint) = ready_endpoint().await;
         let mut process = stub_child("echo 'Fatal: no usable display' >&2; exit 1");
-        while process.child.try_wait().unwrap().is_none() {
+        while process.try_wait().unwrap().is_none() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
 
-        let failure = wait_until_ready(LocalDriver::Ladybird, &mut process, &endpoint)
-            .await
-            .unwrap_err();
+        let failure = wait_until_ready(
+            LocalDriver::Ladybird,
+            StartingChild::new(process, &TeardownQueue::default()),
+            &endpoint,
+        )
+        .await
+        .unwrap_err();
 
         assert!(!failure.is_bind_conflict());
         assert!(failure.into_message().contains("no usable display"));

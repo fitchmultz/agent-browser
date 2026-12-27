@@ -856,17 +856,23 @@ async fn kill_session(body: &str) -> Result<String, String> {
 
     #[cfg(unix)]
     {
-        // SAFETY: The PID came from the daemon-managed pidfile and is only used
-        // to send standard termination signals to that process.
+        let target = crate::connection::positive_pid(pid)
+            .ok_or_else(|| format!("Invalid PID in file: {}", pid_str.trim()))?;
+        let still_owned =
+            || owns_session(&dir, session, pid) && crate::connection::is_agent_browser_process(pid);
+        if !still_owned() {
+            return Err(format!("Session '{session}' is not running"));
+        }
+        // SAFETY: The target is a single validated process, never a group.
         unsafe {
-            libc::kill(pid as i32, libc::SIGTERM);
+            libc::kill(target, libc::SIGTERM);
         }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        // SAFETY: A signal value of 0 performs an existence check on the same pid.
-        if unsafe { libc::kill(pid as i32, 0) } == 0 {
-            // SAFETY: The process still exists after SIGTERM, so escalate to SIGKILL.
+        // A graceful shutdown may have released both the PID and the session.
+        if still_owned() {
+            // SAFETY: The positive PID still names this session's daemon.
             unsafe {
-                libc::kill(pid as i32, libc::SIGKILL);
+                libc::kill(target, libc::SIGKILL);
             }
         }
     }
@@ -921,6 +927,26 @@ mod tests {
     use crate::test_utils::EnvGuard;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_session_leaves_a_recycled_pid_alone() {
+        let env = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR", "AGENT_BROWSER_NAMESPACE"]);
+        let dir = tempfile::tempdir().unwrap();
+        env.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        env.remove("AGENT_BROWSER_NAMESPACE");
+        let mut other = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        std::fs::write(dir.path().join("test.pid"), other.id().to_string()).unwrap();
+        let result = kill_session(r#"{"session":"test"}"#).await;
+        let status = other.try_wait().unwrap();
+        let _ = other.kill();
+        other.wait().unwrap();
+        assert!(result.unwrap_err().contains("not running"));
+        assert!(status.is_none(), "the unrelated process was signalled");
+    }
 
     #[test]
     fn dashboard_session_name_validation_uses_the_shared_unicode_grammar() {

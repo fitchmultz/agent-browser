@@ -266,7 +266,7 @@ fn read_record_pid(path: &Path) -> Option<u32> {
     fs::read_to_string(path)
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
-        .filter(|pid| *pid > 0 && *pid <= i32::MAX as u32)
+        .filter(|pid| crate::connection::positive_pid(*pid).is_some())
 }
 
 #[cfg(unix)]
