@@ -2710,80 +2710,59 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn kill_and_wait_retires_the_group_of_an_exited_leader() {
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", "sleep 60 >/dev/null 2>&1 & echo $!"])
-            .stdout(Stdio::piped());
-        // SAFETY: setsid is async-signal-safe and runs only in the child.
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let child = cmd.spawn().unwrap();
-        let pid = process_group_id(child.id()).unwrap();
-        let mut process = ChromeProcess::for_test_in_group(child, Some(pid));
-        let mut output = String::new();
-        process
-            .child
-            .stdout
-            .take()
-            .unwrap()
-            .read_to_string(&mut output)
-            .unwrap();
-        let helper: u32 = output.trim().parse().unwrap();
-        let deadline = test_deadline();
-        while !process.leader_exited().unwrap() {
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(crate::connection::is_pid_alive(helper));
-        // SAFETY: getpgid queries only the helper that the test just started.
-        assert_eq!(
-            unsafe { libc::getpgid(crate::connection::positive_pid(helper).unwrap()) },
-            pid
-        );
-
-        process.kill_and_wait().unwrap();
-        assert!(!crate::connection::is_pid_alive(helper));
-        // SAFETY: Signal zero checks for any remaining members of the test group.
-        assert_eq!(unsafe { libc::kill(-pid, 0) }, -1);
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ESRCH)
-        );
-        assert!(
-            process.group.is_none(),
-            "Drop could signal a recycled group"
-        );
-        assert!(process.child.wait().unwrap().success());
+        check_group_teardown(true);
     }
 
     #[cfg(unix)]
     #[test]
     fn kill_and_wait_kills_the_whole_process_group() {
-        use std::os::unix::process::CommandExt;
+        check_group_teardown(false);
+    }
 
-        let child = std::process::Command::new("sh")
-            .arg("-c")
-            .arg("sleep 60 & sleep 60")
+    #[cfg(unix)]
+    fn check_group_teardown(exit_leader_first: bool) {
+        use std::os::unix::process::ExitStatusExt;
+
+        // Both processes are our children. Keep the leader alive until the
+        // helper has joined, then reap the helper ourselves instead of relying
+        // on the container's PID 1 to reap an orphan.
+        let leader = Command::new("cat")
+            .stdin(Stdio::piped())
             .process_group(0)
             .spawn()
             .unwrap();
-        let pid = process_group_id(child.id()).unwrap();
-        let mut process = ChromeProcess::for_test_in_group(child, Some(pid));
-
-        process.kill_and_wait().expect("the process tree must die");
-
-        // Signal 0 fails with ESRCH once no member of the group is left.
-        let rc = unsafe { libc::kill(-pid, 0) };
-        assert_eq!(rc, -1, "the process group is still alive");
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ESRCH)
+        let pgid = process_group_id(leader.id()).unwrap();
+        let mut process = ChromeProcess::for_test_in_group(leader, Some(pgid));
+        let mut helper = Command::new("sleep")
+            .arg("60")
+            .process_group(pgid)
+            .spawn()
+            .unwrap();
+        if exit_leader_first {
+            drop(process.child.stdin.take());
+            let deadline = test_deadline();
+            while !process.leader_exited().unwrap() {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(helper.try_wait().unwrap().is_none());
+        std::thread::scope(|scope| {
+            let reaper = scope.spawn(|| helper.wait().unwrap());
+            process.kill_and_wait().expect("the process tree must die");
+            // SAFETY: Signal zero checks only for members of the test group.
+            assert_eq!(unsafe { libc::kill(-pgid, 0) }, -1);
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ESRCH)
+            );
+            assert_eq!(reaper.join().unwrap().signal(), Some(libc::SIGKILL));
+        });
+        assert!(
+            process.group.is_none(),
+            "Drop could signal a recycled group"
         );
+        assert_eq!(process.child.wait().unwrap().success(), exit_leader_first);
     }
 
     #[cfg(unix)]
@@ -2800,11 +2779,7 @@ mod tests {
             .spawn()
             .unwrap();
         let group = process_group_id(leader.id()).unwrap();
-        let child = std::process::Command::new("sh")
-            .arg("-c")
-            .arg("sleep 60")
-            .spawn()
-            .unwrap();
+        let child = Command::new("sleep").arg("60").spawn().unwrap();
         let mut process = ChromeProcess::for_test_in_group(child, Some(group));
 
         let error = process

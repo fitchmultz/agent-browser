@@ -109,7 +109,12 @@ fn is_process_alive(pid_path: &Path) -> bool {
     };
     #[cfg(unix)]
     {
-        crate::connection::is_pid_alive(pid)
+        let Some(pid) = crate::connection::positive_pid(pid) else {
+            return false;
+        };
+        // Unlike stale-file cleanup, discovery excludes processes we cannot signal.
+        // SAFETY: Signal zero probes only the validated process ID.
+        unsafe { libc::kill(pid, 0) == 0 }
     }
     #[cfg(not(unix))]
     {
