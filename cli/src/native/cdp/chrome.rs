@@ -2666,7 +2666,37 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn exited_chrome_with_unreaped_helper() -> (ChromeProcess, Child) {
+    #[tokio::test]
+    async fn forced_chrome_close_returns_the_failed_group_for_retry() {
+        use crate::native::browser::{kill_shared_process, BrowserProcess};
+        use crate::native::browser_process::GroupChild;
+
+        // Model a successful signal followed by an unconfirmed group exit.
+        // A genuinely live member must block cleanup even on Linux, where an
+        // unreaped zombie no longer does. AwaitingExit can only probe the group.
+        let mut helper = GroupChild::spawn(Command::new("cat").stdin(Stdio::piped())).unwrap();
+        let pgid = process_group_id(helper.id()).unwrap();
+        let mut chrome = ChromeProcess::for_test(Command::new("true").spawn().unwrap());
+        chrome.group = Some(ProcessGroup::AwaitingExit(pgid));
+        let (leftover, result) = kill_shared_process(BrowserProcess::Chrome(chrome), |process| {
+            process.wait_or_kill(Duration::ZERO)
+        })
+        .await;
+        let error = result.expect_err("forced close must report an unconfirmed group");
+        assert!(error.contains("browser process group"), "{error}");
+        let mut process = leftover.expect("failed close must preserve the process handle");
+        assert!(
+            !process.has_exited(),
+            "a cached status hid failed group cleanup"
+        );
+        helper.kill_tree().unwrap();
+        process.wait_or_kill(Duration::ZERO).unwrap();
+        assert!(process.has_exited());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn polling_chrome_checks_an_unreaped_helper() {
         let child = Command::new("cat")
             .stdin(Stdio::piped())
             .process_group(0)
@@ -2674,42 +2704,17 @@ mod tests {
             .unwrap();
         let pgid = process_group_id(child.id()).unwrap();
         let mut process = ChromeProcess::for_test_in_group(child, Some(pgid));
-        let helper = Command::new("true").process_group(pgid).spawn().unwrap();
+        let mut helper = Command::new("true").process_group(pgid).spawn().unwrap();
         drop(process.child.stdin.take());
         let deadline = test_deadline();
         while !leader_exited(process.id()).unwrap() || !leader_exited(helper.id()).unwrap() {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
         }
-        (process, helper)
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn forced_chrome_close_returns_the_failed_group_for_retry() {
-        use crate::native::browser::{kill_shared_process, BrowserProcess};
-
-        let (chrome, mut helper) = exited_chrome_with_unreaped_helper();
-        let (leftover, result) = kill_shared_process(BrowserProcess::Chrome(chrome), |process| {
-            process.wait_or_kill(Duration::ZERO)
-        })
-        .await;
-        helper.wait().unwrap();
-        let error = result.expect_err("forced close must report an unconfirmed group");
-        assert!(error.contains("browser process group"), "{error}");
-        let mut process = leftover.expect("failed close must preserve the process handle");
-        process.wait_or_kill(Duration::ZERO).unwrap();
-        assert!(process.has_exited());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn polling_chrome_does_not_hide_a_failed_group_signal() {
-        let (mut process, mut helper) = exited_chrome_with_unreaped_helper();
         // Darwin rejects SIGKILL with EPERM while both zombies still belong
-        // to the group. Linux accepts the signal but the group is not empty.
+        // to the group. Linux accepts it and can confirm the helper is dead.
         for _ in 0..2 {
-            assert!(!process.has_exited());
+            assert_eq!(process.has_exited(), cfg!(target_os = "linux"));
             #[cfg(target_os = "macos")]
             {
                 assert!(matches!(process.group, Some(ProcessGroup::Owned(_))));
@@ -2764,51 +2769,19 @@ mod tests {
         std::thread::scope(|scope| {
             let reaper = scope.spawn(|| helper.wait().unwrap());
             process.kill_and_wait().expect("the process tree must die");
+            assert_eq!(reaper.join().unwrap().signal(), Some(libc::SIGKILL));
             // SAFETY: Signal zero checks only for members of the test group.
             assert_eq!(unsafe { libc::kill(-pgid, 0) }, -1);
             assert_eq!(
                 std::io::Error::last_os_error().raw_os_error(),
                 Some(libc::ESRCH)
             );
-            assert_eq!(reaper.join().unwrap().signal(), Some(libc::SIGKILL));
         });
         assert!(
             process.group.is_none(),
             "Drop could signal a recycled group"
         );
         assert_eq!(process.child.wait().unwrap().success(), exit_leader_first);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn kill_and_wait_reports_a_process_group_that_never_empties() {
-        use std::os::unix::process::CommandExt;
-
-        // The leader exits but is never reaped, so it stays in the group as a
-        // zombie and the group can never be confirmed empty.
-        let mut leader = std::process::Command::new("sh")
-            .arg("-c")
-            .arg("exit 0")
-            .process_group(0)
-            .spawn()
-            .unwrap();
-        let group = process_group_id(leader.id()).unwrap();
-        let child = Command::new("sleep").arg("60").spawn().unwrap();
-        let mut process = ChromeProcess::for_test_in_group(child, Some(group));
-
-        let error = process
-            .kill_and_wait()
-            .expect_err("a group with a live member is not dead");
-        // The message differs by platform: macOS cannot read the zombie group and
-        // Linux sees it as still alive. Both are a failed confirmation.
-        assert!(error.contains("browser process group"), "{error}");
-        assert!(
-            !process.has_exited(),
-            "a cached status hid failed group cleanup"
-        );
-        process.kill();
-        leader.wait().unwrap();
-        assert!(process.has_exited());
     }
 
     #[test]

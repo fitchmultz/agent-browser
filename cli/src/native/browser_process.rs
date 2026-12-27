@@ -275,10 +275,75 @@ const GROUP_EXIT_TIMEOUT: Duration = Duration::from_millis(1500);
 #[cfg(unix)]
 const GROUP_EXIT_POLL: Duration = Duration::from_millis(25);
 
+/// /proc/pid/stat fields 3-5. The parenthesized command can contain spaces,
+/// closing parentheses and non-UTF-8 bytes. Only the suffix is ASCII.
+#[cfg(any(target_os = "linux", test))]
+fn linux_process_stat(stat: &[u8]) -> Option<(&str, u32, u32)> {
+    let end = stat.iter().rposition(|&byte| byte == b')')?;
+    let mut fields = std::str::from_utf8(&stat[end + 1..])
+        .ok()?
+        .split_ascii_whitespace();
+    Some((
+        fields.next()?,
+        fields.next()?.parse().ok()?,
+        fields.next()?.parse().ok()?,
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn only_zombies_in_group(pgid: i32) -> std::io::Result<bool> {
+    // A container's PID 1 may never reap adopted helpers. Signal zero still
+    // finds them, so require positive evidence of a zombie and no live member.
+    let mut found = false;
+    for entry in std::fs::read_dir("/proc")? {
+        let entry = entry?;
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        // Avoid opening unrelated (possibly private) stat files. Recheck the
+        // group in stat in case the PID changed hands between the two calls.
+        // SAFETY: getpgid only queries the process identified by this PID.
+        let group = unsafe { libc::getpgid(pid) };
+        if group == -1 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error);
+            }
+        }
+        if group != pgid {
+            continue;
+        }
+        let stat = match std::fs::read(entry.path().join("stat")) {
+            Ok(stat) => stat,
+            // Processes can disappear between listing /proc and reading stat.
+            Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {
+                continue
+            }
+            Err(error) => return Err(error),
+        };
+        let (state, _, group) = linux_process_stat(&stat)
+            .ok_or_else(|| std::io::Error::other("invalid /proc process stat"))?;
+        if group == pgid as u32 {
+            if !matches!(state, "Z" | "X") {
+                return Ok(false);
+            }
+            found = true;
+        }
+    }
+    Ok(found)
+}
+
 #[cfg(unix)]
 fn group_exited(pgid: i32) -> std::io::Result<bool> {
     // SAFETY: Signal zero only checks for remaining members of this group.
     if unsafe { libc::kill(-pgid, 0) } == 0 {
+        #[cfg(target_os = "linux")]
+        return only_zombies_in_group(pgid);
+        #[cfg(not(target_os = "linux"))]
         return Ok(false);
     }
     let error = std::io::Error::last_os_error();
@@ -289,10 +354,8 @@ fn group_exited(pgid: i32) -> std::io::Result<bool> {
     }
 }
 
-/// Waits for every member of the browser's process group to disappear. Only
-/// `ESRCH` confirms the group is empty; any other result, including the `EPERM`
-/// macOS reports while it reaps the killed members, is retried until the bound.
-/// A group that never empties is a kill that cannot be confirmed.
+/// Wait until the group disappears or Linux confirms only dead members remain.
+/// Retry uncertain results, including EPERM during macOS reaping, until the bound.
 #[cfg(unix)]
 pub(crate) fn wait_for_process_group_exit(pgid: i32) -> Result<(), String> {
     let deadline = std::time::Instant::now() + GROUP_EXIT_TIMEOUT;
@@ -604,16 +667,10 @@ fn linux_port_ownership(child_pid: u32, port: u16) -> PortOwnership {
 
 #[cfg(target_os = "linux")]
 fn linux_pid_in_tree(pid: u32, root_pid: u32) -> bool {
-    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+    let Ok(stat) = std::fs::read(format!("/proc/{pid}/stat")) else {
         return false;
     };
-    let Some((_, rest)) = stat.rsplit_once(')') else {
-        return false;
-    };
-    let mut fields = rest.split_whitespace();
-    let ppid = fields.nth(1).and_then(|v| v.parse::<u32>().ok());
-    let pgrp = fields.next().and_then(|v| v.parse::<u32>().ok());
-    ppid == Some(root_pid) || pgrp == Some(root_pid)
+    linux_process_stat(&stat).is_some_and(|(_, ppid, pgrp)| ppid == root_pid || pgrp == root_pid)
 }
 
 #[cfg(target_os = "macos")]
@@ -655,6 +712,19 @@ mod tests {
     use super::*;
     use std::process::Stdio;
 
+    #[test]
+    fn linux_stat_reads_state_and_group_after_the_last_parenthesis() {
+        assert_eq!(
+            linux_process_stat(b"88 (a ) S 1 2 (b)) Z 12 73 40"),
+            Some(("Z", 12, 73))
+        );
+        assert_eq!(
+            linux_process_stat(b"99 (a\xff b) X 3 4 5"),
+            Some(("X", 3, 4))
+        );
+        assert_eq!(linux_process_stat(b"99 (short) S 3"), None);
+    }
+
     #[cfg(unix)]
     #[test]
     fn polling_an_exited_leader_stops_helpers_before_retiring_the_group() {
@@ -678,9 +748,16 @@ mod tests {
             !only_zombie_leader(pgid),
             "a helper still belongs to the group"
         );
+        #[cfg(target_os = "linux")]
+        assert!(!group_exited(pgid).unwrap(), "the helper is still alive");
         assert!(helper.try_wait().unwrap().is_none());
-        assert!(!matches!(leader.try_wait(), Ok(Some(_))));
-        assert!(matches!(leader.group, Some(ProcessGroup::AwaitingExit(_))));
+        if matches!(leader.try_wait(), Ok(Some(_))) {
+            // Linux can confirm the helper is dead before we reap it.
+            assert!(leader_exited(helper.id()).unwrap());
+            assert!(leader.group.is_none());
+        } else {
+            assert!(matches!(leader.group, Some(ProcessGroup::AwaitingExit(_))));
+        }
         assert_eq!(helper.wait().unwrap().signal(), Some(libc::SIGKILL));
         leader.kill_tree().unwrap();
         assert!(leader.group.is_none());
@@ -689,32 +766,39 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn kill_tree_preserves_failed_cleanup_until_the_group_is_empty() {
+    fn kill_tree_checks_for_surviving_helpers_before_retiring_the_group() {
         use std::os::unix::process::CommandExt;
 
         let mut leader = GroupChild::spawn(Command::new("cat").stdin(Stdio::piped())).unwrap();
         let pgid = process_group_id(leader.id()).unwrap();
         let mut helper = Command::new("true").process_group(pgid).spawn().unwrap();
-        drop(leader.child.stdin.take());
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !leader_exited(leader.id()).unwrap() || !leader_exited(helper.id()).unwrap() {
+        while !leader_exited(helper.id()).unwrap() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!group_exited(pgid).unwrap(), "the leader is still alive");
+        drop(leader.child.stdin.take());
+        while !leader_exited(leader.id()).unwrap() {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
         }
 
-        // Darwin reports EPERM until the second zombie is gone. Linux accepts
-        // the signal but cannot confirm group exit while the helper is unreaped.
-        let error = leader.kill_tree().unwrap_err();
-        assert!(error.contains("browser process group"), "{error}");
-        #[cfg(target_os = "macos")]
-        {
-            assert!(error.contains("could not signal"), "{error}");
-            assert!(matches!(leader.group, Some(ProcessGroup::Owned(_))));
-            assert!(leader_exited(leader.id()).unwrap());
+        let result = leader.kill_tree();
+        if cfg!(target_os = "linux") {
+            result.expect("an unreaped zombie must not block teardown");
+            assert!(leader.group.is_none());
+        } else {
+            let error = result.unwrap_err();
+            assert!(error.contains("browser process group"), "{error}");
+            #[cfg(target_os = "macos")]
+            {
+                assert!(error.contains("could not signal"), "{error}");
+                assert!(matches!(leader.group, Some(ProcessGroup::Owned(_))));
+                assert!(leader_exited(leader.id()).unwrap());
+            }
+            assert!(!matches!(leader.try_wait(), Ok(Some(_))));
         }
-        #[cfg(target_os = "linux")]
-        assert!(matches!(leader.group, Some(ProcessGroup::AwaitingExit(_))));
-        assert!(!matches!(leader.try_wait(), Ok(Some(_))));
         helper.wait().unwrap();
         leader.kill_tree().unwrap();
         assert!(leader.group.is_none());
