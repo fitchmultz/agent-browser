@@ -182,6 +182,13 @@ pub(crate) enum OwnedDriver {
 }
 
 impl OwnedDriver {
+    pub(crate) fn finish_process(self) -> Result<(), String> {
+        match self {
+            Self::Local(driver) => driver.finish_process(),
+            Self::Appium(manager) => manager.finish_process(),
+        }
+    }
+
     pub(crate) fn kill_process(&mut self) -> Result<(), String> {
         match self {
             Self::Local(driver) => driver.kill_process(),
@@ -1082,9 +1089,9 @@ impl WebDriverSession {
     }
 
     pub async fn close(self) -> Result<(), String> {
-        use crate::native::actions::PendingTeardown;
+        use crate::native::actions::SessionProcess;
         let (result, driver) = self.close_with_driver().await;
-        PendingTeardown::finish(result, driver.map(PendingTeardown::Driver)).await
+        SessionProcess::finish(result, driver.map(SessionProcess::Driver)).await
     }
 
     pub(crate) async fn close_with_driver(mut self) -> (Result<(), String>, Option<OwnedDriver>) {

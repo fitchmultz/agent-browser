@@ -540,12 +540,15 @@ impl FirefoxProcess {
         Err(p.failed_start(failure))
     }
 
-    fn failed_start(&mut self, failure: &str) -> String {
+    pub(crate) fn finish_process(&mut self) -> Result<(), String> {
         #[cfg(unix)]
-        let stopped = self.child.finish_tree();
+        return self.child.finish_tree();
         #[cfg(not(unix))]
-        let stopped = self.kill();
-        let cleanup = match stopped {
+        self.kill()
+    }
+
+    fn failed_start(&mut self, failure: &str) -> String {
+        let cleanup = match self.finish_process() {
             Ok(()) => {
                 if let Some(r) = self.reader.take() {
                     let _ = r.join();

@@ -18,7 +18,7 @@ use super::network::{
 };
 use super::permissions;
 use super::types::UserPromptOpened;
-use crate::native::actions::{EmulatedMedia, PendingDialog, PendingTeardown};
+use crate::native::actions::{EmulatedMedia, PendingDialog, SessionProcess};
 use crate::native::browser_process::ProcessState;
 use crate::native::cdp::chrome::LaunchOptions;
 use crate::native::interaction::PendingRelease;
@@ -175,7 +175,7 @@ impl SessionEnd {
                 client.close().await;
                 drop(client);
                 let deleted = session.delete_session().await;
-                PendingTeardown::finish(deleted, driver.map(PendingTeardown::Driver)).await
+                SessionProcess::finish(deleted, driver.map(SessionProcess::Driver)).await
             }
             SessionEnd::SocketOnly => {
                 client.close().await;
@@ -1046,12 +1046,12 @@ impl BidiSession {
     /// instead of hiding it.
     pub async fn close_checked(self) -> Result<(), String> {
         let (result, process) = self.close_for_teardown().await;
-        PendingTeardown::finish(result, process).await
+        SessionProcess::finish(result, process).await
     }
 
     pub(in crate::native) async fn close_for_teardown(
         mut self,
-    ) -> (Result<(), String>, Option<PendingTeardown>) {
+    ) -> (Result<(), String>, Option<SessionProcess>) {
         if self.started {
             self.undo_attached_changes().await;
         }
@@ -1063,8 +1063,8 @@ impl BidiSession {
         // Keep ownership visible to undo_attached_changes above, then hand
         // the browser or driver to the caller for retryable process teardown.
         let process = match (self.process.take(), &mut self.end) {
-            (Some(firefox), _) => Some(PendingTeardown::Firefox(firefox)),
-            (None, SessionEnd::HttpDelete(_, driver)) => driver.take().map(PendingTeardown::Driver),
+            (Some(firefox), _) => Some(SessionProcess::Firefox(firefox)),
+            (None, SessionEnd::HttpDelete(_, driver)) => driver.take().map(SessionProcess::Driver),
             _ => None,
         };
         let Self {
@@ -1746,12 +1746,31 @@ pub(crate) mod tests {
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn close_checked_reports_unconfirmed_firefox_shutdown() {
+        // A second group kill from Drop reports its failure directly to
+        // stderr. Isolate the close so we can observe that independent path.
+        const CHILD: &str = "AGENT_BROWSER_TEST_FIREFOX_TERMINAL_CLOSE";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--nocapture", "--exact", "native::bidi::session::tests::close_checked_reports_unconfirmed_firefox_shutdown"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                stderr.matches("browser process group").count(),
+                1,
+                "{stderr}"
+            );
+            return;
+        }
         let mut session = fake_session_dead().await;
         let (process, mut helper) = FirefoxProcess::draining_for_test();
         session.process = Some(process);
         let result = session.close_checked().await;
         helper.wait().unwrap();
-        assert!(result.unwrap_err().contains("browser process group"));
+        // Count the returned failure alongside any duplicate Drop diagnostics.
+        eprintln!("{}", result.unwrap_err());
     }
 
     #[cfg(target_os = "macos")]
@@ -1813,7 +1832,7 @@ pub(crate) mod tests {
         session.bidi.close().await;
         let after = session.process_state();
         let (result, process) = session.close_for_teardown().await;
-        let Some(PendingTeardown::Driver(mut driver)) = process else {
+        let Some(SessionProcess::Driver(mut driver)) = process else {
             panic!("closed BiDi session lost its driver");
         };
         let group = driver.process_state();

@@ -157,6 +157,12 @@ impl AppiumManager {
         client.execute_actions(&actions).await
     }
 
+    pub(super) fn finish_process(mut self) -> Result<(), String> {
+        self.appium_process
+            .as_mut()
+            .map_or(Ok(()), Child::finish_tree)
+    }
+
     /// Stops the server this manager started and every process it spawned, so
     /// nothing keeps port 4723 bound after the manager goes away. A server
     /// maintenance already reaped is only dropped: its pid may belong to

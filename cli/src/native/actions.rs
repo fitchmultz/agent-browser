@@ -767,6 +767,10 @@ pub(crate) struct ObservationCheckpoint {
 
 pub(super) enum PendingTeardown {
     Browser(super::browser::BrowserProcess),
+    Session(SessionProcess),
+}
+
+pub(super) enum SessionProcess {
     Driver(OwnedDriver),
     Firefox(bidi::firefox::FirefoxProcess),
 }
@@ -775,23 +779,28 @@ impl PendingTeardown {
     fn kill(&mut self) -> Result<(), String> {
         match self {
             Self::Browser(process) => process.kill_and_wait(),
-            Self::Driver(driver) => driver.kill_process(),
-            Self::Firefox(process) => process.kill(),
+            Self::Session(SessionProcess::Driver(driver)) => driver.kill_process(),
+            Self::Session(SessionProcess::Firefox(process)) => process.kill(),
         }
     }
+}
 
-    /// Without a daemon to retry, keep both the kill and the final drop off
-    /// the async worker and report a cleanup failure alongside a protocol error.
+impl SessionProcess {
+    /// A standalone close has no retry owner. Finish the group once, leaving
+    /// only the direct child for Drop if that attempt fails.
     pub(super) async fn finish(
         result: Result<(), String>,
         process: Option<Self>,
     ) -> Result<(), String> {
-        let Some(mut process) = process else {
+        let Some(process) = process else {
             return result;
         };
-        let cleanup = tokio::task::spawn_blocking(move || process.kill())
-            .await
-            .unwrap_or_else(|error| Err(format!("could not join the browser kill task: {error}")));
+        let cleanup = tokio::task::spawn_blocking(move || match process {
+            Self::Driver(driver) => driver.finish_process(),
+            Self::Firefox(mut firefox) => firefox.finish_process(),
+        })
+        .await
+        .unwrap_or_else(|error| Err(format!("could not join the browser kill task: {error}")));
         combine_close_results(result, cleanup)
     }
 }
@@ -4327,13 +4336,16 @@ pub(super) async fn stop_poppy_proxies(state: &mut DaemonState) {
 async fn finish_process_close(
     state: &mut DaemonState,
     result: Result<(), String>,
-    process: Option<PendingTeardown>,
+    process: Option<SessionProcess>,
 ) -> Result<(), String> {
     let Some(process) = process else {
         return result;
     };
-    let (leftover, cleanup) =
-        super::browser::kill_shared_process(process, PendingTeardown::kill).await;
+    let (leftover, cleanup) = super::browser::kill_shared_process(
+        PendingTeardown::Session(process),
+        PendingTeardown::kill,
+    )
+    .await;
     if let Some(process) = leftover {
         state.pending_teardown.push(process);
         state.maintenance_wake.notify_one();
@@ -4541,7 +4553,7 @@ pub(crate) async fn close_all_browser_backends(state: &mut DaemonState) -> Resul
             finish_process_close(
                 state,
                 if exited { Ok(()) } else { result },
-                driver.map(PendingTeardown::Driver),
+                driver.map(SessionProcess::Driver),
             )
             .await
         }

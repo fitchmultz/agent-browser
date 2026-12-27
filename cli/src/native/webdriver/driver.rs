@@ -19,6 +19,10 @@ pub struct DriverProcess {
 }
 
 impl DriverProcess {
+    pub(super) fn finish_process(mut self) -> Result<(), String> {
+        self.child.finish_tree()
+    }
+
     pub(super) fn kill_process(&mut self) -> Result<(), String> {
         self.child.kill_tree()
     }
