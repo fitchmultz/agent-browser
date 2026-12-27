@@ -762,10 +762,7 @@ pub enum BrowserProcess {
 impl BrowserProcess {
     pub fn wait_or_kill(&mut self, timeout: std::time::Duration) -> Result<(), String> {
         match self {
-            BrowserProcess::Chrome(p) => {
-                p.wait_or_kill(timeout);
-                Ok(())
-            }
+            BrowserProcess::Chrome(p) => p.wait_or_kill(timeout),
             BrowserProcess::Lightpanda(p) => p.kill(),
             BrowserProcess::Obscura(p) => p.kill(),
         }

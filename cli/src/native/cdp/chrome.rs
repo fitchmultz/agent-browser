@@ -220,9 +220,9 @@ impl ChromeProcess {
     }
 
     /// Wait for Chrome to exit on its own (after Browser.close CDP command),
-    /// falling back to kill() if it doesn't exit within the timeout.
+    /// then force and verify group teardown if the timeout expires.
     /// This allows Chrome to flush cookies and other state to the user-data-dir.
-    pub fn wait_or_kill(&mut self, timeout: Duration) {
+    pub fn wait_or_kill(&mut self, timeout: Duration) -> Result<(), String> {
         #[cfg(unix)]
         drop(self.lifetime_pipe.take());
         let start = std::time::Instant::now();
@@ -230,15 +230,14 @@ impl ChromeProcess {
 
         while start.elapsed() < timeout {
             match self.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) => std::thread::sleep(poll_interval),
+                Ok(Some(_)) => return Ok(()),
                 #[cfg(unix)]
-                Err(error) if error.raw_os_error() == Some(libc::ECHILD) => return,
-                Err(_) => std::thread::sleep(poll_interval),
+                Err(error) if error.raw_os_error() == Some(libc::ECHILD) => return Ok(()),
+                Ok(None) | Err(_) => std::thread::sleep(poll_interval),
             }
         }
 
-        self.kill();
+        self.kill_and_wait()
     }
 }
 
@@ -2667,8 +2666,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn polling_chrome_does_not_hide_a_failed_group_signal() {
+    fn exited_chrome_with_unreaped_helper() -> (ChromeProcess, Child) {
         let child = Command::new("cat")
             .stdin(Stdio::piped())
             .process_group(0)
@@ -2676,13 +2674,38 @@ mod tests {
             .unwrap();
         let pgid = process_group_id(child.id()).unwrap();
         let mut process = ChromeProcess::for_test_in_group(child, Some(pgid));
-        let mut helper = Command::new("true").process_group(pgid).spawn().unwrap();
+        let helper = Command::new("true").process_group(pgid).spawn().unwrap();
         drop(process.child.stdin.take());
         let deadline = test_deadline();
         while !leader_exited(process.id()).unwrap() || !leader_exited(helper.id()).unwrap() {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
         }
+        (process, helper)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn forced_chrome_close_returns_the_failed_group_for_retry() {
+        use crate::native::browser::{kill_shared_process, BrowserProcess};
+
+        let (chrome, mut helper) = exited_chrome_with_unreaped_helper();
+        let (leftover, result) = kill_shared_process(BrowserProcess::Chrome(chrome), |process| {
+            process.wait_or_kill(Duration::ZERO)
+        })
+        .await;
+        helper.wait().unwrap();
+        let error = result.expect_err("forced close must report an unconfirmed group");
+        assert!(error.contains("browser process group"), "{error}");
+        let mut process = leftover.expect("failed close must preserve the process handle");
+        process.wait_or_kill(Duration::ZERO).unwrap();
+        assert!(process.has_exited());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn polling_chrome_does_not_hide_a_failed_group_signal() {
+        let (mut process, mut helper) = exited_chrome_with_unreaped_helper();
         // Darwin rejects SIGKILL with EPERM while both zombies still belong
         // to the group. Linux accepts the signal but the group is not empty.
         for _ in 0..2 {
@@ -2821,7 +2844,7 @@ mod tests {
         assert!(child.try_wait().unwrap().is_none());
         let mut chrome = ChromeProcess::for_test(child);
         chrome.lifetime_pipe = Some(socket.into());
-        chrome.wait_or_kill(Duration::from_secs(2));
+        chrome.wait_or_kill(Duration::from_secs(2)).unwrap();
         assert!(chrome.lifetime_pipe.is_none());
         assert!(chrome.child.wait().unwrap().success());
     }
