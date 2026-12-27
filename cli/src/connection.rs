@@ -168,6 +168,11 @@ pub fn cleanup_stale_files(session: &str) {
     remove_daemon_files(&get_socket_dir(), session);
 }
 
+/// Only positive, representable IDs target a single process in kill(2).
+pub(crate) fn positive_pid(pid: u32) -> Option<i32> {
+    i32::try_from(pid).ok().filter(|pid| *pid > 0)
+}
+
 /// Returns whether a process with the given PID is currently alive.
 ///
 /// On unix, EPERM (process exists but we can't signal it) counts as alive
@@ -175,8 +180,12 @@ pub fn cleanup_stale_files(session: &str) {
 /// ("no such process") is treated as dead.
 pub fn is_pid_alive(pid: u32) -> bool {
     #[cfg(unix)]
-    unsafe {
-        if libc::kill(pid as i32, 0) == 0 {
+    {
+        let Some(pid) = positive_pid(pid) else {
+            return false;
+        };
+        // SAFETY: signal zero probes only the validated process ID.
+        if unsafe { libc::kill(pid, 0) } == 0 {
             return true;
         }
         std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
@@ -208,9 +217,12 @@ pub fn is_agent_browser_process(pid: u32) -> bool {
     }
     #[cfg(target_os = "macos")]
     {
+        let Some(pid) = positive_pid(pid) else {
+            return false;
+        };
         let mut buf = vec![0u8; 4096];
-        let n =
-            unsafe { libc::proc_pidpath(pid as i32, buf.as_mut_ptr() as *mut libc::c_void, 4096) };
+        // SAFETY: The buffer has the requested capacity and pid is positive.
+        let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr() as *mut libc::c_void, 4096) };
         path = if n > 0 {
             Some(String::from_utf8_lossy(&buf[..n as usize]).into_owned())
         } else {
@@ -911,21 +923,22 @@ fn kill_stale_daemon(session: &str) {
             .filter(|p| is_agent_browser_process(*p))
         {
             #[cfg(unix)]
-            {
+            if let Some(pid) = positive_pid(pid) {
+                // SAFETY: All signals here target only the validated daemon PID.
                 unsafe {
-                    libc::kill(pid as i32, libc::SIGTERM);
+                    libc::kill(pid, libc::SIGTERM);
                 }
                 // Wait up to 1s for graceful shutdown, then force-kill
                 for _ in 0..10 {
                     thread::sleep(Duration::from_millis(100));
-                    if unsafe { libc::kill(pid as i32, 0) } != 0 {
+                    if unsafe { libc::kill(pid, 0) } != 0 {
                         break;
                     }
                 }
                 // Force-kill if still alive
-                if unsafe { libc::kill(pid as i32, 0) } == 0 {
+                if unsafe { libc::kill(pid, 0) } == 0 {
                     unsafe {
-                        libc::kill(pid as i32, libc::SIGKILL);
+                        libc::kill(pid, libc::SIGKILL);
                     }
                     thread::sleep(Duration::from_millis(100));
                 }
@@ -1754,6 +1767,21 @@ fn exchange<S: Read + Write>(mut stream: S, request: &[u8]) -> Result<Response, 
 mod tests {
     use super::*;
     use crate::test_utils::EnvGuard;
+
+    #[cfg(unix)]
+    #[test]
+    fn pid_probes_reject_group_and_broadcast_targets() {
+        assert!(is_pid_alive(std::process::id()));
+        assert_eq!(positive_pid(1), Some(1));
+        assert_eq!(positive_pid(i32::MAX as u32), Some(i32::MAX));
+        for pid in [0, i32::MAX as u32 + 1, u32::MAX] {
+            assert_eq!(positive_pid(pid), None);
+            assert!(
+                !is_pid_alive(pid),
+                "invalid PID {pid} passed a liveness probe"
+            );
+        }
+    }
 
     #[cfg(unix)]
     #[test]

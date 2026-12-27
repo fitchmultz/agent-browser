@@ -2684,7 +2684,7 @@ mod tests {
         .unwrap_err();
 
         assert!(
-            !process_is_alive(pid),
+            !crate::connection::is_pid_alive(pid),
             "the browser must be dead and reaped"
         );
         assert!(state.browser.is_none());
@@ -2906,12 +2906,5 @@ mod tests {
             guard.blocked_other_target_ids(),
             vec!["T-OTHER".to_string()]
         );
-    }
-
-    #[cfg(unix)]
-    fn process_is_alive(pid: u32) -> bool {
-        // Signal 0 only checks for the process; once it is killed and reaped the
-        // call fails.
-        unsafe { libc::kill(pid as i32, 0) == 0 }
     }
 }

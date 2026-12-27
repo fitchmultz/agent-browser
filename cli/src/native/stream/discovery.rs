@@ -109,7 +109,7 @@ fn is_process_alive(pid_path: &Path) -> bool {
     };
     #[cfg(unix)]
     {
-        unsafe { libc::kill(pid as i32, 0) == 0 }
+        crate::connection::is_pid_alive(pid)
     }
     #[cfg(not(unix))]
     {

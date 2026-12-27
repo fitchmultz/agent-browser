@@ -34,6 +34,19 @@ pub(super) struct Startup {
     pub store: Arc<dyn Store>,
 }
 
+#[cfg(unix)]
+fn redirect_stderr(file: fs::File) {
+    use std::os::fd::IntoRawFd;
+    let fd = file.into_raw_fd();
+    // SAFETY: We own fd and transfer it to stderr. dup2(fd, fd) is a no-op.
+    unsafe {
+        libc::dup2(fd, libc::STDERR_FILENO);
+        if fd != libc::STDERR_FILENO {
+            libc::close(fd);
+        }
+    }
+}
+
 pub async fn run_daemon(session: &str) {
     if !is_valid_session_name(session) {
         eprintln!("{}", session_name_error(session));
@@ -112,12 +125,7 @@ pub async fn run_daemon(session: &str) {
     if env::var("AGENT_BROWSER_DEBUG").is_ok() {
         let log_path = SessionFile::Log.path_in(&socket_dir, session);
         if let Ok(file) = fs::File::create(&log_path) {
-            use std::os::unix::io::IntoRawFd;
-            let fd = file.into_raw_fd();
-            unsafe {
-                libc::dup2(fd, 2);
-                libc::close(fd);
-            }
+            redirect_stderr(file);
             let _ = writeln!(
                 std::io::stderr(),
                 "[daemon] Debug logging started for session: {}",
@@ -129,16 +137,8 @@ pub async fn run_daemon(session: &str) {
         // parent CLI drops the piped stderr handle after startup.  Cloud
         // providers (AgentCore, Browserbase, etc.) may write to stderr
         // during connection setup; a broken pipe would kill the daemon.
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::IntoRawFd;
-            if let Ok(devnull) = fs::File::create("/dev/null") {
-                let fd = devnull.into_raw_fd();
-                unsafe {
-                    libc::dup2(fd, 2);
-                    libc::close(fd);
-                }
-            }
+        if let Ok(devnull) = fs::File::create("/dev/null") {
+            redirect_stderr(devnull);
         }
     }
 
@@ -396,6 +396,9 @@ async fn serve_connections(
     // Listen before accepting any command that might launch a browser.
     let mut child_exit = signal::unix::signal(signal::unix::SignalKind::child())
         .map_err(|e| format!("Failed to listen for browser exits: {e}"))?;
+    // If another branch wins the race with SIGTERM, a fresh subscription
+    // would miss the signal already delivered to the original receiver.
+    let mut shutdown = std::pin::pin!(shutdown_signal());
     let idle_timeout_ms = idle_activity.timeout().map(|t| t.ms);
     let maintenance_wake = state.maintenance_wake.clone();
     let state = Arc::new(Mutex::new(state));
@@ -508,7 +511,7 @@ async fn serve_connections(
                 closed_by_command = true;
                 break;
             }
-            _ = shutdown_signal() => {
+            _ = &mut shutdown => {
                 // Release any place the disconnect watcher has in the lock queue.
                 drop(disconnect_wait);
                 // An armed idle lock already holds a place in the lock queue;
@@ -961,7 +964,7 @@ fn close_completed_response(action: &str, response: &Value) -> bool {
     result["success"] == true && result["data"]["closed"] == true
 }
 
-async fn shutdown_signal() {
+fn shutdown_signal() -> impl std::future::Future<Output = ()> {
     #[cfg(unix)]
     {
         let mut sigint = match signal::unix::signal(signal::unix::SignalKind::interrupt()) {
@@ -990,15 +993,17 @@ async fn shutdown_signal() {
             }
         };
 
-        tokio::select! {
-            _ = sigint.recv() => {}
-            _ = sigterm.recv() => {}
-            _ = sighup.recv() => {}
+        async move {
+            tokio::select! {
+                _ = sigint.recv() => {}
+                _ = sigterm.recv() => {}
+                _ = sighup.recv() => {}
+            }
         }
     }
 
     #[cfg(windows)]
-    {
+    async {
         if let Err(e) = signal::ctrl_c().await {
             let _ = writeln!(std::io::stderr(), "Failed to install Ctrl+C handler: {}", e);
             process::exit(1);
@@ -1021,6 +1026,35 @@ mod tests {
     use super::*;
     use crate::native::{actions::tests::mock_cdp, browser::BrowserManager};
     use crate::session_settings::{resolve_idle_timeout, IdleTimeout, MemStore};
+
+    #[cfg(unix)]
+    #[test]
+    fn stderr_redirection_keeps_a_reused_descriptor_open() {
+        use std::os::fd::AsRawFd;
+
+        // Only change the test subprocess's standard descriptors.
+        const LOG: &str = "TEST_DAEMON_STDERR_LOG";
+        if let Some(path) = env::var_os(LOG) {
+            // SAFETY: This subprocess runs only this test and owns its stderr.
+            assert_eq!(unsafe { libc::close(libc::STDERR_FILENO) }, 0);
+            let file = fs::File::create(path).unwrap();
+            assert_eq!(file.as_raw_fd(), libc::STDERR_FILENO);
+            redirect_stderr(file);
+            std::io::stderr().write_all(b"ready").unwrap();
+            return;
+        }
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let status = process::Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "native::daemon::tests::stderr_redirection_keeps_a_reused_descriptor_open",
+            ])
+            .env(LOG, log.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(fs::read(log.path()).unwrap(), b"ready");
+    }
 
     #[cfg(unix)]
     #[tokio::test]

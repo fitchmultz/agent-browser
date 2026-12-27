@@ -4611,7 +4611,7 @@ mod tests {
         let mut leftover = leftover.expect("the process handle survives a panicking kill");
         leftover.kill();
         assert!(
-            unsafe { libc::kill(pid as i32, 0) } == -1,
+            !crate::connection::is_pid_alive(pid),
             "the recovered handle still owns the process"
         );
     }

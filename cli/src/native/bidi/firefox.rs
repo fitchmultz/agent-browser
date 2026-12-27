@@ -559,12 +559,13 @@ pub(crate) fn remove_private_dir(dir: &Path) {
 
 /// Kills a Firefox process tree and reaps it.
 pub(crate) fn kill_tree(child: &mut Child) {
-    let _ = child.kill();
     #[cfg(unix)]
-    unsafe {
-        libc::kill(-(child.id() as i32), libc::SIGKILL);
+    crate::native::browser_process::kill_process_tree(child);
+    #[cfg(not(unix))]
+    {
+        let _ = child.kill();
+        let _ = child.wait();
     }
-    let _ = child.wait();
 }
 
 fn spawn_error(path: &Path, error: std::io::Error) -> String {

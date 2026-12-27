@@ -28390,13 +28390,6 @@ pub(crate) mod tests {
         );
     }
 
-    #[cfg(unix)]
-    fn process_alive(pid: u32) -> bool {
-        // Signal 0 only checks for the process; once it is killed and reaped the
-        // call fails.
-        unsafe { libc::kill(pid as i32, 0) == 0 }
-    }
-
     /// The next command retries the quarantine. When the retained process dies,
     /// the quarantine and the guard go, and the command runs.
     #[cfg(unix)]
@@ -28423,7 +28416,10 @@ pub(crate) mod tests {
 
         let resp = execute_command(&json!({ "id": "1", "action": "close" }), &mut state).await;
 
-        assert!(!process_alive(pid), "the quarantined process must be dead");
+        assert!(
+            !crate::connection::is_pid_alive(pid),
+            "the quarantined process must be dead"
+        );
         assert!(state.quarantined_poppy_process.is_none());
         assert_eq!(guard.phase(), super::super::poppy::GuardPhase::Released);
         assert!(
@@ -28463,7 +28459,10 @@ pub(crate) mod tests {
 
         assert!(resolve_poppy_quarantine(&mut state).await.is_ok());
 
-        assert!(!process_alive(pid), "the quarantined process must be dead");
+        assert!(
+            !crate::connection::is_pid_alive(pid),
+            "the quarantined process must be dead"
+        );
         assert!(state.quarantined_poppy_process.is_none());
         assert!(state.poppy_guard.read().await.is_none());
         assert_eq!(guard.phase(), super::super::poppy::GuardPhase::Released);

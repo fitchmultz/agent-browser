@@ -16,7 +16,15 @@ use std::time::Duration;
 
 use super::discovery::discover_cdp_url;
 use crate::ca_bundle::CaBundle;
+#[cfg(unix)]
+use crate::native::browser_process::process_group_id;
 use crate::native::error_code;
+
+#[cfg(unix)]
+enum ProcessGroup {
+    Owned(i32),
+    AwaitingExit(i32),
+}
 
 pub struct ChromeProcess {
     child: Child,
@@ -25,7 +33,7 @@ pub struct ChromeProcess {
     temp_nss_home: Option<PreparedNssHome>,
     /// On Unix, the process group ID used to kill the entire Chrome process tree.
     #[cfg(unix)]
-    pgid: Option<i32>,
+    group: Option<ProcessGroup>,
     /// Chrome exits on EOF here, even when the daemon dies without running Drop.
     #[cfg(unix)]
     lifetime_pipe: Option<OwnedFd>,
@@ -78,18 +86,6 @@ impl PreparedNssHome {
 const GROUP_EXIT_TIMEOUT: Duration = Duration::from_millis(1500);
 #[cfg(unix)]
 const GROUP_EXIT_POLL: Duration = Duration::from_millis(25);
-
-/// Turns a signal result for the browser's process group into an error, ignoring
-/// only a group that is already gone.
-#[cfg(unix)]
-fn group_signal_error(rc: i32) -> Option<String> {
-    if rc == 0 {
-        return None;
-    }
-    let error = std::io::Error::last_os_error();
-    (error.raw_os_error() != Some(libc::ESRCH))
-        .then(|| format!("could not signal the browser process group: {error}"))
-}
 
 /// Waits for every member of the browser's process group to disappear. Only
 /// `ESRCH` confirms the group is empty; any other result, including the `EPERM`
@@ -157,18 +153,40 @@ impl ChromeProcess {
     /// Test handle that also owns a process group, so a test can check the whole
     /// tree dies.
     #[cfg(all(test, unix))]
-    pub fn for_test_in_group(child: Child, pgid: Option<i32>) -> Self {
+    fn for_test_in_group(child: Child, pgid: Option<i32>) -> Self {
         Self {
             child,
             ws_url: String::new(),
             temp_user_data_dir: None,
             temp_nss_home: None,
-            pgid,
+            group: pgid.map(|id| {
+                assert!(id > 1);
+                ProcessGroup::Owned(id)
+            }),
             lifetime_pipe: None,
             launch_args: Vec::new(),
             #[cfg(target_os = "linux")]
             xvfb: None,
         }
+    }
+
+    #[cfg(unix)]
+    fn signal_group(&mut self) -> Option<std::io::Error> {
+        let Some(ProcessGroup::Owned(pgid)) = self.group else {
+            return None;
+        };
+        // The unreaped leader reserves the group ID. After this point retries
+        // may check for remaining members but must never signal the ID again.
+        self.group = Some(ProcessGroup::AwaitingExit(pgid));
+        // SAFETY: This is our child's process group and -pgid is less than -1.
+        let rc = unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        let error = (rc != 0).then(std::io::Error::last_os_error);
+        // A surviving helper can mask a premature reap by keeping the group
+        // alive. Check the leader itself at the point of signalling.
+        #[cfg(test)]
+        self.leader_exited()
+            .expect("group leader was already reaped");
+        error
     }
 
     /// Kills the Chrome process tree and waits for it to exit, so it is reaped
@@ -180,20 +198,8 @@ impl ChromeProcess {
         drop(self.lifetime_pipe.take());
         let mut errors: Vec<String> = Vec::new();
 
-        // A child that already exited is reaped below. Its process group can
-        // still hold helper processes, so the group checks run either way.
-        // `try_wait` errors are not read as "exited".
-        match self.child.try_wait() {
-            Ok(Some(_)) | Ok(None) => {}
-            Err(error) => errors.push(format!("could not check the browser process: {error}")),
-        }
-
         #[cfg(unix)]
-        if let Some(pgid) = self.pgid {
-            // SAFETY: the group id comes from our own spawned child.
-            let rc = unsafe { libc::kill(-pgid, libc::SIGKILL) };
-            errors.extend(group_signal_error(rc));
-        }
+        let signal_error = self.signal_group();
 
         // Killing an already-exited child reports InvalidInput; that is not a
         // failure to terminate the tree.
@@ -208,8 +214,17 @@ impl ChromeProcess {
         }
 
         #[cfg(unix)]
-        if let Some(pgid) = self.pgid {
-            errors.extend(wait_for_process_group_exit(pgid).err());
+        if let Some(ProcessGroup::AwaitingExit(pgid)) = self.group {
+            // macOS reports EPERM for a group containing only a zombie. Only
+            // a confirmed empty group after reaping makes that harmless.
+            if let Err(error) = wait_for_process_group_exit(pgid) {
+                if let Some(e) = signal_error.filter(|e| e.raw_os_error() != Some(libc::ESRCH)) {
+                    errors.push(format!("could not signal the browser process group: {e}"));
+                }
+                errors.push(error);
+            } else {
+                self.group = None;
+            }
         }
 
         if errors.is_empty() {
@@ -221,18 +236,11 @@ impl ChromeProcess {
 
     pub fn kill(&mut self) {
         #[cfg(unix)]
-        drop(self.lifetime_pipe.take());
-        let _ = self.child.kill();
-        // On Unix, kill the entire process group to ensure Chrome helper
-        // processes (GPU, renderer, utility, crashpad) are also terminated.
-        // This prevents orphaned Chrome processes from blocking the user's
-        // normal Chrome (issue #1113).
-        #[cfg(unix)]
-        if let Some(pgid) = self.pgid {
-            unsafe {
-                libc::kill(-pgid, libc::SIGKILL);
-            }
+        {
+            drop(self.lifetime_pipe.take());
+            self.signal_group();
         }
+        let _ = self.child.kill();
         let _ = self.child.wait();
     }
 
@@ -241,10 +249,47 @@ impl ChromeProcess {
         self.child.id()
     }
 
+    /// Observe an exit without releasing the leader's PID before signalling
+    /// its helpers. A running browser stays untouched.
+    #[cfg(unix)]
+    fn leader_exited(&self) -> std::io::Result<bool> {
+        // SAFETY: siginfo_t is plain C data. waitid writes only this buffer,
+        // with si_pid zero when no exit status is available.
+        unsafe {
+            let mut info = std::mem::zeroed();
+            loop {
+                if libc::waitid(
+                    libc::P_PID,
+                    self.id(),
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                ) == 0
+                {
+                    return Ok(info.si_pid() != 0);
+                }
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        #[cfg(unix)]
+        if let Some(ProcessGroup::Owned(_)) = self.group {
+            if !self.leader_exited()? {
+                return Ok(None);
+            }
+            self.signal_group();
+        }
+        self.child.try_wait()
+    }
+
     /// Non-blocking check whether Chrome has exited.
     /// Returns `true` if the process has exited (and reaps it), `false` if still running.
     pub fn has_exited(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(Some(_)) | Err(_))
+        matches!(self.try_wait(), Ok(Some(_)) | Err(_))
     }
 
     /// Wait for Chrome to exit on its own (after Browser.close CDP command),
@@ -257,7 +302,7 @@ impl ChromeProcess {
         let poll_interval = Duration::from_millis(50);
 
         while start.elapsed() < timeout {
-            match self.child.try_wait() {
+            match self.try_wait() {
                 Ok(Some(_)) => return,
                 Ok(None) => std::thread::sleep(poll_interval),
                 Err(_) => break,
@@ -910,15 +955,6 @@ fn run_certutil(args: &[&str], action: &str) -> Result<(), String> {
     }
 }
 
-fn terminate_launched_chrome(child: &mut Child) {
-    let _ = child.kill();
-    #[cfg(unix)]
-    unsafe {
-        libc::kill(-(child.id() as i32), libc::SIGKILL);
-    }
-    let _ = child.wait();
-}
-
 #[cfg(unix)]
 const TEMP_PROFILE_PREFIXES: [&str; 2] = ["agent-browser-chrome-", "agent-browser-profile-"];
 #[cfg(unix)]
@@ -1341,12 +1377,25 @@ fn launch_attempt(
     let stderr: Option<Box<dyn Read + Send>> = child.stderr.take().map(|s| Box::new(s) as _);
     spawn_chrome_stderr_reader(stderr, ws_tx, stderr_tail.clone());
 
-    let ws_url = match wait_for_devtools_endpoint(&mut child, &user_data_dir, &ws_rx, deadline) {
-        Ok(url) => url,
+    let mut process = ChromeProcess {
+        #[cfg(unix)]
+        group: process_group_id(child.id()).map(ProcessGroup::Owned),
+        child,
+        ws_url: String::new(),
+        temp_user_data_dir,
+        temp_nss_home,
+        #[cfg(unix)]
+        lifetime_pipe,
+        launch_args: args,
+        #[cfg(target_os = "linux")]
+        xvfb,
+    };
+    match wait_for_devtools_endpoint(&mut process, &user_data_dir, &ws_rx, deadline) {
+        Ok(url) => process.ws_url = url,
         Err(error) => {
-            terminate_launched_chrome(&mut child);
+            let sandboxed = sandboxed_chrome(chrome_path, &process.launch_args);
+            drop(process);
             let tail = collect_stderr_tail(&ws_rx, &stderr_tail, STDERR_DRAIN_GRACE);
-            cleanup_temp_dir(&temp_user_data_dir);
             // Some launch wrappers close all non-stdio fds. Retry only that
             // diagnostic, once, within the original launch attempt's deadline.
             #[cfg(unix)]
@@ -1356,38 +1405,12 @@ fn launch_attempt(
                     line.contains("Remote debugging pipe file descriptors are not open")
                 })
             {
-                drop(lifetime_pipe);
                 return launch_attempt(chrome_path, options, seed_local_state, deadline, false);
             }
-            return Err(chrome_launch_error(
-                &error,
-                &tail,
-                sandboxed_chrome(chrome_path, &args),
-            ));
+            return Err(chrome_launch_error(&error, &tail, sandboxed));
         }
-    };
-
-    #[cfg(unix)]
-    let pgid = {
-        let pid = child.id() as i32;
-        // The child called setpgid(0,0) via process_group(0), so its PGID
-        // equals its own PID.
-        Some(pid)
-    };
-
-    Ok(ChromeProcess {
-        child,
-        ws_url,
-        temp_user_data_dir,
-        temp_nss_home,
-        #[cfg(unix)]
-        pgid,
-        #[cfg(unix)]
-        lifetime_pipe,
-        launch_args: args,
-        #[cfg(target_os = "linux")]
-        xvfb,
-    })
+    }
+    Ok(process)
 }
 
 /// Reads Chrome stderr for the life of the process, so a full pipe can never
@@ -1450,7 +1473,7 @@ fn collect_stderr_tail(
 /// reader forwards. A silent launch is reported at the deadline instead of
 /// blocking on a pipe, so a wedged Chrome cannot outlast the caller.
 fn wait_for_devtools_endpoint(
-    child: &mut Child,
+    process: &mut ChromeProcess,
     user_data_dir: &Path,
     ws_rx: &mpsc::Receiver<String>,
     deadline: std::time::Instant,
@@ -1472,7 +1495,7 @@ fn wait_for_devtools_endpoint(
             return Ok(format!("ws://127.0.0.1:{}{}", port, ws_path));
         }
 
-        if let Ok(Some(status)) = child.try_wait() {
+        if let Ok(Some(status)) = process.try_wait() {
             let code = status
                 .code()
                 .map(|c| format!("{}", c))
@@ -2686,6 +2709,60 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn kill_and_wait_retires_the_group_of_an_exited_leader() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 60 >/dev/null 2>&1 & echo $!"])
+            .stdout(Stdio::piped());
+        // SAFETY: setsid is async-signal-safe and runs only in the child.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = cmd.spawn().unwrap();
+        let pid = process_group_id(child.id()).unwrap();
+        let mut process = ChromeProcess::for_test_in_group(child, Some(pid));
+        let mut output = String::new();
+        process
+            .child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut output)
+            .unwrap();
+        let helper: u32 = output.trim().parse().unwrap();
+        let deadline = test_deadline();
+        while !process.leader_exited().unwrap() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(crate::connection::is_pid_alive(helper));
+        // SAFETY: getpgid queries only the helper that the test just started.
+        assert_eq!(
+            unsafe { libc::getpgid(crate::connection::positive_pid(helper).unwrap()) },
+            pid
+        );
+
+        process.kill_and_wait().unwrap();
+        assert!(!crate::connection::is_pid_alive(helper));
+        // SAFETY: Signal zero checks for any remaining members of the test group.
+        assert_eq!(unsafe { libc::kill(-pid, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+        assert!(
+            process.group.is_none(),
+            "Drop could signal a recycled group"
+        );
+        assert!(process.child.wait().unwrap().success());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn kill_and_wait_kills_the_whole_process_group() {
         use std::os::unix::process::CommandExt;
 
@@ -2695,7 +2772,7 @@ mod tests {
             .process_group(0)
             .spawn()
             .unwrap();
-        let pid = child.id() as i32;
+        let pid = process_group_id(child.id()).unwrap();
         let mut process = ChromeProcess::for_test_in_group(child, Some(pid));
 
         process.kill_and_wait().expect("the process tree must die");
@@ -2716,13 +2793,13 @@ mod tests {
 
         // The leader exits but is never reaped, so it stays in the group as a
         // zombie and the group can never be confirmed empty.
-        let leader = std::process::Command::new("sh")
+        let mut leader = std::process::Command::new("sh")
             .arg("-c")
             .arg("exit 0")
             .process_group(0)
             .spawn()
             .unwrap();
-        let group = leader.id() as i32;
+        let group = process_group_id(leader.id()).unwrap();
         let child = std::process::Command::new("sh")
             .arg("-c")
             .arg("sleep 60")
@@ -2737,7 +2814,7 @@ mod tests {
         // Linux sees it as still alive. Both are a failed confirmation.
         assert!(error.contains("browser process group"), "{error}");
         process.kill();
-        drop(leader);
+        leader.wait().unwrap();
     }
 
     #[test]
@@ -4012,7 +4089,7 @@ exec sleep 60
                 temp_user_data_dir: Some(dir.clone()),
                 temp_nss_home: None,
                 #[cfg(unix)]
-                pgid: None,
+                group: None,
                 #[cfg(unix)]
                 lifetime_pipe: None,
                 launch_args: Vec::new(),

@@ -139,19 +139,21 @@ pub(crate) fn own_process_group(command: &mut Command) {
 #[cfg(not(unix))]
 pub(crate) fn own_process_group(_command: &mut Command) {}
 
-/// Stops the child and every process it started, so nothing keeps its pipes
-/// open, then reaps it.
+/// A spawned group leader has PGID == PID. Negating 1 would broadcast to
+/// every process we can signal rather than target a group.
 #[cfg(unix)]
-pub(crate) fn kill_process_tree(child: &mut Child) {
-    let _ = child.kill();
-    unsafe {
-        libc::kill(-(child.id() as i32), libc::SIGKILL);
-    }
-    let _ = child.wait();
+pub(crate) fn process_group_id(pid: u32) -> Option<i32> {
+    crate::connection::positive_pid(pid).filter(|pid| *pid > 1)
 }
 
-#[cfg(not(unix))]
+/// Stops the child and every process it started, so nothing keeps its pipes
+/// open, then reaps it.
 pub(crate) fn kill_process_tree(child: &mut Child) {
+    #[cfg(unix)]
+    if let Some(pgid) = process_group_id(child.id()) {
+        // SAFETY: This child was spawned with process_group(0), and -pgid < -1.
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+    }
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -404,6 +406,16 @@ async fn macos_port_ownership(child_pid: u32, port: u16) -> PortOwnership {
 mod tests {
     use super::*;
     use std::process::Stdio;
+
+    #[cfg(unix)]
+    #[test]
+    fn group_ids_cannot_form_broadcast_targets() {
+        for pid in [0, 1, i32::MAX as u32 + 1, u32::MAX] {
+            assert_eq!(process_group_id(pid), None);
+        }
+        assert_eq!(process_group_id(2), Some(2));
+        assert_eq!(process_group_id(i32::MAX as u32), Some(i32::MAX));
+    }
 
     #[cfg(unix)]
     async fn wait_for_exit(child: &mut Child) {
