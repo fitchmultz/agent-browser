@@ -35,19 +35,42 @@ pub(super) struct Startup {
 }
 
 #[cfg(unix)]
-fn redirect_stderr(file: fs::File) {
+fn redirect_fd(file: fs::File, target: std::os::fd::RawFd) {
     use std::os::fd::IntoRawFd;
     let fd = file.into_raw_fd();
-    // SAFETY: We own fd and transfer it to stderr. dup2(fd, fd) is a no-op.
+    // SAFETY: We own fd and redirect only daemon stdio. dup2(fd, fd) is a no-op.
     unsafe {
-        libc::dup2(fd, libc::STDERR_FILENO);
-        if fd != libc::STDERR_FILENO {
+        libc::dup2(fd, target);
+        if fd != target {
             libc::close(fd);
         }
     }
 }
 
+#[cfg(unix)]
+fn fill_closed_stdio() {
+    // The CLI normally supplies null handles. Preserve any open descriptors
+    // when the daemon is started directly, before opening sockets or logs.
+    for target in [libc::STDIN_FILENO, libc::STDOUT_FILENO] {
+        // SAFETY: F_GETFD queries the descriptor without taking ownership.
+        if unsafe { libc::fcntl(target, libc::F_GETFD) } == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::EBADF)
+        {
+            if let Ok(file) = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/null")
+            {
+                redirect_fd(file, target);
+            }
+        }
+    }
+}
+
 pub async fn run_daemon(session: &str) {
+    #[cfg(unix)]
+    fill_closed_stdio();
+
     if !is_valid_session_name(session) {
         eprintln!("{}", session_name_error(session));
         process::exit(1);
@@ -125,7 +148,7 @@ pub async fn run_daemon(session: &str) {
     if env::var("AGENT_BROWSER_DEBUG").is_ok() {
         let log_path = SessionFile::Log.path_in(&socket_dir, session);
         if let Ok(file) = fs::File::create(&log_path) {
-            redirect_stderr(file);
+            redirect_fd(file, libc::STDERR_FILENO);
             let _ = writeln!(
                 std::io::stderr(),
                 "[daemon] Debug logging started for session: {}",
@@ -138,7 +161,7 @@ pub async fn run_daemon(session: &str) {
         // providers (AgentCore, Browserbase, etc.) may write to stderr
         // during connection setup; a broken pipe would kill the daemon.
         if let Ok(devnull) = fs::File::create("/dev/null") {
-            redirect_stderr(devnull);
+            redirect_fd(devnull, libc::STDERR_FILENO);
         }
     }
 
@@ -1029,17 +1052,23 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn stderr_redirection_keeps_a_reused_descriptor_open() {
+    fn redirect_fd_keeps_reused_stdio_descriptors_open() {
         use std::os::fd::AsRawFd;
 
         // Only change the test subprocess's standard descriptors.
         const LOG: &str = "TEST_DAEMON_STDERR_LOG";
         if let Some(path) = env::var_os(LOG) {
-            // SAFETY: This subprocess runs only this test and owns its stderr.
+            for target in [libc::STDIN_FILENO, libc::STDOUT_FILENO] {
+                // SAFETY: This subprocess runs only this test and owns its stdio.
+                assert_eq!(unsafe { libc::close(target) }, 0);
+            }
+            fill_closed_stdio();
+            // SAFETY: This subprocess owns stderr. Opening the log must obtain
+            // descriptor 2, proving that 0 and 1 remained open as well.
             assert_eq!(unsafe { libc::close(libc::STDERR_FILENO) }, 0);
             let file = fs::File::create(path).unwrap();
             assert_eq!(file.as_raw_fd(), libc::STDERR_FILENO);
-            redirect_stderr(file);
+            redirect_fd(file, libc::STDERR_FILENO);
             std::io::stderr().write_all(b"ready").unwrap();
             return;
         }
@@ -1047,7 +1076,7 @@ mod tests {
         let status = process::Command::new(env::current_exe().unwrap())
             .args([
                 "--exact",
-                "native::daemon::tests::stderr_redirection_keeps_a_reused_descriptor_open",
+                "native::daemon::tests::redirect_fd_keeps_reused_stdio_descriptors_open",
             ])
             .env(LOG, log.path())
             .status()
