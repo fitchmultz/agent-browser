@@ -836,21 +836,21 @@ impl BidiSession {
         }
     }
 
-    /// True once the Firefox process has exited or its BiDi connection has closed.
+    /// True once the browser has exited or its BiDi connection has closed.
     pub fn has_exited(&mut self) -> bool {
-        self.bidi.is_closed() || self.process_state() == ProcessState::Exited
+        self.process_state() == ProcessState::Exited
     }
 
     pub(crate) fn process_state(&mut self) -> ProcessState {
-        let state = match (&mut self.process, &mut self.end) {
+        // Teardown owns the group once the socket is gone. Only a live
+        // session should wait for helpers to drain on their own.
+        if self.bidi.is_closed() {
+            return ProcessState::Exited;
+        }
+        match (&mut self.process, &mut self.end) {
             (Some(firefox), _) => firefox.process_state(),
             (None, SessionEnd::HttpDelete(_, Some(driver))) => driver.process_state(),
             _ => ProcessState::Running,
-        };
-        if state == ProcessState::Running && self.bidi.is_closed() {
-            ProcessState::Exited
-        } else {
-            state
         }
     }
 
@@ -1738,9 +1738,9 @@ pub(crate) mod tests {
         let state = session.process_state();
         let exited = session.has_exited();
         helper.wait().unwrap();
-        assert_eq!(state, ProcessState::Draining);
+        assert_eq!(state, ProcessState::Exited);
         assert!(exited);
-        assert_eq!(session.process_state(), ProcessState::Exited);
+        session.close_checked().await.unwrap();
     }
 
     #[cfg(target_os = "macos")]
@@ -1785,7 +1785,7 @@ pub(crate) mod tests {
     async fn upgraded_webdriver_keeps_observing_appium_helpers() {
         use crate::native::webdriver::appium::AppiumManager;
 
-        let mut session = fake_session_dead().await;
+        let (mut session, _events, _) = fake_session().await;
         let (manager, mut helper) = AppiumManager::draining_for_test();
         session.end = SessionEnd::HttpDelete(
             Box::new(WebDriverClient::new_stub()),
@@ -1796,6 +1796,34 @@ pub(crate) mod tests {
         helper.wait().unwrap();
         assert_eq!(state, ProcessState::Draining);
         assert_eq!(session.process_state(), ProcessState::Exited);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn closed_bidi_triggers_teardown_while_appium_helpers_drain() {
+        use crate::native::webdriver::appium::AppiumManager;
+
+        let (mut session, _events, _) = fake_session().await;
+        let (manager, mut helper) = AppiumManager::draining_for_test();
+        session.end = SessionEnd::HttpDelete(
+            Box::new(WebDriverClient::new_stub()),
+            Some(OwnedDriver::Appium(manager)),
+        );
+        let before = session.process_state();
+        session.bidi.close().await;
+        let after = session.process_state();
+        let (result, process) = session.close_for_teardown().await;
+        let Some(PendingTeardown::Driver(mut driver)) = process else {
+            panic!("closed BiDi session lost its driver");
+        };
+        let group = driver.process_state();
+        helper.kill().unwrap();
+        helper.wait().unwrap();
+        driver.kill_process().unwrap();
+        result.unwrap();
+        assert_eq!(before, ProcessState::Draining);
+        assert_eq!(after, ProcessState::Exited);
+        assert_eq!(group, ProcessState::Draining);
     }
 
     async fn session_over_bidi(bidi: Arc<BidiClient>) -> BidiSession {
