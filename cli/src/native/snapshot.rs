@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 
@@ -702,10 +703,10 @@ pub async fn take_snapshot(
     iframe_sessions: &HashMap<String, String>,
 ) -> Result<SnapshotOutput, String> {
     client
-        .send_command_no_params("DOM.enable", Some(session_id))
+        .ensure_domain_enabled("DOM.enable", Some(session_id))
         .await?;
     client
-        .send_command_no_params("Accessibility.enable", Some(session_id))
+        .ensure_domain_enabled("Accessibility.enable", Some(session_id))
         .await?;
 
     let selector_backend_ids: Option<HashMap<i64, usize>> =
@@ -1003,19 +1004,27 @@ fn ax_document_order(nodes: &[AXNode]) -> Vec<usize> {
     order
 }
 
+struct FetchedFrame {
+    main_frame_id: Option<String>,
+    loader: Option<String>,
+    frame_id: Option<String>,
+    effective_session_id: String,
+    tree_nodes: Vec<TreeNode>,
+    effective_roots: Vec<usize>,
+    cursor_elements: HashMap<i64, CursorElementInfo>,
+    iframe_metadata: Vec<(usize, IframeMetadata)>,
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn take_snapshot_inner(
+async fn fetch_frame_snapshot(
     client: &CdpClient,
     session_id: &str,
     parent_session_id: &str,
     options: &SnapshotOptions,
     selector_backend_ids: Option<&HashMap<i64, usize>>,
-    ref_map: &mut RefMap,
     frame_id: Option<&str>,
     iframe_sessions: &HashMap<String, String>,
-    depth: usize,
-    visited: &mut HashSet<String>,
-) -> Result<Vec<RenderedLine>, String> {
+) -> Result<FetchedFrame, String> {
     let (ax_params, effective_session_id) =
         resolve_ax_session(frame_id, parent_session_id, iframe_sessions);
     // Same-origin children share a CDP session but have separate loaders;
@@ -1024,26 +1033,27 @@ async fn take_snapshot_inner(
         .send_command_no_params("Page.getFrameTree", Some(effective_session_id))
         .await
         .ok();
-    if frame_id.is_none() {
-        if let Some(main_id) = frame_tree
+    let main_frame_id = if frame_id.is_none() {
+        frame_tree
             .as_ref()
             .and_then(|tree| tree["frameTree"]["frame"]["id"].as_str())
-        {
-            ref_map.set_main_frame(session_id, main_id);
-        }
-    }
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+    } else {
+        None
+    };
     let loader = frame_tree
         .as_ref()
-        .and_then(|tree| frame_loader(&tree["frameTree"], frame_id));
-    let document_is_known = ref_map.observe_document(session_id, frame_id, loader);
+        .and_then(|tree| frame_loader(&tree["frameTree"], frame_id))
+        .map(str::to_string);
     // Ensure domains are enabled on the iframe session (defensive fallback
     // in case the attach-time enable in execute_command was missed).
     if effective_session_id != session_id {
         let _ = client
-            .send_command_no_params("DOM.enable", Some(effective_session_id))
+            .ensure_domain_enabled("DOM.enable", Some(effective_session_id))
             .await;
         let _ = client
-            .send_command_no_params("Accessibility.enable", Some(effective_session_id))
+            .ensure_domain_enabled("Accessibility.enable", Some(effective_session_id))
             .await;
     }
     // The full tree of a large page runs to megabytes, so the response is
@@ -1058,7 +1068,7 @@ async fn take_snapshot_inner(
 
     // A navigation that committed while the tree was fetched leaves a tree
     // whose document is unknown, so none of its refs may be handed out.
-    if let Some(recorded) = loader.filter(|_| document_is_known) {
+    if let Some(recorded) = loader.as_deref() {
         let after = client
             .send_command_no_params("Page.getFrameTree", Some(effective_session_id))
             .await
@@ -1181,16 +1191,7 @@ async fn take_snapshot_inner(
     drop_natively_interactive(&mut cursor_elements, &tree_nodes);
 
     promote_hidden_inputs(&mut tree_nodes, &cursor_elements);
-
-    assign_refs(
-        &mut tree_nodes,
-        &cursor_elements,
-        &HashMap::new(),
-        ref_map,
-        session_id,
-        frame_id,
-        document_is_known,
-    );
+    mark_ref_eligible(&mut tree_nodes, &cursor_elements);
 
     let rendered = (selector_backend_ids.is_some() || modal_root.is_some())
         .then(|| reachable_indices(&tree_nodes, &effective_roots));
@@ -1243,8 +1244,57 @@ async fn take_snapshot_inner(
         }
     }
 
+    Ok(FetchedFrame {
+        main_frame_id,
+        loader,
+        frame_id: frame_id.map(str::to_string),
+        effective_session_id: effective_session_id.to_string(),
+        tree_nodes,
+        effective_roots,
+        cursor_elements,
+        iframe_metadata,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_fetched_frame(
+    client: &CdpClient,
+    session_id: &str,
+    options: &SnapshotOptions,
+    ref_map: &mut RefMap,
+    iframe_sessions: &HashMap<String, String>,
+    depth: usize,
+    visited: &mut HashSet<String>,
+    mut frame: FetchedFrame,
+) -> Vec<RenderedLine> {
+    if frame.frame_id.is_none() {
+        if let Some(main_id) = frame.main_frame_id.as_deref() {
+            ref_map.set_main_frame(session_id, main_id);
+        }
+    }
+    let document_is_known = ref_map.observe_document(
+        session_id,
+        frame.frame_id.as_deref(),
+        frame.loader.as_deref(),
+    );
+
+    assign_refs(
+        &mut frame.tree_nodes,
+        &frame.cursor_elements,
+        &HashMap::new(),
+        ref_map,
+        session_id,
+        frame.frame_id.as_deref(),
+        document_is_known,
+    );
+
     let mut lines: Vec<RenderedLine> = Vec::new();
-    render_roots(&tree_nodes, &effective_roots, &mut lines, options);
+    render_roots(
+        &frame.tree_nodes,
+        &frame.effective_roots,
+        &mut lines,
+        options,
+    );
     let rendered_iframes: HashMap<String, usize> = lines
         .iter()
         .filter_map(|line| Some((line.iframe_ref.clone()?, line.indent)))
@@ -1254,12 +1304,12 @@ async fn take_snapshot_inner(
     // when the Iframe line is filtered out of this view. Only frames whose Iframe line rendered
     // and fit the remaining depth budget are inlined and reported in `SnapshotOutput::refs`.
     if depth < MAX_IFRAME_SNAPSHOT_DEPTH {
-        let mut insertions: Vec<(String, Vec<RenderedLine>)> = Vec::new();
-        for (node_idx, metadata) in iframe_metadata {
+        let mut pending_children: Vec<(String, String, SnapshotOptions)> = Vec::new();
+        for (node_idx, metadata) in frame.iframe_metadata {
             let Some(child_fid) = metadata.frame_id else {
                 continue;
             };
-            let Some(ref_id) = tree_nodes[node_idx].ref_id.clone() else {
+            let Some(ref_id) = frame.tree_nodes[node_idx].ref_id.clone() else {
                 continue;
             };
             if !visited.insert(child_fid.clone()) {
@@ -1270,22 +1320,44 @@ async fn take_snapshot_inner(
             child_options.depth = options
                 .depth
                 .map(|max| max.saturating_sub(iframe_indent + 1));
+            pending_children.push((ref_id, child_fid, child_options));
+        }
+
+        // Fetch sibling iframe snapshots concurrently, then assign refs and
+        // inline results sequentially so ref numbering remains deterministic.
+        let fetched_children = futures_util::future::join_all(pending_children.iter().map(
+            |(_, child_fid, child_options)| {
+                fetch_frame_snapshot(
+                    client,
+                    session_id,
+                    &frame.effective_session_id,
+                    child_options,
+                    None,
+                    Some(child_fid),
+                    iframe_sessions,
+                )
+            },
+        ))
+        .await;
+
+        let mut insertions: Vec<(String, Vec<RenderedLine>)> = Vec::new();
+        for ((ref_id, _, child_options), fetched) in
+            pending_children.into_iter().zip(fetched_children)
+        {
             // Snapshot the child frame; errors are silently ignored
             // (e.g. cross-origin iframes)
-            if let Ok(child_lines) = Box::pin(take_snapshot_inner(
-                client,
-                session_id,
-                effective_session_id,
-                &child_options,
-                None,
-                ref_map,
-                Some(&child_fid),
-                iframe_sessions,
-                depth + 1,
-                visited,
-            ))
-            .await
-            {
+            if let Ok(child_frame) = fetched {
+                let child_lines = Box::pin(apply_fetched_frame(
+                    client,
+                    session_id,
+                    &child_options,
+                    ref_map,
+                    iframe_sessions,
+                    depth + 1,
+                    visited,
+                    child_frame,
+                ))
+                .await;
                 if rendered_iframes.contains_key(&ref_id) && !child_lines.is_empty() {
                     insertions.push((ref_id, child_lines));
                 }
@@ -1295,7 +1367,43 @@ async fn take_snapshot_inner(
         lines = inline_iframe_lines(lines, insertions, options.depth);
     }
 
-    Ok(lines)
+    lines
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn take_snapshot_inner(
+    client: &CdpClient,
+    session_id: &str,
+    parent_session_id: &str,
+    options: &SnapshotOptions,
+    selector_backend_ids: Option<&HashMap<i64, usize>>,
+    ref_map: &mut RefMap,
+    frame_id: Option<&str>,
+    iframe_sessions: &HashMap<String, String>,
+    depth: usize,
+    visited: &mut HashSet<String>,
+) -> Result<Vec<RenderedLine>, String> {
+    let frame = fetch_frame_snapshot(
+        client,
+        session_id,
+        parent_session_id,
+        options,
+        selector_backend_ids,
+        frame_id,
+        iframe_sessions,
+    )
+    .await?;
+    Ok(apply_fetched_frame(
+        client,
+        session_id,
+        options,
+        ref_map,
+        iframe_sessions,
+        depth,
+        visited,
+        frame,
+    )
+    .await)
 }
 
 /// Picks ref'd controls whose printed label is empty or shared with another ref, as (tree index, backend id).
@@ -1334,6 +1442,34 @@ fn hint_targets(tree_nodes: &[TreeNode], rendered: Option<&[bool]>) -> Vec<(usiz
         .collect()
 }
 
+fn should_assign_ref(node: &TreeNode, cursor_elements: &HashMap<i64, CursorElementInfo>) -> bool {
+    let role = node.role.as_str();
+    if role.is_empty() {
+        return false;
+    }
+    if INTERACTIVE_ROLES.contains(&role) || TABLE_CELL_ROLES.contains(&role) {
+        return true;
+    }
+    if CONTENT_ROLES.contains(&role) && !node.name.is_empty() {
+        return true;
+    }
+    node.backend_node_id
+        .is_some_and(|bid| cursor_elements.contains_key(&bid))
+}
+
+/// Marks nodes that will receive refs before ref numbers are allocated, so hint
+/// and link probes can run concurrently across sibling iframes.
+fn mark_ref_eligible(
+    tree_nodes: &mut [TreeNode],
+    cursor_elements: &HashMap<i64, CursorElementInfo>,
+) {
+    for node in tree_nodes.iter_mut() {
+        if should_assign_ref(node, cursor_elements) {
+            node.has_ref = true;
+        }
+    }
+}
+
 /// Allocates or reuses refs for interactive and named content nodes and records them in `ref_map`.
 fn assign_refs(
     tree_nodes: &mut [TreeNode],
@@ -1363,24 +1499,7 @@ fn assign_refs(
             .entry(context)
             .or_insert_with(RoleNameTracker::new)
             .track(role, &node.name, idx);
-        let mut should_ref =
-            if INTERACTIVE_ROLES.contains(&role) || TABLE_CELL_ROLES.contains(&role) {
-                true
-            } else if CONTENT_ROLES.contains(&role) {
-                !node.name.is_empty()
-            } else {
-                false
-            };
-
-        if node
-            .backend_node_id
-            .is_some_and(|bid| cursor_elements.contains_key(&bid))
-        {
-            // ref elements that are cursor-interactive
-            should_ref = true;
-        }
-
-        if should_ref {
+        if should_assign_ref(node, cursor_elements) {
             nodes_with_refs.push((idx, nth));
         }
     }
@@ -1590,42 +1709,233 @@ pub(crate) const HINT_FUNCTION: &str = r#"function() {
     };
 }"#;
 
-/// Calls `function` on each DOM node in parallel and returns the values it produced.
-async fn call_on_nodes(
+const CALL_ON_NODES_BATCH_SIZE: usize = 256;
+static CALL_ON_NODES_GROUP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Extracts the execution context segment from a V8 inspector `RemoteObjectId`
+/// (`<isolateId>.<executionContextId>.<seq>`). Returns `None` for opaque IDs.
+fn execution_context_from_object_id(object_id: &str) -> Option<&str> {
+    let mut parts = object_id.split('.');
+    let isolate = parts.next()?;
+    let context_id = parts.next()?;
+    let seq = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let isolate_digits = isolate.strip_prefix('-').unwrap_or(isolate);
+    if isolate_digits.is_empty() || !isolate_digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if context_id.is_empty() || !context_id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if seq.is_empty() || !seq.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(context_id)
+}
+
+fn keep_non_empty_value(value: Value) -> Option<Value> {
+    (!value.is_null() && value.as_str() != Some("")).then_some(value)
+}
+
+async fn call_on_single_node(
     client: &CdpClient,
     session_id: &str,
-    nodes: &[(usize, i64)],
+    object_id: &str,
     function: &str,
-) -> Vec<(usize, Value)> {
-    let calls = nodes.iter().map(|&(idx, bid)| async move {
-        let node = client
-            .send_command(
-                "DOM.resolveNode",
-                Some(serde_json::json!({ "backendNodeId": bid })),
-                Some(session_id),
-            )
+) -> Option<Value> {
+    let result = client
+        .send_command(
+            "Runtime.callFunctionOn",
+            Some(serde_json::json!({
+                "objectId": object_id,
+                "functionDeclaration": function,
+                "returnByValue": true,
+            })),
+            Some(session_id),
+        )
+        .await
+        .ok()?;
+    if result.get("exceptionDetails").is_some() {
+        return None;
+    }
+    keep_non_empty_value(result.get("result")?.get("value")?.clone())
+}
+
+async fn call_on_batch_or_fallback(
+    client: &CdpClient,
+    session_id: &str,
+    chunk: &[(usize, usize, String)],
+    function: &str,
+) -> Vec<(usize, usize, Value)> {
+    if chunk.len() == 1 {
+        let (pos, idx, ref oid) = chunk[0];
+        return call_on_single_node(client, session_id, oid, function)
             .await
-            .ok()?;
-        let result = client
-            .send_command(
-                "Runtime.callFunctionOn",
-                Some(serde_json::json!({
-                    "objectId": node["object"]["objectId"],
-                    "functionDeclaration": function,
-                    "returnByValue": true,
-                })),
-                Some(session_id),
-            )
+            .map(|value| vec![(pos, idx, value)])
+            .unwrap_or_default();
+    }
+
+    let wrapped = format!(
+        "function() {{\n\
+         const __fn = ({function});\n\
+         const __nodes = [this];\n\
+         for (let __i = 0; __i < arguments.length; __i++) __nodes.push(arguments[__i]);\n\
+         const __out = new Array(__nodes.length);\n\
+         for (let __i = 0; __i < __nodes.length; __i++) {{\n\
+             try {{\n\
+                 const __v = __fn.call(__nodes[__i]);\n\
+                 __out[__i] = {{ ok: true, value: __v === undefined ? null : __v }};\n\
+             }} catch (_) {{\n\
+                 __out[__i] = {{ ok: false }};\n\
+             }}\n\
+         }}\n\
+         return __out;\n\
+         }}"
+    );
+    let arguments: Vec<Value> = chunk[1..]
+        .iter()
+        .map(|(_, _, oid)| serde_json::json!({ "objectId": oid }))
+        .collect();
+    let batch = client
+        .send_command(
+            "Runtime.callFunctionOn",
+            Some(serde_json::json!({
+                "objectId": chunk[0].2,
+                "arguments": arguments,
+                "functionDeclaration": wrapped,
+                "returnByValue": true,
+            })),
+            Some(session_id),
+        )
+        .await;
+
+    if let Ok(result) = batch {
+        if result.get("exceptionDetails").is_none() {
+            if let Some(items) = result
+                .pointer("/result/value")
+                .and_then(Value::as_array)
+                .filter(|items| items.len() == chunk.len())
+            {
+                return chunk
+                    .iter()
+                    .zip(items)
+                    .filter_map(|(&(pos, idx, _), item)| {
+                        if item.get("ok").and_then(Value::as_bool) != Some(true) {
+                            return None;
+                        }
+                        let value = keep_non_empty_value(item.get("value")?.clone())?;
+                        Some((pos, idx, value))
+                    })
+                    .collect();
+            }
+        }
+    }
+
+    // Fall back to per-node evaluation when a backend or mixed handle rejects batching.
+    let calls = chunk.iter().map(|&(pos, idx, ref oid)| async move {
+        call_on_single_node(client, session_id, oid, function)
             .await
-            .ok()?;
-        let value = result.get("result")?.get("value")?.clone();
-        (!value.is_null() && value.as_str() != Some("")).then_some((idx, value))
+            .map(|value| (pos, idx, value))
     });
     futures_util::future::join_all(calls)
         .await
         .into_iter()
         .flatten()
         .collect()
+}
+
+/// Resolves DOM nodes into a dedicated object group, evaluates `function` in
+/// batches grouped by execution context with per-node fallback, and releases
+/// the group before returning.
+async fn call_on_nodes(
+    client: &CdpClient,
+    session_id: &str,
+    nodes: &[(usize, i64)],
+    function: &str,
+) -> Vec<(usize, Value)> {
+    if nodes.is_empty() {
+        return Vec::new();
+    }
+    let group = format!(
+        "ab-call-on-nodes-{}",
+        CALL_ON_NODES_GROUP_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let resolve_calls = nodes.iter().enumerate().map(|(pos, &(idx, bid))| {
+        let group = &group;
+        async move {
+            let node = client
+                .send_command(
+                    "DOM.resolveNode",
+                    Some(serde_json::json!({
+                        "backendNodeId": bid,
+                        "objectGroup": group,
+                    })),
+                    Some(session_id),
+                )
+                .await
+                .ok()?;
+            let object_id = node["object"]["objectId"].as_str()?.to_string();
+            Some((pos, idx, object_id))
+        }
+    });
+    let resolved: Vec<(usize, usize, String)> = futures_util::future::join_all(resolve_calls)
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
+    if resolved.is_empty() {
+        return Vec::new();
+    }
+
+    let mut grouped: BTreeMap<String, Vec<(usize, usize, String)>> = BTreeMap::new();
+    let mut ungrouped: Vec<(usize, usize, String)> = Vec::new();
+    for entry in resolved {
+        if let Some(ctx) = execution_context_from_object_id(&entry.2) {
+            grouped.entry(ctx.to_string()).or_default().push(entry);
+        } else {
+            ungrouped.push(entry);
+        }
+    }
+
+    let mut batch_chunks: Vec<Vec<(usize, usize, String)>> = Vec::new();
+    for (_, group_entries) in grouped {
+        for chunk in group_entries.chunks(CALL_ON_NODES_BATCH_SIZE) {
+            batch_chunks.push(chunk.to_vec());
+        }
+    }
+
+    let (batched_results, single_results) = futures_util::future::join(
+        futures_util::future::join_all(
+            batch_chunks
+                .iter()
+                .map(|chunk| call_on_batch_or_fallback(client, session_id, chunk, function)),
+        ),
+        futures_util::future::join_all(ungrouped.iter().map(|&(pos, idx, ref oid)| async move {
+            call_on_single_node(client, session_id, oid, function)
+                .await
+                .map(|value| (pos, idx, value))
+        })),
+    )
+    .await;
+
+    let _ = client
+        .send_command(
+            "Runtime.releaseObjectGroup",
+            Some(serde_json::json!({ "objectGroup": group })),
+            Some(session_id),
+        )
+        .await;
+
+    let mut ordered: Vec<Option<(usize, Value)>> = vec![None; nodes.len()];
+    for (pos, idx, value) in batched_results.into_iter().flatten() {
+        ordered[pos] = Some((idx, value));
+    }
+    for (pos, idx, value) in single_results.into_iter().flatten() {
+        ordered[pos] = Some((idx, value));
+    }
+    ordered.into_iter().flatten().collect()
 }
 
 /// Loader of the document currently shown in a frame of a `Page.getFrameTree` result.
@@ -4525,5 +4835,290 @@ mod modal_dialog_scope_selection {
             Some(1),
             "a candidate with no paint order cannot outrank one the browser placed"
         );
+    }
+}
+
+#[cfg(test)]
+mod perf_regressions {
+    use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::sync::Barrier;
+
+    #[test]
+    fn execution_context_from_object_id_parses_v8_handles_and_rejects_opaque_ids() {
+        assert_eq!(
+            execution_context_from_object_id("-7463682952408123456.3.17"),
+            Some("3")
+        );
+        assert_eq!(execution_context_from_object_id("1.42.9"), Some("42"));
+        assert_eq!(execution_context_from_object_id("obj-1"), None);
+        assert_eq!(execution_context_from_object_id("1.2"), None);
+        assert_eq!(execution_context_from_object_id("1.2.3.4"), None);
+        assert_eq!(execution_context_from_object_id("{\"id\":1}"), None);
+    }
+
+    #[tokio::test]
+    async fn call_on_nodes_batches_by_context_releases_group_and_falls_back_per_node() {
+        let requests = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let logged = requests.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(message)) = ws.next().await {
+                let Ok(text) = message.to_text() else {
+                    continue;
+                };
+                let req: Value = serde_json::from_str(text).unwrap();
+                let method = req["method"].as_str().unwrap().to_string();
+                let params = req["params"].clone();
+                logged
+                    .lock()
+                    .unwrap()
+                    .push((method.clone(), params.clone()));
+                let result = match method.as_str() {
+                    "DOM.resolveNode" => {
+                        let bid = params["backendNodeId"].as_i64().unwrap();
+                        let oid = match bid {
+                            1..=3 => format!("99.1.{bid}"),
+                            4..=5 => format!("99.2.{bid}"),
+                            _ => format!("opaque-{bid}"),
+                        };
+                        json!({ "object": { "objectId": oid } })
+                    }
+                    "Runtime.callFunctionOn" => {
+                        let oid = params["objectId"].as_str().unwrap();
+                        if params.get("arguments").is_some() {
+                            if oid.starts_with("99.1.") {
+                                // Context 1 succeeds in a single batch.
+                                json!({
+                                    "result": {
+                                        "value": [
+                                            { "ok": true, "value": "v1" },
+                                            { "ok": true, "value": "" },
+                                            { "ok": true, "value": "v3" }
+                                        ]
+                                    }
+                                })
+                            } else {
+                                // Context 2 fails the batch to exercise per-node fallback.
+                                json!({ "exceptionDetails": { "text": "batch rejected" } })
+                            }
+                        } else {
+                            let label = oid.rsplit(['.', '-']).next().unwrap();
+                            json!({ "result": { "value": format!("v{label}") } })
+                        }
+                    }
+                    _ => json!({}),
+                };
+                ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                    json!({ "id": req["id"], "result": result })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+            }
+        });
+
+        let client = CdpClient::connect(&url).await.unwrap();
+        let nodes = vec![(10, 1), (11, 2), (12, 3), (13, 4), (14, 5), (15, 6)];
+        let out = call_on_nodes(&client, "s1", &nodes, "function() { return this.id; }").await;
+        assert_eq!(
+            out,
+            vec![
+                (10, json!("v1")),
+                (12, json!("v3")),
+                (13, json!("v4")),
+                (14, json!("v5")),
+                (15, json!("v6")),
+            ]
+        );
+
+        let reqs = requests.lock().unwrap();
+        let groups: HashSet<String> = reqs
+            .iter()
+            .filter(|(m, _)| m == "DOM.resolveNode")
+            .filter_map(|(_, p)| p["objectGroup"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(groups.len(), 1, "all resolved nodes share one group");
+        let group = groups.into_iter().next().unwrap();
+        assert!(
+            reqs.iter().any(|(m, p)| {
+                m == "Runtime.releaseObjectGroup"
+                    && p["objectGroup"].as_str() == Some(group.as_str())
+            }),
+            "resolved object group must be released"
+        );
+        let batch_calls = reqs
+            .iter()
+            .filter(|(m, p)| m == "Runtime.callFunctionOn" && p.get("arguments").is_some())
+            .count();
+        assert_eq!(
+            batch_calls, 2,
+            "one batch call per parsed execution context"
+        );
+
+        client.close().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn sibling_iframes_fetch_concurrently_with_deterministic_refs_and_cached_domains() {
+        let requests = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let logged = requests.clone();
+        let barrier = Arc::new(Barrier::new(2));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let (ws_tx, mut ws_rx) = ws.split();
+            let ws_tx = Arc::new(tokio::sync::Mutex::new(ws_tx));
+            while let Some(Ok(message)) = ws_rx.next().await {
+                let Ok(text) = message.to_text() else {
+                    continue;
+                };
+                let req: Value = serde_json::from_str(text).unwrap();
+                let id = req["id"].clone();
+                let method = req["method"].as_str().unwrap().to_string();
+                let params = req["params"].clone();
+                logged
+                    .lock()
+                    .unwrap()
+                    .push((method.clone(), params.clone()));
+                if method == "Accessibility.getFullAXTree"
+                    && matches!(params["frameId"].as_str(), Some("f1" | "f2"))
+                {
+                    let fid = params["frameId"].as_str().unwrap().to_string();
+                    let barrier = barrier.clone();
+                    let ws_tx = ws_tx.clone();
+                    let reply_value = if fid == "f1" {
+                        json!({"nodes": [{
+                            "nodeId": "1", "role": {"type": "role", "value": "button"},
+                            "name": {"type": "string", "value": "First"}, "backendDOMNodeId": 101
+                        }]})
+                    } else {
+                        json!({"nodes": [{
+                            "nodeId": "1", "role": {"type": "role", "value": "button"},
+                            "name": {"type": "string", "value": "Second"}, "backendDOMNodeId": 102
+                        }]})
+                    };
+                    tokio::spawn(async move {
+                        let payload = if tokio::time::timeout(
+                            Duration::from_secs(2),
+                            barrier.wait(),
+                        )
+                        .await
+                        .is_err()
+                        {
+                            json!({ "id": id, "error": { "message": "siblings did not overlap" } })
+                        } else {
+                            // Delay f1 slightly so f2 finishes first over the wire.
+                            if fid == "f1" {
+                                tokio::time::sleep(Duration::from_millis(25)).await;
+                            }
+                            json!({ "id": id, "result": reply_value })
+                        };
+                        let _ = ws_tx
+                            .lock()
+                            .await
+                            .send(tokio_tungstenite::tungstenite::Message::Text(
+                                payload.to_string().into(),
+                            ))
+                            .await;
+                    });
+                    continue;
+                }
+                let result = match method.as_str() {
+                    "Page.getFrameTree" => json!({"frameTree": {
+                        "frame": {"id": "main", "loaderId": "L0"},
+                        "childFrames": [
+                            {"frame": {"id": "f1", "loaderId": "L1"}},
+                            {"frame": {"id": "f2", "loaderId": "L2"}}
+                        ]
+                    }}),
+                    "Accessibility.getFullAXTree" => json!({"nodes": [
+                        {"nodeId": "1", "role": {"type": "role", "value": "RootWebArea"}, "childIds": ["2", "3"]},
+                        {"nodeId": "2", "role": {"type": "role", "value": "Iframe"}, "name": {"type": "string", "value": "One"}, "backendDOMNodeId": 10},
+                        {"nodeId": "3", "role": {"type": "role", "value": "Iframe"}, "name": {"type": "string", "value": "Two"}, "backendDOMNodeId": 20}
+                    ]}),
+                    "DOM.describeNode" => {
+                        let fid = if params["backendNodeId"] == json!(10) {
+                            "f1"
+                        } else {
+                            "f2"
+                        };
+                        json!({"node": {"backendNodeId": params["backendNodeId"], "contentDocument": {"frameId": fid}}})
+                    }
+                    _ => json!({}),
+                };
+                ws_tx
+                    .lock()
+                    .await
+                    .send(tokio_tungstenite::tungstenite::Message::Text(
+                        json!({ "id": id, "result": result }).to_string().into(),
+                    ))
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut refs = RefMap::new();
+        let first = take_snapshot(
+            &client,
+            "s1",
+            &SnapshotOptions::default(),
+            &mut refs,
+            None,
+            &HashMap::new(),
+        )
+        .await
+        .unwrap();
+        let first_pos = first.tree.find("First").unwrap();
+        let second_pos = first.tree.find("Second").unwrap();
+        assert!(first_pos < second_pos, "{}", first.tree);
+        let first_ref = refs
+            .entries_sorted()
+            .into_iter()
+            .find(|(_, e)| e.name == "First")
+            .unwrap()
+            .0;
+        let second_ref = refs
+            .entries_sorted()
+            .into_iter()
+            .find(|(_, e)| e.name == "Second")
+            .unwrap()
+            .0;
+        assert_eq!(first_ref, "e3");
+        assert_eq!(second_ref, "e4");
+
+        // Second snapshot on the same session skips DOM.enable and Accessibility.enable.
+        refs.begin_snapshot();
+        take_snapshot(
+            &client,
+            "s1",
+            &SnapshotOptions::default(),
+            &mut refs,
+            None,
+            &HashMap::new(),
+        )
+        .await
+        .unwrap();
+        let enables = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| m == "DOM.enable" || m == "Accessibility.enable")
+            .count();
+        assert_eq!(enables, 2, "repeat snapshot must not re-enable domains");
+
+        client.close().await;
+        server.abort();
     }
 }

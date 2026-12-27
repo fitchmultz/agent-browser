@@ -170,6 +170,71 @@ impl SessionParents {
 
 type CrashedSessionSet = Arc<std::sync::Mutex<HashSet<Option<String>>>>;
 
+const ENABLED_DOMAIN_SESSION_LIMIT: usize = 1024;
+
+fn is_tracked_domain_enable(method: &str) -> bool {
+    matches!(method, "DOM.enable" | "Accessibility.enable")
+}
+
+fn disabled_domain_enable_method(method: &str) -> Option<&'static str> {
+    match method {
+        "DOM.disable" => Some("DOM.enable"),
+        "Accessibility.disable" => Some("Accessibility.enable"),
+        _ => None,
+    }
+}
+
+/// Tracks no-param domain enables (`DOM.enable`, `Accessibility.enable`) per
+/// normalized CDP session ID so repeat snapshots skip redundant enable RPCs.
+#[derive(Default)]
+struct EnabledDomains {
+    entries: HashMap<Option<String>, HashSet<String>>,
+    order: VecDeque<Option<String>>,
+}
+
+impl EnabledDomains {
+    fn contains(&self, session_id: &Option<String>, method: &str) -> bool {
+        self.entries
+            .get(session_id)
+            .is_some_and(|methods| methods.contains(method))
+    }
+
+    fn insert(&mut self, session_id: Option<String>, method: &str) {
+        if let Some(methods) = self.entries.get_mut(&session_id) {
+            methods.insert(method.to_string());
+            return;
+        }
+        while self.order.len() >= ENABLED_DOMAIN_SESSION_LIMIT {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(session_id.clone());
+        let mut methods = HashSet::new();
+        methods.insert(method.to_string());
+        self.entries.insert(session_id, methods);
+    }
+
+    fn remove_domain(&mut self, session_id: &Option<String>, method: &str) {
+        if let Some(methods) = self.entries.get_mut(session_id) {
+            methods.remove(method);
+            if methods.is_empty() {
+                self.entries.remove(session_id);
+                self.order.retain(|known| known != session_id);
+            }
+        }
+    }
+
+    fn remove_session(&mut self, session_id: &Option<String>) {
+        if self.entries.remove(session_id).is_some() {
+            self.order.retain(|known| known != session_id);
+        }
+    }
+}
+
+type EnabledDomainSet = Arc<std::sync::Mutex<EnabledDomains>>;
+
 const TARGET_CRASHED_MESSAGE: &str = "Target crashed: reload the page or navigate to bring it back";
 
 pub fn is_target_crashed_error(error: &str) -> bool {
@@ -500,6 +565,7 @@ async fn release_detached_sessions(
     raw_pending: &RawPendingMap,
     detached: &DetachedSessionSet,
     crashed: &CrashedSessionSet,
+    enabled_domains: &EnabledDomainSet,
     sessions: &[String],
 ) {
     let mut pending = pending.lock().await;
@@ -513,6 +579,10 @@ async fn release_detached_sessions(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&Some(session_id.clone()));
+        enabled_domains
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove_session(&Some(session_id.clone()));
         fail_commands(
             &mut pending,
             &mut raw_pending,
@@ -526,14 +596,20 @@ async fn release_crashed_session(
     pending: &PendingMap,
     raw_pending: &RawPendingMap,
     crashed: &CrashedSessionSet,
+    enabled_domains: &EnabledDomainSet,
     session_id: Option<&str>,
 ) {
     let mut pending = pending.lock().await;
     let mut raw_pending = raw_pending.lock().await;
+    let key = session_id.map(str::to_string);
     crashed
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(session_id.map(str::to_string));
+        .insert(key.clone());
+    enabled_domains
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove_session(&key);
     fail_commands(
         &mut pending,
         &mut raw_pending,
@@ -563,6 +639,7 @@ pub struct CdpClient {
     method_taps: MethodTaps,
     detached_sessions: DetachedSessionSet,
     crashed_sessions: CrashedSessionSet,
+    enabled_domains: EnabledDomainSet,
     /// Gate serializing `Page.captureScreenshot` against other screenshots,
     /// input dispatch, and device-metrics updates while screenshot-mode
     /// recording is active. `None` when no screenshot-mode recording is running.
@@ -794,6 +871,7 @@ impl CdpClient {
         let method_taps: MethodTaps = Arc::new(std::sync::Mutex::new(Vec::new()));
         let detached_sessions: DetachedSessionSet = Arc::default();
         let crashed_sessions: CrashedSessionSet = Arc::default();
+        let enabled_domains: EnabledDomainSet = Arc::default();
         let screenshot_gate: ScreenshotGateSlot =
             Arc::new(std::sync::Mutex::new(ScreenshotGateState {
                 gate: None,
@@ -811,6 +889,7 @@ impl CdpClient {
         let taps_clone = method_taps.clone();
         let detached_clone = detached_sessions.clone();
         let crashed_clone = crashed_sessions.clone();
+        let enabled_domains_clone = enabled_domains.clone();
 
         let reader_handle = tokio::spawn(async move {
             let mut parents = SessionParents::default();
@@ -943,6 +1022,7 @@ impl CdpClient {
                                 &raw_pending_clone,
                                 &detached_clone,
                                 &crashed_clone,
+                                &enabled_domains_clone,
                                 &gone,
                             )
                             .await;
@@ -964,6 +1044,10 @@ impl CdpClient {
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .remove(&Some(sid.to_string()));
+                            enabled_domains_clone
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove_session(&Some(sid.to_string()));
                         }
                         ("Target.targetDestroyed", _) => {
                             if let Some(tid) = event.params.get("targetId").and_then(Value::as_str)
@@ -975,6 +1059,7 @@ impl CdpClient {
                                         &raw_pending_clone,
                                         &detached_clone,
                                         &crashed_clone,
+                                        &enabled_domains_clone,
                                         &gone,
                                     )
                                     .await;
@@ -986,6 +1071,7 @@ impl CdpClient {
                                 &pending_clone,
                                 &raw_pending_clone,
                                 &crashed_clone,
+                                &enabled_domains_clone,
                                 event.session_id.as_deref(),
                             )
                             .await;
@@ -995,6 +1081,10 @@ impl CdpClient {
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .remove(&event.session_id);
+                            enabled_domains_clone
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove_session(&event.session_id);
                         }
                         ("Page.frameNavigated", _) => {
                             let is_main_frame = event
@@ -1100,6 +1190,7 @@ impl CdpClient {
             method_taps,
             detached_sessions,
             crashed_sessions,
+            enabled_domains,
             screenshot_gate,
         })
     }
@@ -1296,7 +1387,15 @@ impl CdpClient {
             session_id: session_id.filter(|s| !s.is_empty()).map(|s| s.to_string()),
             needs_renderer: needs_renderer(method),
         };
+        let is_no_params = params.is_none();
+        let tracked_session_key = route.session_id.clone();
         self.ensure_answerable(method, &route)?;
+        if let Some(enable_method) = disabled_domain_enable_method(method) {
+            self.enabled_domains
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove_domain(&tracked_session_key, enable_method);
+        }
         let mut screenshot_guard = self.acquire_screenshot_gate(method).await;
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
 
@@ -1402,6 +1501,12 @@ impl CdpClient {
 
         if let Some(error) = response.error {
             return Err(format!("CDP error ({}): {}", method, error));
+        }
+        if is_no_params && is_tracked_domain_enable(method) {
+            self.enabled_domains
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(tracked_session_key, method);
         }
 
         Ok(response.result.unwrap_or(Value::Null))
@@ -1531,6 +1636,33 @@ impl CdpClient {
         self.send_command(method, None, session_id).await
     }
 
+    /// Enable a parameterless domain (`DOM.enable` or `Accessibility.enable`)
+    /// at most once per live CDP session until it is disabled, detached,
+    /// crashed, or reloaded.
+    pub async fn ensure_domain_enabled(
+        &self,
+        method: &str,
+        session_id: Option<&str>,
+    ) -> Result<(), String> {
+        let route = CommandRoute {
+            session_id: session_id.filter(|s| !s.is_empty()).map(|s| s.to_string()),
+            needs_renderer: needs_renderer(method),
+        };
+        self.ensure_open()?;
+        self.ensure_answerable(method, &route)?;
+        if is_tracked_domain_enable(method)
+            && self
+                .enabled_domains
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&route.session_id, method)
+        {
+            return Ok(());
+        }
+        self.send_command_no_params(method, session_id).await?;
+        Ok(())
+    }
+
     /// Send a command and deserialize its `result` straight from the response
     /// text, skipping the intermediate `serde_json::Value`.
     ///
@@ -1548,6 +1680,12 @@ impl CdpClient {
             needs_renderer: needs_renderer(method),
         };
         self.ensure_answerable(method, &route)?;
+        if let Some(enable_method) = disabled_domain_enable_method(method) {
+            self.enabled_domains
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove_domain(&route.session_id, enable_method);
+        }
         let _screenshot_guard = self.acquire_screenshot_gate(method).await;
         let params_value = serde_json::to_value(params)
             .map_err(|e| format!("Failed to serialize params: {}", e))?;
@@ -1638,12 +1776,19 @@ impl CdpClient {
         session_id: Option<&str>,
     ) -> Result<(), String> {
         let _screenshot_guard = self.acquire_screenshot_gate(method).await;
+        let normalized_session = session_id.filter(|s| !s.is_empty()).map(|s| s.to_string());
+        if let Some(enable_method) = disabled_domain_enable_method(method) {
+            self.enabled_domains
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove_domain(&normalized_session, enable_method);
+        }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let cmd = CdpCommand {
             id,
             method: method.to_string(),
             params,
-            session_id: session_id.filter(|s| !s.is_empty()).map(|s| s.to_string()),
+            session_id: normalized_session,
         };
 
         let json = serde_json::to_string(&cmd)
@@ -4470,5 +4615,172 @@ mod tests {
             .unwrap();
         assert_eq!(count, 0);
         drop(inspect);
+    }
+
+    #[tokio::test]
+    async fn ensure_domain_enabled_caches_and_invalidates_on_disable_and_lifecycle_events() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, Option<String>)>::new()));
+        let seen_server = seen.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let method = req["method"].as_str().unwrap().to_string();
+                let sid = req["sessionId"].as_str().map(str::to_string);
+                seen_server
+                    .lock()
+                    .unwrap()
+                    .push((method.clone(), sid.clone()));
+                ws.send(Message::Text(
+                    serde_json::json!({ "id": req["id"], "result": {} }).to_string(),
+                ))
+                .await
+                .unwrap();
+                if method == "Runtime.evaluate" {
+                    let event = match req["params"]["kind"].as_str() {
+                        Some("crash") => serde_json::json!({
+                            "method": "Inspector.targetCrashed",
+                            "sessionId": "S1",
+                            "params": {}
+                        }),
+                        Some("reload") => serde_json::json!({
+                            "method": "Inspector.targetReloadedAfterCrash",
+                            "sessionId": "S1",
+                            "params": {}
+                        }),
+                        Some("detach") => serde_json::json!({
+                            "method": "Target.detachedFromTarget",
+                            "params": { "sessionId": "S1" }
+                        }),
+                        Some("reattach") => serde_json::json!({
+                            "method": "Target.attachedToTarget",
+                            "params": { "sessionId": "S1" }
+                        }),
+                        _ => continue,
+                    };
+                    ws.send(Message::Text(event.to_string())).await.unwrap();
+                }
+            }
+        });
+
+        let client = CdpClient::connect(&url).await.unwrap();
+        client
+            .ensure_domain_enabled("DOM.enable", Some("S1"))
+            .await
+            .unwrap();
+        client
+            .ensure_domain_enabled("DOM.enable", Some("S1"))
+            .await
+            .unwrap();
+        client
+            .ensure_domain_enabled("Accessibility.enable", Some("S1"))
+            .await
+            .unwrap();
+        client
+            .ensure_domain_enabled("Accessibility.enable", Some("S1"))
+            .await
+            .unwrap();
+        client
+            .ensure_domain_enabled("DOM.enable", Some("S2"))
+            .await
+            .unwrap();
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|(m, _)| m == "DOM.enable" || m == "Accessibility.enable")
+                .count(),
+            3
+        );
+
+        client
+            .send_command_no_params("DOM.disable", Some("S1"))
+            .await
+            .unwrap();
+        client
+            .ensure_domain_enabled("DOM.enable", Some("S1"))
+            .await
+            .unwrap();
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|(m, s)| m == "DOM.enable" && s.as_deref() == Some("S1"))
+                .count(),
+            2
+        );
+
+        client
+            .send_command(
+                "Runtime.evaluate",
+                Some(serde_json::json!({ "kind": "crash" })),
+                Some("S1"),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        client
+            .send_command(
+                "Runtime.evaluate",
+                Some(serde_json::json!({ "kind": "reload" })),
+                Some("S2"),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        client
+            .ensure_domain_enabled("DOM.enable", Some("S1"))
+            .await
+            .unwrap();
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|(m, s)| m == "DOM.enable" && s.as_deref() == Some("S1"))
+                .count(),
+            3
+        );
+
+        client
+            .send_command(
+                "Runtime.evaluate",
+                Some(serde_json::json!({ "kind": "detach" })),
+                Some("S1"),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(client
+            .ensure_domain_enabled("DOM.enable", Some("S1"))
+            .await
+            .is_err());
+
+        client
+            .send_command(
+                "Runtime.evaluate",
+                Some(serde_json::json!({ "kind": "reattach" })),
+                Some("S2"),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        client
+            .ensure_domain_enabled("DOM.enable", Some("S1"))
+            .await
+            .unwrap();
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|(m, s)| m == "DOM.enable" && s.as_deref() == Some("S1"))
+                .count(),
+            4
+        );
+
+        client.close().await;
+        server.abort();
     }
 }

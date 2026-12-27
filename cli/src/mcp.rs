@@ -5201,10 +5201,11 @@ const POST_EXIT_DRAIN: Duration = Duration::from_secs(2);
 
 fn spawn_reader<R: io::Read + Send + 'static>(
     mut stream: R,
-) -> (Arc<Mutex<Vec<u8>>>, thread::JoinHandle<()>) {
+    done_tx: std::sync::mpsc::Sender<()>,
+) -> Arc<Mutex<Vec<u8>>> {
     let buffer = Arc::new(Mutex::new(Vec::new()));
     let shared = Arc::clone(&buffer);
-    let handle = thread::spawn(move || {
+    thread::spawn(move || {
         let mut chunk = [0u8; 8192];
         while let Ok(n) = stream.read(&mut chunk) {
             if n == 0 || Arc::strong_count(&shared) == 1 {
@@ -5214,8 +5215,84 @@ fn spawn_reader<R: io::Read + Send + 'static>(
                 guard.extend_from_slice(&chunk[..n]);
             }
         }
+        let _ = done_tx.send(());
     });
-    (buffer, handle)
+    buffer
+}
+
+#[cfg(unix)]
+fn wait_for_child_exit_nowait(pid: libc::pid_t) -> io::Result<()> {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    loop {
+        // SAFETY: `info` is valid writable storage for `siginfo_t`; `P_PID`
+        // targets the caller's live, un-reaped child process and `WNOWAIT`
+        // leaves reaping to the caller after the waiter thread joins.
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+fn wait_for_child_with_timeout(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> Result<(Option<std::process::ExitStatus>, bool), String> {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as libc::pid_t;
+        let (exit_tx, exit_rx) = std::sync::mpsc::channel();
+        let waiter = thread::spawn(move || {
+            let _ = exit_tx.send(wait_for_child_exit_nowait(pid));
+        });
+        match exit_rx.recv_timeout(timeout) {
+            Ok(Ok(())) => {
+                let _ = waiter.join();
+                let status = child.wait().map_err(|e| e.to_string())?;
+                Ok((Some(status), false))
+            }
+            Ok(Err(e)) => {
+                let _ = waiter.join();
+                Err(e.to_string())
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = waiter.join();
+                let _ = child.wait();
+                Ok((None, true))
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let started = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return Ok((Some(status), false)),
+                Ok(None) => {
+                    if started.elapsed() >= timeout {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Ok((None, true));
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    }
 }
 
 fn buffer_to_string(buffer: &Mutex<Vec<u8>>) -> String {
@@ -5259,32 +5336,21 @@ fn run_command(
         .take()
         .ok_or_else(|| "failed to open child stderr".to_string())?;
 
-    let (stdout_buf, stdout_thread) = spawn_reader(child_stdout);
-    let (stderr_buf, stderr_thread) = spawn_reader(child_stderr);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let stdout_buf = spawn_reader(child_stdout, done_tx.clone());
+    let stderr_buf = spawn_reader(child_stderr, done_tx);
 
-    let started = Instant::now();
-    let timeout = Duration::from_millis(timeout_ms);
-    let mut timed_out = false;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {
-                if started.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    timed_out = true;
-                    break None;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) => return Err(e.to_string()),
-        }
-    };
+    let (status, timed_out) =
+        wait_for_child_with_timeout(&mut child, Duration::from_millis(timeout_ms))?;
 
     let deadline = Instant::now() + POST_EXIT_DRAIN;
-    while Instant::now() < deadline && !(stdout_thread.is_finished() && stderr_thread.is_finished())
-    {
-        thread::sleep(Duration::from_millis(10));
+    let mut readers_done = 0usize;
+    while readers_done < 2 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || done_rx.recv_timeout(remaining).is_err() {
+            break;
+        }
+        readers_done += 1;
     }
 
     let stdout = buffer_to_string(&stdout_buf);
@@ -5307,7 +5373,7 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// Run tools through the CLI, including its trust restrictions on automatically discovered project config.
+/// Run tools through the CLI subprocess so `main.rs` exit paths, stdout/stderr capture, timeout killing, and per-call env/config trust isolation stay intact.
 fn run_cli(args: &[String], stdin_body: Option<String>, timeout_ms: u64) -> Result<CliRun, String> {
     #[cfg(test)]
     if let Some(recorded) =
@@ -6934,6 +7000,22 @@ mod tests {
         let run = run_command(command, None, 25_000).expect("run_command should succeed");
         assert!(run.stdout.contains("ready"), "stdout: {:?}", run.stdout);
         assert!(started.elapsed() < Duration::from_secs(15));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_times_out_and_kills_child_promptly() {
+        let mut command = Command::new("sh");
+        command.arg("-c").arg("sleep 30");
+        let started = Instant::now();
+        let run = run_command(command, None, 150).expect("run_command should return timeout");
+        assert_eq!(run.exit_code, None);
+        assert!(
+            run.stderr.contains("timed out after 150ms"),
+            "stderr: {:?}",
+            run.stderr
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
