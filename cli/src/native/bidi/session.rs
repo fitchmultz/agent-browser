@@ -571,15 +571,22 @@ impl BidiSession {
             return OpenFallbackError::Failed(self.rollback(pending, error).await);
         }
         match std::mem::replace(&mut self.end, SessionEnd::SocketOnly).into_classic() {
-            Ok(classic) => {
+            Ok(mut classic) => {
+                let driver = classic
+                    .owned_driver
+                    .take()
+                    .map(|driver| ProcessGuard::new(driver, pending));
                 if let Err(cleanup) = self.release_network().await {
-                    self.end =
-                        SessionEnd::HttpDelete(Box::new(classic.client), classic.owned_driver);
+                    self.end = SessionEnd::HttpDelete(
+                        Box::new(classic.client),
+                        driver.map(ProcessGuard::ready),
+                    );
                     return OpenFallbackError::Failed(
                         self.rollback(pending, format!("{error}; {cleanup}")).await,
                     );
                 }
                 self.bidi.close().await;
+                classic.owned_driver = driver.map(ProcessGuard::ready);
                 OpenFallbackError::Fallback {
                     message: error,
                     classic: Box::new(classic),
@@ -1806,7 +1813,8 @@ pub(crate) mod tests {
         let mut rollback = Box::pin(session.rollback(&pending, "interception failed".into()));
         assert!(futures_util::poll!(&mut rollback).is_pending());
         drop(rollback);
-        helper.wait().unwrap();
+        // The Firefox fixture holds an already-exited helper as a zombie.
+        assert!(helper.try_wait().unwrap().is_some());
         assert!(profile.exists());
         assert_eq!(pending.len(), 1);
         pending.retry().await.unwrap();
@@ -1820,7 +1828,7 @@ pub(crate) mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (mut session, _events, _) = fake_session().await;
-        let (manager, mut helper) = AppiumManager::draining_for_test();
+        let (manager, helper) = AppiumManager::draining_for_test();
         session.end = SessionEnd::HttpDelete(
             Box::new(WebDriverClient::new_stub_with_session(
                 port,
@@ -1828,19 +1836,70 @@ pub(crate) mod tests {
             )),
             Some(OwnedDriver::Appium(manager)),
         );
-        let mut pending = TeardownQueue::default();
+        let pending = TeardownQueue::default();
         let mut rollback = Box::pin(session.rollback(&pending, "pin failed".into()));
         tokio::select! {
             result = &mut rollback => panic!("HTTP delete returned before the server replied: {result}"),
             accepted = listener.accept() => { accepted.unwrap(); }
         }
         drop(rollback);
+        assert_driver_stopped_by_retry(pending, helper).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_bidi_fallback_keeps_the_driver_during_network_release() {
+        use crate::native::webdriver::appium::AppiumManager;
+        let (mut session, _events, _) = fake_session().await;
+        let (manager, helper) = AppiumManager::draining_for_test();
+        session.started = false;
+        session.end = SessionEnd::HttpDelete(
+            Box::new(WebDriverClient::new_stub()),
+            Some(OwnedDriver::Appium(manager)),
+        );
+        let pending = TeardownQueue::default();
+        // Hold the paused-request lock so release_network cannot finish.
+        let paused = session.net.paused.clone();
+        let lock = paused.lock().await;
+        let mut fallback = Box::pin(session.fall_back(&pending, "upgrade failed".into()));
+        assert!(futures_util::poll!(&mut fallback).is_pending());
+        drop(fallback);
+        drop(lock);
+        assert_driver_stopped_by_retry(pending, helper).await;
+    }
+
+    #[cfg(unix)]
+    async fn assert_driver_stopped_by_retry(
+        mut pending: TeardownQueue,
+        mut helper: std::process::Child,
+    ) {
+        use std::os::unix::process::ExitStatusExt;
         let running = helper.try_wait().unwrap().is_none();
-        let _ = helper.kill();
-        helper.wait().unwrap();
+        let queued = pending.len();
+        // macOS needs us to reap the helper while the blocking worker checks
+        // its group. Never stop the helper ourselves on the success path.
+        let (result, status) = tokio::join!(
+            pending.retry(),
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(status) = helper.try_wait().unwrap() {
+                        break status;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+        );
+        if status.is_err() {
+            let _ = helper.kill();
+            let _ = helper.wait();
+        }
         assert!(running);
-        assert_eq!(pending.len(), 1);
-        pending.retry().await.unwrap();
+        assert_eq!(queued, 1);
+        assert_eq!(
+            status.expect("retry left a live helper").signal(),
+            Some(libc::SIGKILL)
+        );
+        result.unwrap();
         assert!(pending.is_empty());
     }
 
