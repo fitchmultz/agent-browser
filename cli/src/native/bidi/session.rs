@@ -18,7 +18,7 @@ use super::network::{
 };
 use super::permissions;
 use super::types::UserPromptOpened;
-use crate::native::actions::{EmulatedMedia, PendingDialog};
+use crate::native::actions::{EmulatedMedia, PendingDialog, PendingTeardown};
 use crate::native::browser_process::ProcessState;
 use crate::native::cdp::chrome::LaunchOptions;
 use crate::native::interaction::PendingRelease;
@@ -1048,10 +1048,12 @@ impl BidiSession {
     /// session, then runs the teardown its link owes the browser, reporting a failed teardown
     /// instead of hiding it.
     pub async fn close_checked(self) -> Result<(), String> {
-        self.close_with_driver().await.0
+        self.close_for_teardown().await.0
     }
 
-    pub(crate) async fn close_with_driver(mut self) -> (Result<(), String>, Option<OwnedDriver>) {
+    pub(in crate::native) async fn close_for_teardown(
+        mut self,
+    ) -> (Result<(), String>, Option<PendingTeardown>) {
         if self.started {
             self.undo_attached_changes().await;
         }
@@ -1061,9 +1063,10 @@ impl BidiSession {
             None
         };
         // Keep ownership visible to undo_attached_changes above, then hand
-        // the driver to the caller for retryable process teardown.
-        let driver = match &mut self.end {
-            SessionEnd::HttpDelete(_, driver) => driver.take(),
+        // the browser or driver to the caller for retryable process teardown.
+        let process = match (self.process.take(), &mut self.end) {
+            (Some(firefox), _) => Some(PendingTeardown::Firefox(firefox)),
+            (None, SessionEnd::HttpDelete(_, driver)) => driver.take().map(PendingTeardown::Driver),
             _ => None,
         };
         let Self {
@@ -1080,7 +1083,7 @@ impl BidiSession {
             (None, Err(end)) => Err(end),
             (Some(release), Err(end)) => Err(format!("{release}; {end}")),
         };
-        (result, driver)
+        (result, process)
     }
 
     /// Undoes what it changed, then runs the teardown its link owes the browser.
@@ -1740,6 +1743,30 @@ pub(crate) mod tests {
         assert_eq!(state, ProcessState::Draining);
         assert!(exited);
         assert_eq!(session.process_state(), ProcessState::Exited);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn firefox_teardown_keeps_the_profile_until_the_group_drains() {
+        use crate::native::actions::{close_current_browser, retry_pending_teardowns, DaemonState};
+        use crate::session_settings::{MemStore, Running};
+
+        let mut session = fake_session_dead().await;
+        let (process, mut helper) = FirefoxProcess::draining_for_test();
+        let profile = process.profile_dir.clone();
+        session.process = Some(process);
+        let mut state = DaemonState::with_store(Running::defaults(), Arc::new(MemStore::default()));
+        state.bidi = Some(session);
+        let closed = close_current_browser(&mut state).await;
+        let retry = retry_pending_teardowns(&mut state).await;
+        helper.wait().unwrap();
+        assert!(closed.unwrap_err().contains("browser process group"));
+        assert!(state.bidi.is_none());
+        assert!(retry.unwrap_err().contains("browser process group"));
+        assert!(profile.exists());
+        retry_pending_teardowns(&mut state).await.unwrap();
+        assert!(state.pending_teardown.is_empty());
+        assert!(!profile.exists());
     }
 
     #[cfg(unix)]

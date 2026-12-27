@@ -768,6 +768,7 @@ pub(crate) struct ObservationCheckpoint {
 pub(super) enum PendingTeardown {
     Browser(super::browser::BrowserProcess),
     Driver(OwnedDriver),
+    Firefox(bidi::firefox::FirefoxProcess),
 }
 
 impl PendingTeardown {
@@ -775,6 +776,7 @@ impl PendingTeardown {
         match self {
             Self::Browser(process) => process.kill_and_wait(),
             Self::Driver(driver) => driver.kill_process(),
+            Self::Firefox(process) => process.kill(),
         }
     }
 }
@@ -4297,17 +4299,16 @@ pub(super) async fn stop_poppy_proxies(state: &mut DaemonState) {
     state.poppy_proxy_auth.write().await.clear();
 }
 
-async fn finish_driver_close(
+async fn finish_process_close(
     state: &mut DaemonState,
     result: Result<(), String>,
-    driver: Option<OwnedDriver>,
+    process: Option<PendingTeardown>,
 ) -> Result<(), String> {
-    let Some(driver) = driver else {
+    let Some(process) = process else {
         return result;
     };
     let (leftover, cleanup) =
-        super::browser::kill_shared_process(PendingTeardown::Driver(driver), PendingTeardown::kill)
-            .await;
+        super::browser::kill_shared_process(process, PendingTeardown::kill).await;
     if let Some(process) = leftover {
         state.pending_teardown.push(process);
         state.maintenance_wake.notify_one();
@@ -4340,8 +4341,8 @@ pub(crate) async fn close_current_browser(state: &mut DaemonState) -> Result<(),
         Some(ff) => {
             state.bidi_poller = None;
             state.pending_dialog = None;
-            let (result, driver) = ff.close_with_driver().await;
-            finish_driver_close(state, result, driver).await.err()
+            let (result, process) = ff.close_for_teardown().await;
+            finish_process_close(state, result, process).await.err()
         }
         None => None,
     };
@@ -4495,7 +4496,12 @@ pub(crate) async fn close_all_browser_backends(state: &mut DaemonState) -> Resul
         Some(mut webdriver) => {
             let exited = webdriver.has_exited();
             let (result, driver) = webdriver.close_with_driver().await;
-            finish_driver_close(state, if exited { Ok(()) } else { result }, driver).await
+            finish_process_close(
+                state,
+                if exited { Ok(()) } else { result },
+                driver.map(PendingTeardown::Driver),
+            )
+            .await
         }
         None => Ok(()),
     };

@@ -461,7 +461,7 @@ impl WebDriverSession {
     pub fn has_exited(&mut self) -> bool {
         self.client.is_dead()
             || match self.owned_driver.as_mut() {
-                Some(OwnedDriver::Appium(manager)) => manager.has_exited(),
+                Some(OwnedDriver::Appium(manager)) => manager.server_exited(),
                 Some(OwnedDriver::Local(driver)) => driver.process_state() == ProcessState::Exited,
                 None => false,
             }

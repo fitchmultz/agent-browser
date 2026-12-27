@@ -519,17 +519,14 @@ impl GroupChild {
         ProcessState::from_wait(result)
     }
 
-    /// Appium only observes the server. Its existing sessions can outlive
-    /// that server. Reaping still retires permission to signal the old group.
-    pub(crate) fn try_reap(&mut self) -> std::io::Result<Option<ExitStatus>> {
-        let status = self.child.try_wait();
+    /// Commands can stop waiting for an exited server without reaping the
+    /// leader that still reserves its helpers' process group.
+    pub(crate) fn leader_has_exited(&mut self) -> bool {
         #[cfg(unix)]
-        if matches!(status, Ok(Some(_)))
-            || matches!(&status, Err(error) if error.raw_os_error() == Some(libc::ECHILD))
-        {
-            self.group = None;
+        if self.group.is_some() {
+            return matches!(leader_exited(self.child.id()), Ok(true));
         }
-        status
+        matches!(self.child.try_wait(), Ok(Some(_)))
     }
 
     pub(crate) fn kill_tree(&mut self) -> Result<(), String> {

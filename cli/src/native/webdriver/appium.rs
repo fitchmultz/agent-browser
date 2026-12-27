@@ -159,7 +159,7 @@ impl AppiumManager {
 
     /// Stops the server this manager started and every process it spawned, so
     /// nothing keeps port 4723 bound after the manager goes away. A server
-    /// `has_exited` already reaped is only dropped: its pid may belong to
+    /// maintenance already reaped is only dropped: its pid may belong to
     /// another process by now, so signalling its old process group could kill
     /// something unrelated.
     pub(super) fn kill_process(&mut self) -> Result<(), String> {
@@ -186,13 +186,11 @@ impl AppiumManager {
             .map_or(ProcessState::Running, Child::observe_group)
     }
 
-    /// Whether the Appium server this manager started has exited. An attached server is never ours.
-    /// Collecting the exit status reaps the child, so teardown stops signalling
-    /// its process group from then on.
-    pub fn has_exited(&mut self) -> bool {
+    /// Check command usability without taking ownership away from teardown.
+    pub(super) fn server_exited(&mut self) -> bool {
         self.appium_process
             .as_mut()
-            .is_some_and(|child| matches!(child.try_reap(), Ok(Some(_))))
+            .is_some_and(Child::leader_has_exited)
     }
 }
 
@@ -358,13 +356,18 @@ mod tests {
             WebDriverClient::new_stub(),
             Some(OwnedDriver::Appium(manager)),
         );
+        let server_exited = session.has_exited();
         let state = session.process_state();
         let alive = helper.try_wait().unwrap().is_none();
         helper.kill().unwrap();
         helper.wait().unwrap();
+        assert!(server_exited);
         assert_eq!(state, ProcessState::Draining);
         assert!(alive);
         assert_eq!(session.process_state(), ProcessState::Exited);
+        assert!(session.has_exited());
+        let (_, mut driver) = session.close_with_driver().await;
+        driver.as_mut().unwrap().kill_process().unwrap();
     }
 
     #[cfg(target_os = "macos")]
@@ -398,6 +401,7 @@ mod tests {
             device_udid: None,
         };
         for _ in 0..2 {
+            assert!(manager.server_exited());
             assert!(manager
                 .kill_process()
                 .unwrap_err()
@@ -438,21 +442,15 @@ mod tests {
         assert!(!manager.owns_process());
     }
 
-    /// `has_exited` reaps the server, and a reaped pid can be handed to another
-    /// process, so teardown must never signal the old process group. The
-    /// background sleep stands in for whatever is still in that group: it keeps
-    /// the group alive, and signalling it would be the stale-pid kill.
+    /// A command can notice an exited server before explicit close. The
+    /// background session still belongs to us until the group drains.
     #[cfg(unix)]
     #[tokio::test]
-    async fn teardown_does_not_signal_the_group_of_a_reaped_server() {
-        let mut manager = stub_manager("sleep 30 & echo $!; sleep 0.2");
-        let leftover: i32 = first_output_line(&manager)
-            .await
-            .parse()
-            .expect("the stub server prints its child pid");
-
+    async fn teardown_stops_the_helpers_of_an_exited_server() {
+        let mut manager = stub_manager("sleep 30 & echo $!");
+        let helper: i32 = first_output_line(&manager).await.parse().unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !manager.has_exited() {
+        while !manager.server_exited() {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the stub server never exited"
@@ -460,17 +458,15 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
+        assert_eq!(manager.process_state(), ProcessState::Draining);
         manager.kill_process().unwrap();
-
-        // Give the process group time to receive a signal it should never get.
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while std::time::Instant::now() < deadline {
+        // SAFETY: signal zero only checks whether the helper still exists.
+        while unsafe { libc::kill(helper, 0) } == 0 {
             assert!(
-                unsafe { libc::kill(leftover, 0) } == 0,
-                "teardown signalled the process group of a server it had already reaped"
+                std::time::Instant::now() < deadline,
+                "orphaned helper {helper}"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        unsafe { libc::kill(leftover, libc::SIGKILL) };
     }
 }

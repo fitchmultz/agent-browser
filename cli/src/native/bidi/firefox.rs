@@ -541,7 +541,11 @@ impl FirefoxProcess {
     }
 
     fn failed_start(&mut self, failure: &str) -> String {
-        let cleanup = match self.kill() {
+        #[cfg(unix)]
+        let stopped = self.child.finish_tree();
+        #[cfg(not(unix))]
+        let stopped = self.kill();
+        let cleanup = match stopped {
             Ok(()) => {
                 if let Some(r) = self.reader.take() {
                     let _ = r.join();
@@ -595,7 +599,7 @@ pub(crate) fn remove_private_dir(dir: &Path) {
 /// Kills a Firefox process tree and reaps it.
 pub(crate) fn kill_tree(child: &mut Child) -> Result<(), String> {
     #[cfg(unix)]
-    return child.finish_tree();
+    return child.kill_tree();
     #[cfg(not(unix))]
     {
         child.kill().map_err(|error| error.to_string())?;
@@ -1026,6 +1030,27 @@ mod tests {
             .unwrap();
         assert!(start.elapsed() < Duration::from_secs(10));
         assert!(e.contains("bad profile"), "{e}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn firefox_teardown_preserves_the_group_until_retry_succeeds() {
+        use crate::native::browser_process::leader_exited;
+
+        let (mut process, mut helper) = FirefoxProcess::draining_for_test();
+        let id = process.child.id();
+        let first = process.kill();
+        let second = process.kill();
+        let reserved = leader_exited(id);
+        helper.wait().unwrap();
+        assert!(first.unwrap_err().contains("browser process group"));
+        assert!(second.unwrap_err().contains("browser process group"));
+        assert!(reserved.unwrap());
+        process.kill().unwrap();
+        assert_eq!(
+            leader_exited(id).unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
     }
 
     #[cfg(target_os = "macos")]
