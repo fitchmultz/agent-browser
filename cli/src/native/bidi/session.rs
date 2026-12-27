@@ -149,8 +149,7 @@ impl BidiLink {
         Self::new(client, end, bound)
     }
 
-    /// Closes the socket and runs the teardown the link owes the browser. The result only reports
-    /// a failed WebDriver session deletion.
+    /// Closes the socket and reports any WebDriver session or driver cleanup failure.
     pub async fn close(self) -> Result<(), String> {
         self.end.run(self.client).await
     }
@@ -162,8 +161,7 @@ impl SessionEnd {
         matches!(self, Self::HttpDelete(_, Some(_)))
     }
 
-    /// Runs this teardown on `client`, closing the socket on every path and reporting a failed
-    /// session deletion.
+    /// Runs this teardown on `client`, closing the socket on every path.
     async fn run(self, client: Arc<BidiClient>) -> Result<(), String> {
         match self {
             SessionEnd::SessionEnd => {
@@ -177,8 +175,7 @@ impl SessionEnd {
                 client.close().await;
                 drop(client);
                 let deleted = session.delete_session().await;
-                drop(driver);
-                deleted
+                PendingTeardown::finish(deleted, driver.map(PendingTeardown::Driver)).await
             }
             SessionEnd::SocketOnly => {
                 client.close().await;
@@ -1048,7 +1045,8 @@ impl BidiSession {
     /// session, then runs the teardown its link owes the browser, reporting a failed teardown
     /// instead of hiding it.
     pub async fn close_checked(self) -> Result<(), String> {
-        self.close_for_teardown().await.0
+        let (result, process) = self.close_for_teardown().await;
+        PendingTeardown::finish(result, process).await
     }
 
     pub(in crate::native) async fn close_for_teardown(
@@ -1747,6 +1745,17 @@ pub(crate) mod tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
+    async fn close_checked_reports_unconfirmed_firefox_shutdown() {
+        let mut session = fake_session_dead().await;
+        let (process, mut helper) = FirefoxProcess::draining_for_test();
+        session.process = Some(process);
+        let result = session.close_checked().await;
+        helper.wait().unwrap();
+        assert!(result.unwrap_err().contains("browser process group"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
     async fn firefox_teardown_keeps_the_profile_until_the_group_drains() {
         use crate::native::actions::{close_current_browser, retry_pending_teardowns, DaemonState};
         use crate::session_settings::{MemStore, Running};
@@ -1758,13 +1767,15 @@ pub(crate) mod tests {
         let mut state = DaemonState::with_store(Running::defaults(), Arc::new(MemStore::default()));
         state.bidi = Some(session);
         let closed = close_current_browser(&mut state).await;
-        let retry = retry_pending_teardowns(&mut state).await;
+        let retry = retry_pending_teardowns(&mut state.pending_teardown).await;
         helper.wait().unwrap();
         assert!(closed.unwrap_err().contains("browser process group"));
         assert!(state.bidi.is_none());
         assert!(retry.unwrap_err().contains("browser process group"));
         assert!(profile.exists());
-        retry_pending_teardowns(&mut state).await.unwrap();
+        retry_pending_teardowns(&mut state.pending_teardown)
+            .await
+            .unwrap();
         assert!(state.pending_teardown.is_empty());
         assert!(!profile.exists());
     }

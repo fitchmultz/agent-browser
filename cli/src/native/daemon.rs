@@ -15,7 +15,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use super::actions::{
-    auto_save_restore_state, close_all_browser_backends, execute_command,
+    auto_save_restore_state, close_all_browser_backends, collect_teardown_retry, execute_command,
     maybe_autosave_restore_state, next_autosave_deadline, retry_pending_teardowns, DaemonState,
 };
 use super::browser_process::ProcessState;
@@ -783,18 +783,33 @@ async fn browser_maintenance(
             _ = wake.notified() => {}
             _ = async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {}
         }
-        let mut state = state.lock().await;
-        // Fold in wakeups that arrived while waiting for the lock. The channels
-        // still hold their events; wakeups during the drain queue another pass.
-        let _ = wake.notified().now_or_never();
-
-        deadline = maintain_browser(&mut state, autosave_interval_ms).await;
+        deadline = maintain_browser(&state, autosave_interval_ms).await;
     }
 }
 
-async fn maintain_browser(state: &mut DaemonState, autosave_interval_ms: u64) -> Option<Instant> {
-    let _ = retry_pending_teardowns(state).await;
-    let deadline = maintain_active_browser(state, autosave_interval_ms).await;
+async fn maintain_browser(
+    shared: &Mutex<DaemonState>,
+    autosave_interval_ms: u64,
+) -> Option<Instant> {
+    let mut state = shared.lock().await;
+    // Fold in wakeups that arrived while waiting for the lock. The channels
+    // still hold their events; wakeups during the drain queue another pass.
+    let _ = state.maintenance_wake.notified().now_or_never();
+    let deadline = maintain_active_browser(&mut state, autosave_interval_ms).await;
+    if state.pending_teardown.is_empty() {
+        return deadline;
+    }
+    let mut pending = std::mem::take(&mut state.pending_teardown);
+    let (send, receive) = tokio::sync::oneshot::channel();
+    state.teardown_retry = Some(receive);
+    drop(state);
+
+    let _ = retry_pending_teardowns(&mut pending).await;
+    // A concurrent explicit close can collect these handles under the lock.
+    // Publish them first so neither side needs the other's lock to finish.
+    let _ = send.send(pending);
+    let mut state = shared.lock().await;
+    let _ = collect_teardown_retry(&mut state).await;
     if state.pending_teardown.is_empty() {
         deadline
     } else {
@@ -1658,20 +1673,70 @@ mod tests {
         assert!(result.unwrap_err().contains("browser process group"));
         assert!(state.browser.is_none());
         assert_eq!(state.pending_teardown.len(), 1);
-        assert!(maintain_browser(&mut state, 0).await.is_some());
+        let shared = Mutex::new(state);
+        assert!(maintain_browser(&shared, 0).await.is_some());
+        let mut state = shared.lock().await;
         assert_eq!(state.pending_teardown.len(), 1);
         let retry = crate::native::actions::handle_close(&mut state).await;
         assert!(retry.unwrap_err().contains("browser process group"));
         assert_eq!(state.pending_teardown.len(), 1);
         assert!(leader_exited(id).unwrap());
         helper.wait().unwrap();
-        assert!(maintain_browser(&mut state, 0).await.is_none());
+        drop(state);
+        assert!(maintain_browser(&shared, 0).await.is_none());
+        let state = shared.into_inner();
         assert!(state.pending_teardown.is_empty());
         assert!(state.browser.is_none());
         assert_eq!(
             leader_exited(id).unwrap_err().raw_os_error(),
             Some(libc::ECHILD)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_teardown_does_not_lock_out_replacement_commands() {
+        use crate::native::{
+            actions::PendingTeardown, browser::BrowserProcess, cdp::chrome::ChromeProcess,
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut state = maintenance_state();
+                state.browser = Some(external_browser().await);
+                let child = process::Command::new("sleep").arg("60").spawn().unwrap();
+                state
+                    .pending_teardown
+                    .push(PendingTeardown::Browser(BrowserProcess::Chrome(
+                        ChromeProcess::for_test(child),
+                    )));
+                let state = Mutex::new(state);
+                // Occupy the only blocking thread so a queued kill cannot finish.
+                let (release, wait) = tokio::sync::oneshot::channel::<()>();
+                let blocker = tokio::task::spawn_blocking(move || wait.blocking_recv());
+                let mut worker = std::pin::pin!(maintain_browser(&state, 0));
+                assert!(futures_util::poll!(&mut worker).is_pending());
+                let mut guard = state.try_lock().expect("maintenance held the daemon lock");
+                assert!(guard.browser.as_ref().unwrap().client.is_transport_open());
+                assert!(guard.pending_teardown.is_empty());
+                assert!(guard.teardown_retry.is_some());
+
+                // A close arriving now must see the outstanding work and be
+                // able to collect it even while holding the command lock.
+                let mut close = std::pin::pin!(async move {
+                    collect_teardown_retry(&mut guard).await.unwrap();
+                    assert!(guard.teardown_retry.is_none());
+                    assert!(guard.pending_teardown.is_empty());
+                });
+                assert!(futures_util::poll!(&mut close).is_pending());
+                release.send(()).unwrap();
+                blocker.await.unwrap().unwrap();
+                let (deadline, ()) = tokio::join!(worker, close);
+                assert!(deadline.is_none());
+            });
     }
 
     #[cfg(unix)]
@@ -1694,7 +1759,9 @@ mod tests {
             .push(PendingTeardown::Browser(BrowserProcess::Chrome(
                 ChromeProcess::for_test(child),
             )));
-        assert_eq!(maintain_browser(&mut state, 0).await, None);
+        let shared = Mutex::new(state);
+        assert_eq!(maintain_browser(&shared, 0).await, None);
+        let state = shared.into_inner();
         assert_eq!(
             leader_exited(id).unwrap_err().raw_os_error(),
             Some(libc::ECHILD)
@@ -1747,9 +1814,9 @@ mod tests {
         state.bidi = Some(firefox);
         state.request_tracking = true;
 
-        assert_eq!(maintain_browser(&mut state, 0).await, None);
+        assert_eq!(maintain_active_browser(&mut state, 0).await, None);
         state.har_recording = true;
-        assert_eq!(maintain_browser(&mut state, 0).await, None);
+        assert_eq!(maintain_active_browser(&mut state, 0).await, None);
         assert_eq!(
             calls.lock().unwrap().as_slice(),
             ["network.addDataCollector"; 2]

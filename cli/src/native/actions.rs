@@ -779,12 +779,30 @@ impl PendingTeardown {
             Self::Firefox(process) => process.kill(),
         }
     }
+
+    /// Without a daemon to retry, keep both the kill and the final drop off
+    /// the async worker and report a cleanup failure alongside a protocol error.
+    pub(super) async fn finish(
+        result: Result<(), String>,
+        process: Option<Self>,
+    ) -> Result<(), String> {
+        let Some(mut process) = process else {
+            return result;
+        };
+        let cleanup = tokio::task::spawn_blocking(move || process.kill())
+            .await
+            .unwrap_or_else(|error| Err(format!("could not join the browser kill task: {error}")));
+        combine_close_results(result, cleanup)
+    }
 }
 
 pub struct DaemonState {
     pub browser: Option<BrowserManager>,
     /// Processes with closed transports are never candidates for commands.
     pub(super) pending_teardown: Vec<PendingTeardown>,
+    /// An explicit close can collect a maintenance pass before the worker
+    /// regains the daemon lock. Its result must be sent without that lock.
+    pub(super) teardown_retry: Option<oneshot::Receiver<Vec<PendingTeardown>>>,
     pub webdriver: Option<WebDriverSession>,
     pub bidi: Option<bidi::session::BidiSession>,
     pub bidi_poller: Option<bidi::stream::Poller>,
@@ -1333,6 +1351,7 @@ impl DaemonState {
         Self {
             browser: None,
             pending_teardown: Vec::new(),
+            teardown_retry: None,
             webdriver: None,
             bidi: None,
             bidi_poller: None,
@@ -4313,26 +4332,46 @@ async fn finish_process_close(
         state.pending_teardown.push(process);
         state.maintenance_wake.notify_one();
     }
+    combine_close_results(result, cleanup)
+}
+
+fn combine_close_results(
+    result: Result<(), String>,
+    cleanup: Result<(), String>,
+) -> Result<(), String> {
     match (result, cleanup) {
         (Err(session), Err(process)) => Err(format!("{session}; {process}")),
         (result, Ok(())) | (Ok(()), result) => result,
     }
 }
 
-pub(super) async fn retry_pending_teardowns(state: &mut DaemonState) -> Result<(), String> {
+pub(super) async fn retry_pending_teardowns(
+    pending: &mut Vec<PendingTeardown>,
+) -> Result<(), String> {
     // Retry each handle once per pass, even when its leader is still alive.
     // A failed attempt stays queued for the maintenance timer, not a busy loop.
     let mut result = Ok(());
-    for index in (0..state.pending_teardown.len()).rev() {
-        let process = state.pending_teardown.swap_remove(index);
+    for index in (0..pending.len()).rev() {
+        let process = pending.swap_remove(index);
         let (leftover, attempt) =
             super::browser::kill_shared_process(process, PendingTeardown::kill).await;
         result = result.and(attempt);
         if let Some(process) = leftover {
-            state.pending_teardown.push(process);
+            pending.push(process);
         }
     }
     result
+}
+
+pub(super) async fn collect_teardown_retry(state: &mut DaemonState) -> Result<(), String> {
+    if let Some(retry) = state.teardown_retry.as_mut() {
+        let leftovers = retry.await;
+        state.teardown_retry = None;
+        state
+            .pending_teardown
+            .extend(leftovers.map_err(|_| "browser teardown was interrupted")?);
+    }
+    Ok(())
 }
 
 pub(crate) async fn close_current_browser(state: &mut DaemonState) -> Result<(), String> {
@@ -11308,7 +11347,8 @@ async fn close_session(state: &mut DaemonState, session_ended: bool) -> Result<V
     close_all_browser_backends(state).await?;
     // A second close must not report success and stop maintenance while a
     // previous browser still has an unconfirmed teardown.
-    retry_pending_teardowns(state).await?;
+    collect_teardown_retry(state).await?;
+    retry_pending_teardowns(&mut state.pending_teardown).await?;
     *state.poppy_guard.write().await = None;
     state.attached_target = None;
     state.active_capabilities = None;

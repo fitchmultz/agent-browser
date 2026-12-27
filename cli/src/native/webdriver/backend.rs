@@ -1083,7 +1083,9 @@ impl WebDriverSession {
     }
 
     pub async fn close(self) -> Result<(), String> {
-        self.close_with_driver().await.0
+        use crate::native::actions::PendingTeardown;
+        let (result, driver) = self.close_with_driver().await;
+        PendingTeardown::finish(result, driver.map(PendingTeardown::Driver)).await
     }
 
     pub(crate) async fn close_with_driver(mut self) -> (Result<(), String>, Option<OwnedDriver>) {
