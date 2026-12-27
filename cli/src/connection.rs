@@ -1128,6 +1128,15 @@ where
     Ok(true)
 }
 
+fn startup_backoff_delay(attempt: usize, remaining: Duration) -> Duration {
+    const STARTUP_BACKOFF_MS: &[u64] = &[5, 10, 20, 40, 100];
+    let delay_ms = STARTUP_BACKOFF_MS
+        .get(attempt)
+        .copied()
+        .unwrap_or(*STARTUP_BACKOFF_MS.last().unwrap_or(&100));
+    Duration::from_millis(delay_ms).min(remaining)
+}
+
 /// Returns a ready daemon for the session, starting one if needed. Callers for
 /// the same session take turns, so one that arrives while another is starting
 /// the daemon attaches to it.
@@ -1360,7 +1369,11 @@ fn ensure_daemon_locked(session: &str, opts: &DaemonOptions) -> Result<DaemonRes
 
     let spawned_pid = daemon_child.as_ref().map(|child| child.id());
 
-    for _ in 0..50 {
+    const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+    let deadline = Instant::now() + STARTUP_TIMEOUT;
+    let mut attempt = 0usize;
+
+    loop {
         if daemon_ready(session) {
             if let Some(result) = ready_spawned_daemon_result(session, opts, spawned_pid, restarted)
             {
@@ -1433,7 +1446,13 @@ fn ensure_daemon_locked(session: &str, opts: &DaemonOptions) -> Result<DaemonRes
             }
         }
 
-        thread::sleep(Duration::from_millis(100));
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let delay = startup_backoff_delay(attempt, deadline.saturating_duration_since(now));
+        attempt = attempt.saturating_add(1);
+        thread::sleep(delay);
     }
 
     // The daemon never became reachable; do not leave it running unattended.
@@ -2987,6 +3006,19 @@ mod tests {
             cleaned.get(),
             1,
             "a session that is not idle keeps its binding and attach record"
+        );
+    }
+
+    #[test]
+    fn test_startup_backoff_delay_ramps_caps_and_respects_deadline() {
+        let cap = Duration::from_secs(5);
+        let sequence: Vec<u64> = (0..7)
+            .map(|attempt| startup_backoff_delay(attempt, cap).as_millis() as u64)
+            .collect();
+        assert_eq!(sequence, vec![5, 10, 20, 40, 100, 100, 100]);
+        assert_eq!(
+            startup_backoff_delay(4, Duration::from_millis(17)),
+            Duration::from_millis(17)
         );
     }
 }
