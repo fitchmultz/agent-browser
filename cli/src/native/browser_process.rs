@@ -189,6 +189,16 @@ fn only_zombie_leader(pgid: i32) -> bool {
 
 #[cfg(unix)]
 fn signal_group(pgid: i32) -> std::io::Result<()> {
+    // A surviving helper can mask a premature reap by keeping the group
+    // alive. Check the leader itself at the point of signalling.
+    #[cfg(test)]
+    assert_ne!(
+        leader_exited(pgid as u32)
+            .err()
+            .and_then(|e| e.raw_os_error()),
+        Some(libc::ECHILD),
+        "group leader was already reaped"
+    );
     // SAFETY: Callers own the unreaped group leader, and -pgid is less than -1.
     if unsafe { libc::kill(-pgid, libc::SIGKILL) } == 0 {
         return Ok(());
@@ -205,39 +215,11 @@ fn signal_group(pgid: i32) -> std::io::Result<()> {
 }
 
 #[cfg(unix)]
-pub(crate) enum ProcessGroup {
-    Owned(i32),
-    AwaitingExit(i32),
-}
-
-#[cfg(unix)]
-impl ProcessGroup {
-    fn signal(&mut self) -> std::io::Result<()> {
-        let Self::Owned(pgid) = *self else {
-            return Ok(());
-        };
-        signal_group(pgid)?;
-        *self = Self::AwaitingExit(pgid);
-        // A surviving helper can mask a premature reap by keeping the group
-        // alive. Check the leader itself at the point of signalling.
-        #[cfg(test)]
-        assert_ne!(
-            leader_exited(pgid as u32)
-                .err()
-                .and_then(|e| e.raw_os_error()),
-            Some(libc::ECHILD),
-            "group leader was already reaped"
-        );
-        Ok(())
-    }
-}
-
-#[cfg(unix)]
 pub(crate) fn try_wait_group(
     child: &mut Child,
-    group: &mut Option<ProcessGroup>,
+    group: &mut Option<i32>,
 ) -> std::io::Result<Option<ExitStatus>> {
-    if let Some(owned @ ProcessGroup::Owned(_)) = group {
+    if let Some(pgid) = *group {
         match leader_exited(child.id()) {
             Ok(false) => return Ok(None),
             Err(error) => {
@@ -246,26 +228,46 @@ pub(crate) fn try_wait_group(
                 }
                 return Err(error);
             }
-            Ok(true) => owned.signal()?,
+            Ok(true) => signal_group(pgid)?,
         }
-    }
-    let status = child.try_wait()?;
-    // A cached leader status does not prove that group cleanup succeeded.
-    if let (Some(_), Some(ProcessGroup::AwaitingExit(pgid))) = (status, &*group) {
-        if !group_exited(*pgid)? {
+        if !group_exited(pgid)? {
             return Ok(None);
         }
         *group = None;
     }
-    Ok(status)
+    child.try_wait()
+}
+
+/// Hold the unreaped leader as a reservation for the PGID. A successful
+/// group signal can still miss individual helpers, so a retry must be able
+/// to signal the same group until we know none of them are alive.
+#[cfg(unix)]
+pub(crate) fn kill_group_and_wait(
+    child: &mut Child,
+    group: &mut Option<i32>,
+) -> Result<(), String> {
+    if let Some(pgid) = *group {
+        signal_group(pgid)
+            .map_err(|error| format!("could not signal the browser process group: {error}"))?;
+    }
+    finish_group_teardown(child, group)
 }
 
 #[cfg(unix)]
-pub(crate) fn signal_owned_group(group: &mut Option<ProcessGroup>) -> std::io::Result<()> {
-    if let Some(group) = group {
-        group.signal()?;
+fn finish_group_teardown(child: &mut Child, group: &mut Option<i32>) -> Result<(), String> {
+    if let Err(error) = child.kill() {
+        if error.kind() != std::io::ErrorKind::InvalidInput {
+            return Err(format!("could not kill the browser process: {error}"));
+        }
     }
-    Ok(())
+    if let Some(pgid) = *group {
+        wait_for_process_group_exit(pgid)?;
+        *group = None;
+    }
+    child
+        .wait()
+        .map(|_| ())
+        .map_err(|error| format!("could not reap the browser process: {error}"))
 }
 
 /// How long the browser's process group has to empty after SIGKILL, and how
@@ -339,6 +341,10 @@ fn only_zombies_in_group(pgid: i32) -> std::io::Result<bool> {
 
 #[cfg(unix)]
 fn group_exited(pgid: i32) -> std::io::Result<bool> {
+    #[cfg(target_os = "macos")]
+    if only_zombie_leader(pgid) {
+        return Ok(true);
+    }
     // SAFETY: Signal zero only checks for remaining members of this group.
     if unsafe { libc::kill(-pgid, 0) } == 0 {
         #[cfg(target_os = "linux")]
@@ -354,10 +360,10 @@ fn group_exited(pgid: i32) -> std::io::Result<bool> {
     }
 }
 
-/// Wait until the group disappears or Linux confirms only dead members remain.
+/// Wait until no live members remain, without reaping the leader.
 /// Retry uncertain results, including EPERM during macOS reaping, until the bound.
 #[cfg(unix)]
-pub(crate) fn wait_for_process_group_exit(pgid: i32) -> Result<(), String> {
+fn wait_for_process_group_exit(pgid: i32) -> Result<(), String> {
     let deadline = std::time::Instant::now() + GROUP_EXIT_TIMEOUT;
     loop {
         match group_exited(pgid) {
@@ -387,7 +393,7 @@ pub(crate) struct GroupChild {
     child: Child,
     pub(crate) stderr: Option<ChildStderr>,
     #[cfg(unix)]
-    group: Option<ProcessGroup>,
+    group: Option<i32>,
 }
 
 impl GroupChild {
@@ -401,7 +407,7 @@ impl GroupChild {
         let mut child = command.spawn()?;
         Ok(Self {
             #[cfg(unix)]
-            group: process_group_id(child.id()).map(ProcessGroup::Owned),
+            group: process_group_id(child.id()),
             stderr: child.stderr.take(),
             child,
         })
@@ -432,24 +438,20 @@ impl GroupChild {
     }
 
     pub(crate) fn kill_tree(&mut self) -> Result<(), String> {
-        // A failed signal leaves the leader unreaped and its group retryable.
         #[cfg(unix)]
-        signal_owned_group(&mut self.group)
-            .map_err(|error| format!("could not signal the browser process group: {error}"))?;
-        if let Err(error) = self.child.kill() {
-            if error.kind() != std::io::ErrorKind::InvalidInput {
-                return Err(format!("could not kill the browser process: {error}"));
+        return kill_group_and_wait(&mut self.child, &mut self.group);
+        #[cfg(not(unix))]
+        {
+            if let Err(error) = self.child.kill() {
+                if error.kind() != std::io::ErrorKind::InvalidInput {
+                    return Err(format!("could not kill the browser process: {error}"));
+                }
             }
+            self.child
+                .wait()
+                .map(|_| ())
+                .map_err(|error| format!("could not reap the browser process: {error}"))
         }
-        self.child
-            .wait()
-            .map_err(|error| format!("could not reap the browser process: {error}"))?;
-        #[cfg(unix)]
-        if let Some(ProcessGroup::AwaitingExit(pgid)) = self.group {
-            wait_for_process_group_exit(pgid)?;
-            self.group = None;
-        }
-        Ok(())
     }
 }
 
@@ -756,12 +758,46 @@ mod tests {
             assert!(leader_exited(helper.id()).unwrap());
             assert!(leader.group.is_none());
         } else {
-            assert!(matches!(leader.group, Some(ProcessGroup::AwaitingExit(_))));
+            assert_eq!(leader.group, Some(pgid));
+            assert!(leader_exited(leader.id()).unwrap());
         }
         assert_eq!(helper.wait().unwrap().signal(), Some(libc::SIGKILL));
         leader.kill_tree().unwrap();
         assert!(leader.group.is_none());
         assert!(leader.try_wait().unwrap().unwrap().success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn partial_group_signal_preserves_the_leader_for_retry() {
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+
+        let mut leader = GroupChild::spawn(Command::new("cat").stdin(Stdio::piped())).unwrap();
+        let pgid = process_group_id(leader.id()).unwrap();
+        let mut helper = Command::new("sleep")
+            .arg("10")
+            .process_group(pgid)
+            .spawn()
+            .unwrap();
+
+        // Enter the post-signal path with the helper still alive, as when
+        // SIGKILL was delivered only to the leader.
+        let result = finish_group_teardown(&mut leader.child, &mut leader.group);
+        let retained = leader_exited(leader.id());
+        let group = leader.group;
+        std::thread::scope(|scope| {
+            let reaper = scope.spawn(|| helper.wait().unwrap());
+            leader.kill_tree().unwrap();
+            assert_eq!(reaper.join().unwrap().signal(), Some(libc::SIGKILL));
+        });
+        assert!(result.unwrap_err().contains("browser process group"));
+        assert!(retained.unwrap(), "the leader was reaped before retry");
+        assert_eq!(group, Some(pgid));
+        assert!(leader.group.is_none());
+        assert_eq!(
+            leader.try_wait().unwrap().unwrap().signal(),
+            Some(libc::SIGKILL)
+        );
     }
 
     #[cfg(unix)]
@@ -794,7 +830,7 @@ mod tests {
             #[cfg(target_os = "macos")]
             {
                 assert!(error.contains("could not signal"), "{error}");
-                assert!(matches!(leader.group, Some(ProcessGroup::Owned(_))));
+                assert_eq!(leader.group, Some(pgid));
                 assert!(leader_exited(leader.id()).unwrap());
             }
             assert!(!matches!(leader.try_wait(), Ok(Some(_))));
