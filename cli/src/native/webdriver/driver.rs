@@ -19,10 +19,6 @@ pub struct DriverProcess {
 }
 
 impl DriverProcess {
-    pub fn kill(&mut self) {
-        self.child.kill_tree();
-    }
-
     /// Whether the spawned driver has exited, so a command can stop before its own timeout.
     pub fn has_exited(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(Some(_)))

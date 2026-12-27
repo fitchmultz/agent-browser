@@ -51,7 +51,9 @@ impl AppiumManager {
             device_udid: device_udid.map(String::from),
         };
         if let Err(error) = WebDriverClient::wait_until_ready(&endpoint, startup_timeout).await {
-            manager.kill_process();
+            manager.kill_process().map_err(|cleanup| {
+                format!("driver_failed_to_start: Appium failed to become ready: {error}; {cleanup}")
+            })?;
             let detail = match manager.output.as_ref() {
                 Some(output) => {
                     output.wait_for_eof().await;
@@ -145,8 +147,12 @@ impl AppiumManager {
     /// `has_exited` already reaped is only dropped: its pid may belong to
     /// another process by now, so signalling its old process group could kill
     /// something unrelated.
-    fn kill_process(&mut self) {
-        drop(self.appium_process.take());
+    fn kill_process(&mut self) -> Result<(), String> {
+        if let Some(child) = &mut self.appium_process {
+            child.kill_tree()?;
+            self.appium_process = None;
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -332,7 +338,7 @@ mod tests {
             .parse()
             .expect("the stub server prints its child pid");
 
-        manager.kill_process();
+        manager.kill_process().unwrap();
 
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while unsafe { libc::kill(grandchild, 0) } == 0 {
@@ -367,7 +373,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
-        manager.kill_process();
+        manager.kill_process().unwrap();
 
         // Give the process group time to receive a signal it should never get.
         let deadline = std::time::Instant::now() + Duration::from_secs(2);

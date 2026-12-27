@@ -20,8 +20,8 @@ impl LightpandaProcess {
         self.child.try_wait().ok().flatten().is_some()
     }
 
-    pub fn kill(&mut self) {
-        self.child.kill_tree();
+    pub fn kill(&mut self) -> Result<(), String> {
+        self.child.kill_tree()
     }
 }
 
@@ -173,8 +173,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_competing_cdp_server_never_hides_a_dead_child() {
-        let port = unused_port();
-        let listener = TokioTcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        let listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut buf = [0u8; 1024];

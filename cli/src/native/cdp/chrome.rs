@@ -16,15 +16,13 @@ use std::time::Duration;
 
 use super::discovery::discover_cdp_url;
 use crate::ca_bundle::CaBundle;
+#[cfg(all(test, unix))]
+use crate::native::browser_process::leader_exited;
 #[cfg(unix)]
-use crate::native::browser_process::{leader_exited, process_group_id, signal_group};
+use crate::native::browser_process::{
+    process_group_id, signal_owned_group, try_wait_group, wait_for_process_group_exit, ProcessGroup,
+};
 use crate::native::error_code;
-
-#[cfg(unix)]
-enum ProcessGroup {
-    Owned(i32),
-    AwaitingExit(i32),
-}
 
 pub struct ChromeProcess {
     child: Child,
@@ -80,56 +78,6 @@ impl PreparedNssHome {
     }
 }
 
-/// How long the browser's process group has to empty after SIGKILL, and how
-/// often it is checked while it does.
-#[cfg(unix)]
-const GROUP_EXIT_TIMEOUT: Duration = Duration::from_millis(1500);
-#[cfg(unix)]
-const GROUP_EXIT_POLL: Duration = Duration::from_millis(25);
-
-#[cfg(unix)]
-fn group_exited(pgid: i32) -> std::io::Result<bool> {
-    // SAFETY: Signal zero only checks for remaining members of this group.
-    if unsafe { libc::kill(-pgid, 0) } == 0 {
-        return Ok(false);
-    }
-    let error = std::io::Error::last_os_error();
-    if error.raw_os_error() == Some(libc::ESRCH) {
-        Ok(true)
-    } else {
-        Err(error)
-    }
-}
-
-/// Waits for every member of the browser's process group to disappear. Only
-/// `ESRCH` confirms the group is empty; any other result, including the `EPERM`
-/// macOS reports while it reaps the killed members, is retried until the bound.
-/// A group that never empties is a kill that cannot be confirmed.
-#[cfg(unix)]
-fn wait_for_process_group_exit(pgid: i32) -> Result<(), String> {
-    let deadline = std::time::Instant::now() + GROUP_EXIT_TIMEOUT;
-    loop {
-        match group_exited(pgid) {
-            Ok(true) => return Ok(()),
-            Ok(false) => {
-                if std::time::Instant::now() >= deadline {
-                    return Err(format!(
-                        "the browser process group {pgid} still has live members after {GROUP_EXIT_TIMEOUT:?}"
-                    ));
-                }
-            }
-            Err(error) => {
-                if std::time::Instant::now() >= deadline {
-                    return Err(format!(
-                        "could not confirm the browser process group {pgid} exited: {error}"
-                    ));
-                }
-            }
-        }
-        std::thread::sleep(GROUP_EXIT_POLL);
-    }
-}
-
 impl ChromeProcess {
     /// Builds a handle around a child the test started itself, so tests can check
     /// that a failed join kills and reaps a real process.
@@ -182,26 +130,6 @@ impl ChromeProcess {
     }
 
     #[cfg(unix)]
-    fn signal_group(&mut self) -> std::io::Result<()> {
-        let Some(ProcessGroup::Owned(pgid)) = self.group else {
-            return Ok(());
-        };
-        signal_group(pgid)?;
-        self.group = Some(ProcessGroup::AwaitingExit(pgid));
-        // A surviving helper can mask a premature reap by keeping the group
-        // alive. Check the leader itself at the point of signalling.
-        #[cfg(test)]
-        assert_ne!(
-            leader_exited(self.id())
-                .err()
-                .and_then(|e| e.raw_os_error()),
-            Some(libc::ECHILD),
-            "group leader was already reaped"
-        );
-        Ok(())
-    }
-
-    #[cfg(unix)]
     fn retire_group(&mut self) {
         if let Some(ProcessGroup::Owned(pgid)) = self.group {
             self.group = Some(ProcessGroup::AwaitingExit(pgid));
@@ -218,7 +146,7 @@ impl ChromeProcess {
         let mut errors: Vec<String> = Vec::new();
 
         #[cfg(unix)]
-        self.signal_group()
+        signal_owned_group(&mut self.group)
             .map_err(|error| format!("could not signal the browser process group: {error}"))?;
 
         // Killing an already-exited child reports InvalidInput; that is not a
@@ -253,7 +181,7 @@ impl ChromeProcess {
         #[cfg(unix)]
         {
             drop(self.lifetime_pipe.take());
-            if let Err(error) = self.signal_group() {
+            if let Err(error) = signal_owned_group(&mut self.group) {
                 let _ = writeln!(
                     std::io::stderr(),
                     "Could not signal the browser process group: {error}"
@@ -274,30 +202,9 @@ impl ChromeProcess {
 
     fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
         #[cfg(unix)]
-        if let Some(ProcessGroup::Owned(_)) = self.group {
-            match leader_exited(self.id()) {
-                Ok(false) => return Ok(None),
-                Err(e) => {
-                    if e.raw_os_error() == Some(libc::ECHILD) {
-                        self.retire_group();
-                    }
-                    return Err(e);
-                }
-                Ok(true) => {}
-            }
-            self.signal_group()?;
-        }
-        let status = self.child.try_wait()?;
-        // A cached leader status does not prove a previously failed group
-        // cleanup succeeded. Keep checking, without ever signalling it again.
-        #[cfg(unix)]
-        if let (Some(_), Some(ProcessGroup::AwaitingExit(pgid))) = (status, &self.group) {
-            if !group_exited(*pgid)? {
-                return Ok(None);
-            }
-            self.group = None;
-        }
-        Ok(status)
+        return try_wait_group(&mut self.child, &mut self.group);
+        #[cfg(not(unix))]
+        self.child.try_wait()
     }
 
     /// Non-blocking check whether Chrome has exited.

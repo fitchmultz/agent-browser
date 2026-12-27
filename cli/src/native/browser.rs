@@ -760,17 +760,12 @@ pub enum BrowserProcess {
 }
 
 impl BrowserProcess {
-    pub fn kill(&mut self) {
+    pub fn wait_or_kill(&mut self, timeout: std::time::Duration) -> Result<(), String> {
         match self {
-            BrowserProcess::Chrome(p) => p.kill(),
-            BrowserProcess::Lightpanda(p) => p.kill(),
-            BrowserProcess::Obscura(p) => p.kill(),
-        }
-    }
-
-    pub fn wait_or_kill(&mut self, timeout: std::time::Duration) {
-        match self {
-            BrowserProcess::Chrome(p) => p.wait_or_kill(timeout),
+            BrowserProcess::Chrome(p) => {
+                p.wait_or_kill(timeout);
+                Ok(())
+            }
             BrowserProcess::Lightpanda(p) => p.kill(),
             BrowserProcess::Obscura(p) => p.kill(),
         }
@@ -780,14 +775,8 @@ impl BrowserProcess {
     pub fn kill_and_wait(&mut self) -> Result<(), String> {
         match self {
             BrowserProcess::Chrome(p) => p.kill_and_wait(),
-            BrowserProcess::Lightpanda(p) => {
-                p.kill();
-                Ok(())
-            }
-            BrowserProcess::Obscura(p) => {
-                p.kill();
-                Ok(())
-            }
+            BrowserProcess::Lightpanda(p) => p.kill(),
+            BrowserProcess::Obscura(p) => p.kill(),
         }
     }
 
@@ -2583,12 +2572,12 @@ impl BrowserManager {
 
         self.client.close().await;
 
-        if let Some(mut process) = self.browser_process.take() {
+        if let Some(process) = self.browser_process.take() {
             let timeout = std::time::Duration::from_secs(5);
-            let _ = tokio::task::spawn_blocking(move || {
-                process.wait_or_kill(timeout);
-            })
-            .await;
+            let (leftover, result) =
+                kill_shared_process(process, move |process| process.wait_or_kill(timeout)).await;
+            self.browser_process = leftover;
+            result?;
         }
 
         Ok(())
@@ -4609,7 +4598,7 @@ mod tests {
 
         assert!(result.is_err(), "a panicking kill does not succeed");
         let mut leftover = leftover.expect("the process handle survives a panicking kill");
-        leftover.kill();
+        leftover.kill_and_wait().unwrap();
         assert!(
             !crate::connection::is_pid_alive(pid),
             "the recovered handle still owns the process"

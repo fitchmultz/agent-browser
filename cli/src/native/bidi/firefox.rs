@@ -514,7 +514,8 @@ impl FirefoxProcess {
                 Err(_) => {}
             }
         };
-        p.kill();
+        p.kill()
+            .map_err(|cleanup| format!("driver_failed_to_start: {failure}; {cleanup}"))?;
         if let Some(r) = p.reader.take() {
             let _ = r.join();
         }
@@ -530,8 +531,8 @@ impl FirefoxProcess {
     }
 
     /// Kills the process tree.
-    pub fn kill(&mut self) {
-        kill_tree(&mut self.child);
+    pub fn kill(&mut self) -> Result<(), String> {
+        kill_tree(&mut self.child)
     }
 
     /// Last lines Firefox wrote to stderr.
@@ -543,7 +544,10 @@ impl FirefoxProcess {
 
 impl Drop for FirefoxProcess {
     fn drop(&mut self) {
-        self.kill();
+        if let Err(error) = self.kill() {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "Failed to stop Firefox: {error}");
+        }
         remove_private_dir(&self.profile_dir);
     }
 }
@@ -558,13 +562,13 @@ pub(crate) fn remove_private_dir(dir: &Path) {
 }
 
 /// Kills a Firefox process tree and reaps it.
-pub(crate) fn kill_tree(child: &mut Child) {
+pub(crate) fn kill_tree(child: &mut Child) -> Result<(), String> {
     #[cfg(unix)]
-    child.kill_tree();
+    return child.kill_tree();
     #[cfg(not(unix))]
     {
-        let _ = child.kill();
-        let _ = child.wait();
+        child.kill().map_err(|error| error.to_string())?;
+        child.wait().map(|_| ()).map_err(|error| error.to_string())
     }
 }
 
