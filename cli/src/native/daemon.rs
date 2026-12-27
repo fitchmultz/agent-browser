@@ -11,6 +11,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::signal;
 use tokio::sync::{Mutex, MutexGuard, Notify, RwLock};
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use super::actions::{
@@ -364,13 +365,8 @@ async fn run_socket_server(
     let security = startup.settings.security();
     let store = startup.store.clone();
     idle_activity.set_timeout(idle_timeout);
-    let idle_timeout_ms = idle_timeout.map(|t| t.ms);
 
     repair_stored_security(store.as_ref(), &security);
-
-    // Listen before accepting any command that might launch a browser.
-    let mut child_exit = signal::unix::signal(signal::unix::SignalKind::child())
-        .map_err(|e| format!("Failed to listen for browser exits: {e}"))?;
 
     let state = DaemonState::new_with_stream(
         startup.settings,
@@ -379,6 +375,28 @@ async fn run_socket_server(
         stream_server,
         idle_activity.clone(),
     );
+    serve_connections(
+        listener,
+        session,
+        state,
+        idle_activity,
+        autosave_interval_ms,
+    )
+    .await
+}
+
+#[cfg(unix)]
+async fn serve_connections(
+    listener: tokio::net::UnixListener,
+    session: &str,
+    state: DaemonState,
+    idle_activity: Arc<IdleActivity>,
+    autosave_interval_ms: u64,
+) -> Result<(), String> {
+    // Listen before accepting any command that might launch a browser.
+    let mut child_exit = signal::unix::signal(signal::unix::SignalKind::child())
+        .map_err(|e| format!("Failed to listen for browser exits: {e}"))?;
+    let idle_timeout_ms = idle_activity.timeout().map(|t| t.ms);
     let maintenance_wake = state.maintenance_wake.clone();
     let state = Arc::new(Mutex::new(state));
     let maintenance = tokio::spawn(browser_maintenance(
@@ -391,6 +409,7 @@ async fn run_socket_server(
     // instead of calling process::exit() which skips destructors and can
     // leave Chrome processes orphaned (issue #1113).
     let close = Arc::new(CloseHandshake::default());
+    let mut connections = JoinSet::new();
     let mut closed_by_command = false;
     let browser_changed = Arc::new(Notify::new());
     let mut disconnect_wait = Box::pin(wait_for_disconnected_attachment(&state, &browser_changed));
@@ -403,16 +422,17 @@ async fn run_socket_server(
         let idle_timeout = idle_activity.timeout();
         let idle_timeout_ms = idle_timeout.map(|t| t.ms);
         tokio::select! {
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
             accept_result = listener.accept() => {
                 match accept_result {
                     Ok((stream, _)) => {
-                        let state = state.clone();
-                        let idle_activity = idle_activity.clone();
-                        let close = close.clone();
-                        let browser_changed = browser_changed.clone();
-                        tokio::spawn(async move {
-                            handle_connection(stream, state, idle_activity, close, browser_changed).await;
-                        });
+                        connections.spawn(handle_connection(
+                            stream,
+                            state.clone(),
+                            idle_activity.clone(),
+                            close.clone(),
+                            browser_changed.clone(),
+                        ));
                     }
                     Err(e) => {
                         let _ = writeln!(std::io::stderr(), "Accept error: {}", e);
@@ -423,8 +443,11 @@ async fn run_socket_server(
                 maintenance_wake.notify_one();
             }
             mut s = &mut disconnect_wait => {
+                // Keep the state locked until queued commands can no longer run.
+                maintenance.abort();
+                close.drain_on_disconnect(listener, &mut connections).await;
                 let _ = close_all_browser_backends(&mut s).await;
-                break;
+                return Ok(());
             }
             _ = async {
                 match idle_sleep_pin {
@@ -761,14 +784,15 @@ async fn maintain_browser(state: &mut DaemonState, autosave_interval_ms: u64) ->
     };
 
     let autosave = next_autosave_deadline(state, autosave_interval_ms);
-    // Keep the old retry cadence only while work that can be retried remains.
+    // Only a ready pointer release needs a retry timer. An unsupported data
+    // collector can wait for the next command or browser event to try again.
     let retry = Instant::now() + Duration::from_millis(100);
     let autosave = if drain_failed {
         autosave.map(|due| due.max(retry))
     } else {
         autosave
     };
-    if state.bidi_maintenance_pending() {
+    if state.bidi_release_pending() {
         Some(autosave.map_or(retry, |due| due.min(retry)))
     } else {
         autosave
@@ -784,9 +808,28 @@ struct CloseHandshake {
     requested: Notify,
     listener_closed: Notify,
     replied: Notify,
+    disconnected: tokio::sync::watch::Sender<bool>,
 }
 
 impl CloseHandshake {
+    const REPLY_TIMEOUT: Duration = Duration::from_secs(1);
+
+    /// Let completed commands deliver their replies, but don't wait forever for
+    /// a client that stopped reading. Idle and queued connections exit at once.
+    async fn drain_on_disconnect<L>(&self, listener: L, connections: &mut JoinSet<()>) {
+        // A concurrent close may already be waiting for permission to reply.
+        drop(listener);
+        self.listener_closed.notify_one();
+        self.disconnected.send_replace(true);
+        let drain = async { while connections.join_next().await.is_some() {} };
+        if tokio::time::timeout(Self::REPLY_TIMEOUT, drain)
+            .await
+            .is_err()
+        {
+            connections.shutdown().await;
+        }
+    }
+
     /// Removes the session's files before the reply is sent, so a `close` that
     /// returns leaves nothing of the session behind: no record a later command
     /// could take for a live daemon, and no slot held against the next start.
@@ -797,7 +840,7 @@ impl CloseHandshake {
             remove_daemon_files(&socket_dir, session);
         }
         self.listener_closed.notify_one();
-        let _ = tokio::time::timeout(Duration::from_secs(1), self.replied.notified()).await;
+        let _ = tokio::time::timeout(Self::REPLY_TIMEOUT, self.replied.notified()).await;
     }
 }
 
@@ -813,10 +856,17 @@ async fn handle_connection<S>(
     let (reader, mut writer) = tokio::io::split(stream);
     let mut buf_reader = BufReader::new(reader);
     let mut line = String::new();
+    let mut disconnect = close.disconnected.subscribe();
+    let disconnected = disconnect.wait_for(|&closed| closed);
+    tokio::pin!(disconnected);
 
     loop {
         line.clear();
-        match buf_reader.read_line(&mut line).await {
+        let read = tokio::select! {
+            _ = &mut disconnected => return,
+            read = buf_reader.read_line(&mut line) => read,
+        };
+        match read {
             Ok(0) => break,
             Ok(_) => {
                 let trimmed = line.trim();
@@ -851,8 +901,17 @@ async fn handle_connection<S>(
                     .to_string();
 
                 let response = {
-                    let mut s = state.lock().await;
+                    let mut s = tokio::select! {
+                        _ = &mut disconnected => return,
+                        s = state.lock() => s,
+                    };
                     let response = execute_command(&cmd, &mut s).await;
+                    // Reply delivery cannot re-lock state while disconnect drains it.
+                    if response.get("code").and_then(Value::as_str) == Some("page_wedged") {
+                        if let Some(id) = response.get("id").and_then(Value::as_str) {
+                            s.wedge_report_delivered(id);
+                        }
+                    }
                     // Refresh while the state lock is still held. An idle
                     // timer waiting on this command will observe the updated
                     // clock as soon as it acquires the lock.
@@ -867,12 +926,6 @@ async fn handle_connection<S>(
                     close.requested.notify_one();
                     close.listener_closed.notified().await;
                 }
-                if response.get("code").and_then(Value::as_str) == Some("page_wedged") {
-                    if let Some(id) = response.get("id").and_then(Value::as_str) {
-                        state.lock().await.wedge_report_delivered(id);
-                    }
-                }
-
                 let mut resp = serde_json::to_string(&response).unwrap_or_default();
                 resp.push('\n');
                 let written = writer.write_all(resp.as_bytes()).await.is_ok();
@@ -1218,6 +1271,110 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn external_disconnect_drains_the_accept_loops_pending_reply() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::{UnixListener, UnixStream};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("attached.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let mut state = maintenance_state();
+        let browser = external_browser().await;
+        let transport = browser.client.clone();
+        state.browser = Some(browser);
+        let server = serve_connections(
+            listener,
+            "attached",
+            state,
+            Arc::new(IdleActivity::new()),
+            0,
+        );
+        let clients = async {
+            let mut idle = BufReader::new(UnixStream::connect(&path).await.unwrap());
+            idle.get_mut()
+                .write_all(b"{\"action\":\"cdp_url\"}\n")
+                .await
+                .unwrap();
+            let mut first = String::new();
+            idle.read_line(&mut first).await.unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&first).unwrap()["success"],
+                true
+            );
+
+            // The echoed ID exceeds the Unix socket buffer. Hold the reader
+            // after one byte until the idle peer sees the watcher start draining.
+            let mut client = UnixStream::connect(&path).await.unwrap();
+            let id = "x".repeat(1024 * 1024);
+            let request = serde_json::json!({ "id": id, "action": "cdp_url" });
+            client
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut reply = vec![client.read_u8().await.unwrap()];
+            transport.close().await;
+            assert_eq!(idle.read(&mut [0]).await.unwrap(), 0);
+            client.read_to_end(&mut reply).await.unwrap();
+            let reply: Value = serde_json::from_slice(&reply).unwrap();
+            assert_eq!(reply["success"], true);
+            assert!(reply["id"] == id);
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (result, ()) = tokio::join!(server, clients);
+            result.unwrap();
+        })
+        .await
+        .expect("attached server did not retire on disconnect");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disconnect_drains_replies_without_waiting_for_idle_clients() {
+        use tokio::io::AsyncReadExt;
+
+        let state = Arc::new(Mutex::new(maintenance_state()));
+        let close = Arc::new(CloseHandshake::default());
+        let mut connections = JoinSet::new();
+        let mut connect = || {
+            let (client, stream) = tokio::io::duplex(1);
+            connections.spawn(handle_connection(
+                stream,
+                state.clone(),
+                Arc::new(IdleActivity::new()),
+                close.clone(),
+                Arc::new(Notify::new()),
+            ));
+            client
+        };
+        let mut idle = connect();
+        let mut queued = connect();
+        let mut client = connect();
+        client
+            .write_all(b"{\"id\":\"cdp\",\"action\":\"cdp_url\"}\n")
+            .await
+            .unwrap();
+
+        // The one-byte socket keeps the reply in flight until the client reads it.
+        let mut reply = vec![client.read_u8().await.unwrap()];
+        let _held = state.lock().await;
+        queued.write_all(b"{}\n").await.unwrap();
+        let start = Instant::now();
+        let ((), result) = tokio::join!(
+            close.drain_on_disconnect((), &mut connections),
+            client.read_to_end(&mut reply),
+        );
+        result.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&reply).unwrap()["id"],
+            "cdp"
+        );
+        assert_eq!(idle.read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(queued.read(&mut [0]).await.unwrap(), 0);
+        assert!(connections.is_empty());
+        assert_eq!(Instant::now(), start);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn owned_browser_disconnect_waits_for_process_exit() {
         use crate::native::{browser::BrowserProcess, cdp::chrome::ChromeProcess};
 
@@ -1257,6 +1414,28 @@ mod tests {
 
     fn maintenance_state() -> DaemonState {
         DaemonState::with_store(Running::defaults(), Arc::new(MemStore::default()))
+    }
+
+    #[tokio::test]
+    async fn unsupported_collector_waits_for_new_work_instead_of_polling() {
+        use crate::native::bidi::session::tests::{fake_session_with_replies, FakeReply};
+
+        let (firefox, _events, calls) = fake_session_with_replies(|_| FakeReply::Error {
+            error: "unknown command",
+            message: "network.addDataCollector is not supported",
+        })
+        .await;
+        let mut state = maintenance_state();
+        state.bidi = Some(firefox);
+        state.request_tracking = true;
+
+        assert_eq!(maintain_browser(&mut state, 0).await, None);
+        state.har_recording = true;
+        assert_eq!(maintain_browser(&mut state, 0).await, None);
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            ["network.addDataCollector"; 2]
+        );
     }
 
     #[tokio::test(start_paused = true)]
