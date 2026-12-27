@@ -693,6 +693,7 @@ pub async fn stage_snapshot(
 
 pub(crate) const MAX_IFRAME_SNAPSHOT_DEPTH: usize = 4;
 pub(crate) const MAX_SNAPSHOT_TREE_DEPTH: usize = 512;
+const MAX_CONCURRENT_IFRAME_FETCHES: usize = 4;
 
 pub async fn take_snapshot(
     client: &CdpClient,
@@ -1323,27 +1324,31 @@ async fn apply_fetched_frame(
             pending_children.push((ref_id, child_fid, child_options));
         }
 
-        // Fetch sibling iframe snapshots concurrently, then assign refs and
-        // inline results sequentially so ref numbering remains deterministic.
-        let fetched_children = futures_util::future::join_all(pending_children.iter().map(
-            |(_, child_fid, child_options)| {
-                fetch_frame_snapshot(
-                    client,
-                    session_id,
-                    &frame.effective_session_id,
-                    child_options,
-                    None,
-                    Some(child_fid),
-                    iframe_sessions,
-                )
-            },
-        ))
-        .await;
+        // Fetch at most four sibling iframe snapshots concurrently and consume
+        // them in order so ref numbering stays deterministic without buffering
+        // every sibling's AX tree at once.
+        use futures_util::StreamExt as _;
+        let mut fetched_stream = futures_util::stream::iter(pending_children)
+            .map(|(ref_id, child_fid, child_options)| {
+                let parent_session = frame.effective_session_id.as_str();
+                async move {
+                    let fetched = fetch_frame_snapshot(
+                        client,
+                        session_id,
+                        parent_session,
+                        &child_options,
+                        None,
+                        Some(&child_fid),
+                        iframe_sessions,
+                    )
+                    .await;
+                    (ref_id, child_options, fetched)
+                }
+            })
+            .buffered(MAX_CONCURRENT_IFRAME_FETCHES);
 
         let mut insertions: Vec<(String, Vec<RenderedLine>)> = Vec::new();
-        for ((ref_id, _, child_options), fetched) in
-            pending_children.into_iter().zip(fetched_children)
-        {
+        while let Some((ref_id, child_options, fetched)) = fetched_stream.next().await {
             // Snapshot the child frame; errors are silently ignored
             // (e.g. cross-origin iframes)
             if let Ok(child_frame) = fetched {
@@ -1457,8 +1462,9 @@ fn should_assign_ref(node: &TreeNode, cursor_elements: &HashMap<i64, CursorEleme
         .is_some_and(|bid| cursor_elements.contains_key(&bid))
 }
 
-/// Marks nodes that will receive refs before ref numbers are allocated, so hint
-/// and link probes can run concurrently across sibling iframes.
+/// Marks nodes that will receive refs and populates cursor metadata before
+/// ref numbers are allocated, so hint and link probes see cursor-only controls
+/// and can run concurrently across sibling iframes.
 fn mark_ref_eligible(
     tree_nodes: &mut [TreeNode],
     cursor_elements: &HashMap<i64, CursorElementInfo>,
@@ -1466,6 +1472,12 @@ fn mark_ref_eligible(
     for node in tree_nodes.iter_mut() {
         if should_assign_ref(node, cursor_elements) {
             node.has_ref = true;
+            if let Some(cursor_info) = node
+                .backend_node_id
+                .and_then(|bid| cursor_elements.get(&bid))
+            {
+                node.cursor_info = Some(cursor_info.clone());
+            }
         }
     }
 }
@@ -1885,41 +1897,55 @@ async fn call_on_nodes(
         .into_iter()
         .flatten()
         .collect();
-    if resolved.is_empty() {
-        return Vec::new();
-    }
 
-    let mut grouped: BTreeMap<String, Vec<(usize, usize, String)>> = BTreeMap::new();
-    let mut ungrouped: Vec<(usize, usize, String)> = Vec::new();
-    for entry in resolved {
-        if let Some(ctx) = execution_context_from_object_id(&entry.2) {
-            grouped.entry(ctx.to_string()).or_default().push(entry);
-        } else {
-            ungrouped.push(entry);
+    let ordered_results = if resolved.is_empty() {
+        Vec::new()
+    } else {
+        let mut grouped: BTreeMap<String, Vec<(usize, usize, String)>> = BTreeMap::new();
+        let mut ungrouped: Vec<(usize, usize, String)> = Vec::new();
+        for entry in resolved {
+            if let Some(ctx) = execution_context_from_object_id(&entry.2) {
+                grouped.entry(ctx.to_string()).or_default().push(entry);
+            } else {
+                ungrouped.push(entry);
+            }
         }
-    }
 
-    let mut batch_chunks: Vec<Vec<(usize, usize, String)>> = Vec::new();
-    for (_, group_entries) in grouped {
-        for chunk in group_entries.chunks(CALL_ON_NODES_BATCH_SIZE) {
-            batch_chunks.push(chunk.to_vec());
+        let mut batch_chunks: Vec<Vec<(usize, usize, String)>> = Vec::new();
+        for (_, group_entries) in grouped {
+            for chunk in group_entries.chunks(CALL_ON_NODES_BATCH_SIZE) {
+                batch_chunks.push(chunk.to_vec());
+            }
         }
-    }
 
-    let (batched_results, single_results) = futures_util::future::join(
-        futures_util::future::join_all(
-            batch_chunks
-                .iter()
-                .map(|chunk| call_on_batch_or_fallback(client, session_id, chunk, function)),
-        ),
-        futures_util::future::join_all(ungrouped.iter().map(|&(pos, idx, ref oid)| async move {
-            call_on_single_node(client, session_id, oid, function)
-                .await
-                .map(|value| (pos, idx, value))
-        })),
-    )
-    .await;
+        let (batched_results, single_results) = futures_util::future::join(
+            futures_util::future::join_all(
+                batch_chunks
+                    .iter()
+                    .map(|chunk| call_on_batch_or_fallback(client, session_id, chunk, function)),
+            ),
+            futures_util::future::join_all(ungrouped.iter().map(
+                |&(pos, idx, ref oid)| async move {
+                    call_on_single_node(client, session_id, oid, function)
+                        .await
+                        .map(|value| (pos, idx, value))
+                },
+            )),
+        )
+        .await;
 
+        let mut ordered: Vec<Option<(usize, Value)>> = vec![None; nodes.len()];
+        for (pos, idx, value) in batched_results.into_iter().flatten() {
+            ordered[pos] = Some((idx, value));
+        }
+        for (pos, idx, value) in single_results.into_iter().flatten() {
+            ordered[pos] = Some((idx, value));
+        }
+        ordered.into_iter().flatten().collect()
+    };
+
+    // Always release the group once any DOM.resolveNode was sent, even when
+    // every resolve failed or timed out before returning a handle.
     let _ = client
         .send_command(
             "Runtime.releaseObjectGroup",
@@ -1928,14 +1954,7 @@ async fn call_on_nodes(
         )
         .await;
 
-    let mut ordered: Vec<Option<(usize, Value)>> = vec![None; nodes.len()];
-    for (pos, idx, value) in batched_results.into_iter().flatten() {
-        ordered[pos] = Some((idx, value));
-    }
-    for (pos, idx, value) in single_results.into_iter().flatten() {
-        ordered[pos] = Some((idx, value));
-    }
-    ordered.into_iter().flatten().collect()
+    ordered_results
 }
 
 /// Loader of the document currently shown in a frame of a `Page.getFrameTree` result.
@@ -5117,6 +5136,292 @@ mod perf_regressions {
             .filter(|(m, _)| m == "DOM.enable" || m == "Accessibility.enable")
             .count();
         assert_eq!(enables, 2, "repeat snapshot must not re-enable domains");
+
+        client.close().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn cursor_only_controls_receive_disambiguation_hints() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(message)) = ws.next().await {
+                let Ok(text) = message.to_text() else {
+                    continue;
+                };
+                let req: Value = serde_json::from_str(text).unwrap();
+                let id = req["id"].clone();
+                let method = req["method"].as_str().unwrap();
+                let params = &req["params"];
+                let result = match method {
+                    "Page.getFrameTree" => json!({"frameTree": {
+                        "frame": {"id": "main", "loaderId": "L0"}
+                    }}),
+                    "Accessibility.getFullAXTree" => json!({"nodes": [
+                        {"nodeId": "1", "role": {"type": "role", "value": "RootWebArea"}, "childIds": ["2", "3"]},
+                        {"nodeId": "2", "role": {"type": "role", "value": "generic"}, "name": {"type": "string", "value": ""}, "backendDOMNodeId": 201},
+                        {"nodeId": "3", "role": {"type": "role", "value": "generic"}, "name": {"type": "string", "value": ""}, "backendDOMNodeId": 202}
+                    ]}),
+                    "Runtime.evaluate" => json!({"result": {"objectId": "99.1.1"}}),
+                    "Runtime.getProperties" => json!({"result": [
+                        {"name": "0", "value": {"objectId": "99.1.2"}},
+                        {"name": "1", "value": {"objectId": "99.1.3"}}
+                    ]}),
+                    "DOM.describeNode" => {
+                        let bid = if params["objectId"] == json!("99.1.2") {
+                            201
+                        } else {
+                            202
+                        };
+                        json!({"node": {"backendNodeId": bid}})
+                    }
+                    "DOM.resolveNode" => {
+                        let bid = params["backendNodeId"].as_i64().unwrap();
+                        json!({"object": {"objectId": format!("99.1.{bid}")}})
+                    }
+                    "Runtime.callFunctionOn" => {
+                        let decl = params["functionDeclaration"].as_str().unwrap_or_default();
+                        if decl.contains("this.infos") {
+                            json!({"result": {"value": [
+                                {"text": "Edit", "tagName": "div", "isNative": false, "hasOnClick": false, "hasCursorPointer": true, "hasTabIndex": false, "isEditable": false},
+                                {"text": "Edit", "tagName": "div", "isNative": false, "hasOnClick": false, "hasCursorPointer": true, "hasTabIndex": false, "isEditable": false}
+                            ]}})
+                        } else if decl.contains("this.els") {
+                            json!({"result": {"objectId": "99.1.10"}})
+                        } else {
+                            json!({"result": {"value": [
+                                {"ok": true, "value": {"icon": "", "img": "", "key": "data-testid:edit-first", "row": ""}},
+                                {"ok": true, "value": {"icon": "", "img": "", "key": "data-testid:edit-second", "row": ""}}
+                            ]}})
+                        }
+                    }
+                    _ => json!({}),
+                };
+                ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                    json!({ "id": id, "result": result }).to_string().into(),
+                ))
+                .await
+                .unwrap();
+            }
+        });
+
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut refs = RefMap::new();
+        let output = take_snapshot(
+            &client,
+            "s1",
+            &SnapshotOptions::default(),
+            &mut refs,
+            None,
+            &HashMap::new(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            output.tree.contains("data-testid:edit-first"),
+            "missing first cursor hint in:\n{}",
+            output.tree
+        );
+        assert!(
+            output.tree.contains("data-testid:edit-second"),
+            "missing second cursor hint in:\n{}",
+            output.tree
+        );
+
+        client.close().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn call_on_nodes_releases_object_group_when_all_resolves_fail() {
+        let requests = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let logged = requests.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(message)) = ws.next().await {
+                let Ok(text) = message.to_text() else {
+                    continue;
+                };
+                let req: Value = serde_json::from_str(text).unwrap();
+                let id = req["id"].clone();
+                let method = req["method"].as_str().unwrap().to_string();
+                let params = req["params"].clone();
+                logged
+                    .lock()
+                    .unwrap()
+                    .push((method.clone(), params.clone()));
+                let reply = if method == "DOM.resolveNode" {
+                    json!({ "id": id, "error": { "message": "resolve timed out" } })
+                } else {
+                    json!({ "id": id, "result": {} })
+                };
+                ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                    reply.to_string().into(),
+                ))
+                .await
+                .unwrap();
+            }
+        });
+
+        let client = CdpClient::connect(&url).await.unwrap();
+        let out = call_on_nodes(
+            &client,
+            "s1",
+            &[(0, 10), (1, 11)],
+            "function() { return this.id; }",
+        )
+        .await;
+        assert!(out.is_empty());
+
+        let reqs = requests.lock().unwrap();
+        let resolve_group = reqs
+            .iter()
+            .find(|(m, _)| m == "DOM.resolveNode")
+            .and_then(|(_, p)| p["objectGroup"].as_str())
+            .expect("expected DOM.resolveNode with objectGroup");
+        assert!(
+            reqs.iter().any(|(m, p)| {
+                m == "Runtime.releaseObjectGroup"
+                    && p["objectGroup"].as_str() == Some(resolve_group)
+            }),
+            "objectGroup must be released even when every resolve fails"
+        );
+
+        client.close().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn sibling_iframe_fetches_are_bounded_to_four_and_preserve_ref_order() {
+        use std::sync::atomic::AtomicUsize;
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let max_observed = max_in_flight.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let (ws_tx, mut ws_rx) = ws.split();
+            let ws_tx = Arc::new(tokio::sync::Mutex::new(ws_tx));
+            while let Some(Ok(message)) = ws_rx.next().await {
+                let Ok(text) = message.to_text() else {
+                    continue;
+                };
+                let req: Value = serde_json::from_str(text).unwrap();
+                let id = req["id"].clone();
+                let method = req["method"].as_str().unwrap().to_string();
+                let params = req["params"].clone();
+                if method == "Accessibility.getFullAXTree" {
+                    if let Some(fid) = params["frameId"].as_str().map(str::to_string) {
+                        let in_flight = in_flight.clone();
+                        let max_in_flight = max_in_flight.clone();
+                        let ws_tx = ws_tx.clone();
+                        tokio::spawn(async move {
+                            let active = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                            max_in_flight.fetch_max(active, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(30)).await;
+                            in_flight.fetch_sub(1, Ordering::SeqCst);
+                            let idx = fid.strip_prefix('f').unwrap();
+                            let reply = json!({
+                                "id": id,
+                                "result": {"nodes": [{
+                                    "nodeId": "1",
+                                    "role": {"type": "role", "value": "button"},
+                                    "name": {"type": "string", "value": format!("Btn {idx}")},
+                                    "backendDOMNodeId": 100 + idx.parse::<i64>().unwrap()
+                                }]}
+                            });
+                            let _ = ws_tx
+                                .lock()
+                                .await
+                                .send(tokio_tungstenite::tungstenite::Message::Text(
+                                    reply.to_string().into(),
+                                ))
+                                .await;
+                        });
+                        continue;
+                    }
+                }
+                let result = match method.as_str() {
+                    "Page.getFrameTree" => json!({"frameTree": {
+                        "frame": {"id": "main", "loaderId": "L0"},
+                        "childFrames": (1..=6).map(|i| json!({
+                            "frame": {"id": format!("f{i}"), "loaderId": format!("L{i}")}
+                        })).collect::<Vec<_>>()
+                    }}),
+                    "Accessibility.getFullAXTree" => {
+                        let mut nodes = vec![json!({
+                            "nodeId": "1",
+                            "role": {"type": "role", "value": "RootWebArea"},
+                            "childIds": (2..=7).map(|i| i.to_string()).collect::<Vec<_>>()
+                        })];
+                        for i in 1..=6 {
+                            nodes.push(json!({
+                                "nodeId": (i + 1).to_string(),
+                                "role": {"type": "role", "value": "Iframe"},
+                                "name": {"type": "string", "value": format!("Frame {i}")},
+                                "backendDOMNodeId": i * 10
+                            }));
+                        }
+                        json!({"nodes": nodes})
+                    }
+                    "DOM.describeNode" => {
+                        let idx = params["backendNodeId"].as_i64().unwrap() / 10;
+                        json!({"node": {
+                            "backendNodeId": params["backendNodeId"],
+                            "contentDocument": {"frameId": format!("f{idx}")}
+                        }})
+                    }
+                    _ => json!({}),
+                };
+                ws_tx
+                    .lock()
+                    .await
+                    .send(tokio_tungstenite::tungstenite::Message::Text(
+                        json!({ "id": id, "result": result }).to_string().into(),
+                    ))
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut refs = RefMap::new();
+        take_snapshot(
+            &client,
+            "s1",
+            &SnapshotOptions::default(),
+            &mut refs,
+            None,
+            &HashMap::new(),
+        )
+        .await
+        .unwrap();
+
+        let peak = max_observed.load(Ordering::SeqCst);
+        assert!(
+            (2..=MAX_CONCURRENT_IFRAME_FETCHES).contains(&peak),
+            "expected bounded concurrency in 2..={MAX_CONCURRENT_IFRAME_FETCHES}, got {peak}"
+        );
+        for i in 1..=6 {
+            let expected_name = format!("Btn {i}");
+            let expected_ref = format!("e{}", 6 + i);
+            let actual_ref = refs
+                .entries_sorted()
+                .into_iter()
+                .find(|(_, e)| e.name == expected_name)
+                .unwrap()
+                .0;
+            assert_eq!(actual_ref, expected_ref);
+        }
 
         client.close().await;
         server.abort();
