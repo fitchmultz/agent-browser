@@ -4667,6 +4667,20 @@ mod tests {
         });
 
         let client = CdpClient::connect(&url).await.unwrap();
+        let mut lifecycle_events = client.subscribe_methods(&[
+            "Inspector.targetCrashed",
+            "Inspector.targetReloadedAfterCrash",
+            "Target.detachedFromTarget",
+            "Target.attachedToTarget",
+        ]);
+        async fn wait_for_event(events: &mut mpsc::UnboundedReceiver<CdpEvent>, expected: &str) {
+            let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for {expected}"))
+                .unwrap_or_else(|| panic!("event channel closed waiting for {expected}"));
+            assert_eq!(event.method, expected);
+        }
+
         client
             .ensure_domain_enabled("DOM.enable", Some("S1"))
             .await
@@ -4721,7 +4735,7 @@ mod tests {
             )
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        wait_for_event(&mut lifecycle_events, "Inspector.targetCrashed").await;
         client
             .send_command(
                 "Runtime.evaluate",
@@ -4730,7 +4744,7 @@ mod tests {
             )
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        wait_for_event(&mut lifecycle_events, "Inspector.targetReloadedAfterCrash").await;
         client
             .ensure_domain_enabled("DOM.enable", Some("S1"))
             .await
@@ -4752,7 +4766,7 @@ mod tests {
             )
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        wait_for_event(&mut lifecycle_events, "Target.detachedFromTarget").await;
         assert!(client
             .ensure_domain_enabled("DOM.enable", Some("S1"))
             .await
@@ -4766,7 +4780,7 @@ mod tests {
             )
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        wait_for_event(&mut lifecycle_events, "Target.attachedToTarget").await;
         client
             .ensure_domain_enabled("DOM.enable", Some("S1"))
             .await
@@ -4781,6 +4795,10 @@ mod tests {
         );
 
         client.close().await;
+        assert!(client
+            .ensure_domain_enabled("DOM.enable", Some("S1"))
+            .await
+            .is_err());
         server.abort();
     }
 }
