@@ -831,17 +831,17 @@ async fn maintain_active_browser(
         .or_else(|| state.bidi.as_mut().map(|ff| ff.process_state()))
         .or_else(|| state.webdriver.as_mut().map(|wb| wb.process_state()))
         .unwrap_or(ProcessState::Running);
-    match process_state {
+    let draining_deadline = match process_state {
         ProcessState::Exited => {
             let _ = close_all_browser_backends(state).await;
             return None;
         }
         // Orphaned helpers report to init, not to our SIGCHLD listener.
-        ProcessState::Draining => return Some(Instant::now() + Duration::from_millis(100)),
-        ProcessState::Running => {}
-    }
+        ProcessState::Draining => Some(Instant::now() + Duration::from_millis(100)),
+        ProcessState::Running => None,
+    };
     if state.browser.is_none() && state.bidi.is_none() {
-        return None;
+        return draining_deadline;
     }
 
     // Drain dialogs before checking the deadline, so a save never runs
@@ -868,11 +868,14 @@ async fn maintain_active_browser(
     } else {
         autosave
     };
-    if state.bidi_release_pending() {
-        Some(autosave.map_or(retry, |due| due.min(retry)))
-    } else {
-        autosave
-    }
+    [
+        autosave,
+        draining_deadline,
+        state.bidi_release_pending().then_some(retry),
+    ]
+    .into_iter()
+    .flatten()
+    .min()
 }
 
 /// Orders a `close` between the connection that handled it and the accept
@@ -1772,6 +1775,63 @@ mod tests {
             &client
         ));
         assert!(client.is_transport_open());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(start_paused = true)]
+    async fn draining_group_keeps_the_earlier_autosave_deadline() {
+        let (mut state, mut helper, _) = draining_browser().await;
+        state.session_name = Some("draining-autosave".into());
+        // Exercise the autosave policy without writing a session file.
+        state.restore_save = "auto".into();
+        state.restore_load_failed = true;
+        let now = Instant::now();
+        state.last_autosave_attempt = Some(now);
+        let due = maintain_active_browser(&mut state, 25).await;
+        tokio::time::advance(Duration::from_millis(25)).await;
+        maintain_active_browser(&mut state, 25).await;
+        let retry = maintain_active_browser(&mut state, 1_000).await;
+        helper.wait().unwrap();
+        assert_eq!(due, Some(now + Duration::from_millis(25)));
+        assert_eq!(state.last_autosave_attempt, due);
+        assert_eq!(state.restore_save_status, "skipped_restore_failed");
+        assert_eq!(retry, Some(Instant::now() + Duration::from_millis(100)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn idle_timeout_stops_a_draining_appium_session() {
+        use crate::native::webdriver::{
+            appium::AppiumManager,
+            backend::{OwnedDriver, WebDriverSession},
+            client::WebDriverClient,
+        };
+        use std::os::unix::process::ExitStatusExt;
+
+        let (manager, mut helper) = AppiumManager::draining_for_test();
+        let mut session = WebDriverSession::with_driver(
+            WebDriverClient::new_stub(),
+            Some(OwnedDriver::Appium(manager)),
+        );
+        assert_eq!(session.process_state(), ProcessState::Draining);
+        let mut state = maintenance_state();
+        state.webdriver = Some(session);
+        state.maintenance_wake.notify_one();
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::UnixListener::bind(dir.path().join("idle.sock")).unwrap();
+        let activity = Arc::new(IdleActivity::new());
+        activity.set_timeout(Some(IdleTimeout {
+            ms: 150,
+            is_default: false,
+        }));
+        let server = serve_connections(listener, "idle", state, activity, 0);
+        let exited = tokio::task::spawn_blocking(move || helper.wait().unwrap());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            server.await.unwrap();
+            assert_eq!(exited.await.unwrap().signal(), Some(libc::SIGKILL));
+        })
+        .await
+        .expect("draining session outlived its idle timeout");
     }
 
     #[cfg(target_os = "macos")]
