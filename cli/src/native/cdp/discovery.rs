@@ -1,11 +1,10 @@
-use std::process::Child;
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::types::BrowserVersionInfo;
-use crate::native::browser_process::{self, ChildOutput, LaunchFailure};
+use crate::native::browser_process::{self, ChildOutput, GroupChild as Child, LaunchFailure};
 use crate::native::connect::{format_transport_error, is_tls_failure, read_bounded_body};
 
 /// Default timeout for CDP discovery HTTP requests.

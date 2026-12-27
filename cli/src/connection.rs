@@ -347,7 +347,7 @@ pub fn walk_daemons() -> DaemonInventory {
         if name == "dashboard.pid" {
             if let Ok(s) = fs::read_to_string(entry.path()) {
                 if let Ok(pid) = s.trim().parse::<u32>() {
-                    let alive = is_pid_alive(pid);
+                    let alive = is_pid_alive(pid) && is_agent_browser_process(pid);
                     inventory.dashboard = Some(DashboardInfo { pid, alive });
                     if !alive {
                         let _ = fs::remove_file(entry.path());
@@ -382,7 +382,7 @@ pub fn walk_daemons() -> DaemonInventory {
             }
         };
 
-        if !is_pid_alive(pid) {
+        if !is_pid_alive(pid) || !is_agent_browser_process(pid) {
             cleanup_stale_files(&session_name);
             inventory.cleaned.push(CleanedSession {
                 name: session_name,
@@ -2264,6 +2264,11 @@ mod tests {
 
     #[test]
     fn test_walk_daemons_only_lists_current_namespace() {
+        const FIXTURE: &str = "TEST_WALK_DAEMONS_CHILD";
+        if env::var_os(FIXTURE).is_some() {
+            std::io::stdin().read_line(&mut String::new()).unwrap();
+            return;
+        }
         let _guard = EnvGuard::new(&[
             "AGENT_BROWSER_SOCKET_DIR",
             "XDG_RUNTIME_DIR",
@@ -2277,12 +2282,39 @@ mod tests {
         let ns_two = dir.path().join("namespaces").join("two").join("run");
         fs::create_dir_all(&ns_one).unwrap();
         fs::create_dir_all(&ns_two).unwrap();
-        let pid = std::process::id().to_string();
+        // Use the test executable under a daemon name. macOS terminates
+        // copies of protected system binaries such as /bin/sleep.
+        let exe = dir
+            .path()
+            .join(format!("agent-browser-test{}", env::consts::EXE_SUFFIX));
+        fs::copy(env::current_exe().unwrap(), &exe).unwrap();
+        let mut daemon = Command::new(exe)
+            .args([
+                "--exact",
+                "connection::tests::test_walk_daemons_only_lists_current_namespace",
+            ])
+            .env(FIXTURE, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = daemon.id().to_string();
         fs::write(ns_one.join("current.pid"), &pid).unwrap();
         fs::write(ns_two.join("other.pid"), &pid).unwrap();
+        #[cfg(unix)]
+        fs::write(ns_one.join("recycled.pid"), "1").unwrap();
 
         _guard.set("AGENT_BROWSER_NAMESPACE", "one");
         let inventory = walk_daemons();
+        // wait closes the stdin pipe, letting the fixture exit.
+        assert!(daemon.wait().unwrap().success());
+        #[cfg(unix)]
+        {
+            assert!(inventory
+                .cleaned
+                .iter()
+                .any(|entry| entry.name == "recycled"));
+        }
 
         assert_eq!(inventory.sessions.len(), 1);
         assert_eq!(inventory.sessions[0].name, "current");

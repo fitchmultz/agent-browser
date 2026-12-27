@@ -1,8 +1,8 @@
 use std::path::PathBuf;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
 
-use crate::native::browser_process::{self, ChildOutput, LaunchFailure};
+use crate::native::browser_process::{self, ChildOutput, GroupChild as Child, LaunchFailure};
 use crate::native::connect::Endpoint;
 use crate::native::webdriver::client::WebDriverClient;
 use crate::tls::TrustOptions;
@@ -20,7 +20,7 @@ pub struct DriverProcess {
 
 impl DriverProcess {
     pub fn kill(&mut self) {
-        browser_process::kill_process_tree(&mut self.child);
+        self.child.kill_tree();
     }
 
     /// Whether the spawned driver has exited, so a command can stop before its own timeout.
@@ -47,12 +47,6 @@ impl DriverProcess {
             driver: LocalDriver::Safari,
             headless: false,
         }
-    }
-}
-
-impl Drop for DriverProcess {
-    fn drop(&mut self) {
-        self.kill();
     }
 }
 
@@ -159,8 +153,7 @@ impl LocalDriver {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        browser_process::own_process_group(&mut command);
-        let mut child = command.spawn().map_err(|error| match error.kind() {
+        let mut child = Child::spawn(&mut command).map_err(|error| match error.kind() {
             std::io::ErrorKind::NotFound => LaunchFailure::Fatal(format!(
                 "driver_not_installed: {} not found at {}",
                 self.label(),
@@ -256,13 +249,14 @@ mod tests {
 
     #[cfg(unix)]
     fn stub_child(script: &str) -> DriverProcess {
-        let child = Command::new("/bin/sh")
-            .args(["-c", script])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let child = Child::spawn(
+            Command::new("/bin/sh")
+                .args(["-c", script])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
+        .unwrap();
         DriverProcess::for_test(child)
     }
 

@@ -2775,6 +2775,12 @@ const DAEMON_WORKER_THREADS: usize = 2;
 const DAEMON_MAX_BLOCKING_THREADS: usize = 4;
 
 fn build_daemon_runtime() -> tokio::runtime::Runtime {
+    // Reserve stdio before Tokio can use a vacant slot for its reactor.
+    #[cfg(unix)]
+    if let Err(error) = native::daemon::fill_closed_stdio() {
+        eprintln!("Failed to initialize daemon stdio: {error}");
+        exit(1);
+    }
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(DAEMON_WORKER_THREADS)
         .max_blocking_threads(DAEMON_MAX_BLOCKING_THREADS)

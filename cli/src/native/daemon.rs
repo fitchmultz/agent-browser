@@ -35,42 +35,57 @@ pub(super) struct Startup {
 }
 
 #[cfg(unix)]
-fn redirect_fd(file: fs::File, target: std::os::fd::RawFd) {
-    use std::os::fd::IntoRawFd;
-    let fd = file.into_raw_fd();
-    // SAFETY: We own fd and redirect only daemon stdio. dup2(fd, fd) is a no-op.
-    unsafe {
-        libc::dup2(fd, target);
-        if fd != target {
-            libc::close(fd);
+fn redirect_fd(
+    file: fs::File,
+    target: std::os::fd::RawFd,
+) -> Result<(), (std::io::Error, fs::File)> {
+    use std::os::fd::{AsRawFd, IntoRawFd};
+    let fd = file.as_raw_fd();
+    loop {
+        // SAFETY: The file owns fd throughout the call. Only daemon stdio
+        // is replaced. dup2(fd, fd) would leave FD_CLOEXEC set.
+        let result = unsafe {
+            if fd == target {
+                libc::fcntl(fd, libc::F_SETFD, 0)
+            } else {
+                libc::dup2(fd, target)
+            }
+        };
+        if result != -1 {
+            if fd == target {
+                let _ = file.into_raw_fd();
+            }
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err((error, file));
         }
     }
 }
 
 #[cfg(unix)]
-fn fill_closed_stdio() {
+pub(crate) fn fill_closed_stdio() -> std::io::Result<()> {
     // The CLI normally supplies null handles. Preserve any open descriptors
     // when the daemon is started directly, before opening sockets or logs.
-    for target in [libc::STDIN_FILENO, libc::STDOUT_FILENO] {
+    for target in [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO] {
         // SAFETY: F_GETFD queries the descriptor without taking ownership.
-        if unsafe { libc::fcntl(target, libc::F_GETFD) } == -1
-            && std::io::Error::last_os_error().raw_os_error() == Some(libc::EBADF)
-        {
-            if let Ok(file) = fs::OpenOptions::new()
+        if unsafe { libc::fcntl(target, libc::F_GETFD) } == -1 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EBADF) {
+                return Err(error);
+            }
+            let file = fs::OpenOptions::new()
                 .read(true)
                 .write(true)
-                .open("/dev/null")
-            {
-                redirect_fd(file, target);
-            }
+                .open("/dev/null")?;
+            redirect_fd(file, target).map_err(|(e, _)| e)?;
         }
     }
+    Ok(())
 }
 
 pub async fn run_daemon(session: &str) {
-    #[cfg(unix)]
-    fill_closed_stdio();
-
     if !is_valid_session_name(session) {
         eprintln!("{}", session_name_error(session));
         process::exit(1);
@@ -148,7 +163,7 @@ pub async fn run_daemon(session: &str) {
     if env::var("AGENT_BROWSER_DEBUG").is_ok() {
         let log_path = SessionFile::Log.path_in(&socket_dir, session);
         if let Ok(file) = fs::File::create(&log_path) {
-            redirect_fd(file, libc::STDERR_FILENO);
+            let _ = redirect_fd(file, libc::STDERR_FILENO);
             let _ = writeln!(
                 std::io::stderr(),
                 "[daemon] Debug logging started for session: {}",
@@ -161,7 +176,7 @@ pub async fn run_daemon(session: &str) {
         // providers (AgentCore, Browserbase, etc.) may write to stderr
         // during connection setup; a broken pipe would kill the daemon.
         if let Ok(devnull) = fs::File::create("/dev/null") {
-            redirect_fd(devnull, libc::STDERR_FILENO);
+            let _ = redirect_fd(devnull, libc::STDERR_FILENO);
         }
     }
 
@@ -1062,14 +1077,19 @@ mod tests {
                 // SAFETY: This subprocess runs only this test and owns its stdio.
                 assert_eq!(unsafe { libc::close(target) }, 0);
             }
-            fill_closed_stdio();
+            fill_closed_stdio().unwrap();
             // SAFETY: This subprocess owns stderr. Opening the log must obtain
             // descriptor 2, proving that 0 and 1 remained open as well.
             assert_eq!(unsafe { libc::close(libc::STDERR_FILENO) }, 0);
             let file = fs::File::create(path).unwrap();
             assert_eq!(file.as_raw_fd(), libc::STDERR_FILENO);
-            redirect_fd(file, libc::STDERR_FILENO);
-            std::io::stderr().write_all(b"ready").unwrap();
+            redirect_fd(file, libc::STDERR_FILENO).unwrap();
+            // exec must retain all three descriptors, including the aliases.
+            assert!(process::Command::new("sh")
+                .args(["-c", "true <&0 && true >&1 && printf ready >&2"])
+                .status()
+                .unwrap()
+                .success());
             return;
         }
         let log = tempfile::NamedTempFile::new().unwrap();
@@ -1083,6 +1103,117 @@ mod tests {
             .unwrap();
         assert!(status.success());
         assert_eq!(fs::read(log.path()).unwrap(), b"ready");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_redirection_returns_the_open_source() {
+        let file = tempfile::tempfile().unwrap();
+        let (error, mut file) = redirect_fd(file, -1).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EBADF));
+        file.write_all(b"still open").unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closed_stderr_does_not_replace_the_runtime_reactor() {
+        const LOG: &str = "TEST_DAEMON_RUNTIME_LOG";
+        if let Some(path) = env::var_os(LOG) {
+            // Rust may have filled fd 2 at exec. Recreate the vacancy just
+            // before daemon startup in this isolated, single-test process.
+            // SAFETY: Only the subprocess's own stderr is closed.
+            unsafe { libc::close(libc::STDERR_FILENO) };
+            let runtime = crate::build_daemon_runtime();
+            // Check fd 2 before redirecting it: never overwrite a reactor fd
+            // even if startup regresses.
+            use std::os::unix::fs::MetadataExt;
+            let mut stat = std::mem::MaybeUninit::uninit();
+            // SAFETY: fstat initializes stat on success; the descriptor is only queried.
+            let device = unsafe {
+                assert_eq!(libc::fstat(libc::STDERR_FILENO, stat.as_mut_ptr()), 0);
+                stat.assume_init().st_rdev as u64
+            };
+            assert_eq!(device, fs::metadata("/dev/null").unwrap().rdev());
+            runtime.block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                redirect_fd(fs::File::create(path).unwrap(), libc::STDERR_FILENO).unwrap();
+                let addr = listener.local_addr().unwrap();
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    tokio::try_join!(listener.accept(), tokio::net::TcpStream::connect(addr))
+                        .unwrap();
+                    assert!(tokio::process::Command::new("sh")
+                        .args(["-c", "printf ready >&2"])
+                        .status()
+                        .await
+                        .unwrap()
+                        .success());
+                })
+                .await
+                .unwrap();
+            });
+            return;
+        }
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let status = process::Command::new("sh")
+            .args(["-c", "exec \"$@\" 2>&-", "sh"])
+            .arg(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "native::daemon::tests::closed_stderr_does_not_replace_the_runtime_reactor",
+            ])
+            .env(LOG, log.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(fs::read(log.path()).unwrap(), b"ready");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sigterm_survives_concurrent_daemon_activity() {
+        // Never deliver a real shutdown signal to a shared test process.
+        const CHILD: &str = "TEST_DAEMON_SIGNAL_CHILD";
+        if env::var_os(CHILD).is_none() {
+            let status = process::Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "native::daemon::tests::sigterm_survives_concurrent_daemon_activity",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        crate::build_daemon_runtime().block_on(async {
+            let mut delivered =
+                signal::unix::signal(signal::unix::SignalKind::terminate()).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            // select! randomizes its starting branch. Make activity and a
+            // delivered SIGTERM ready together, exercising both orders.
+            for round in 0..32 {
+                let listener =
+                    tokio::net::UnixListener::bind(dir.path().join(round.to_string())).unwrap();
+                let activity = Arc::new(IdleActivity::new());
+                let mut server = std::pin::pin!(serve_connections(
+                    listener,
+                    "test",
+                    maintenance_state(),
+                    activity.clone(),
+                    0
+                ));
+                assert!(futures_util::poll!(&mut server).is_pending());
+                activity.mark();
+                // SAFETY: This test subprocess has installed its SIGTERM listener.
+                assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    delivered.recv().await.unwrap();
+                    server.await.unwrap();
+                })
+                .await
+                .expect("concurrent activity lost SIGTERM");
+            }
+        });
     }
 
     #[cfg(unix)]

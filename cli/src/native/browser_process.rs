@@ -4,7 +4,7 @@
 use std::io::Read;
 use std::net::TcpListener;
 use std::path::Path;
-use std::process::{Child, Command};
+use std::process::{Child, ChildStderr, Command, ExitStatus};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -116,10 +116,10 @@ pub(crate) fn spawn_failure(label: &str, path: &Path, error: std::io::Error) -> 
 /// output it wrote.
 pub(crate) async fn exited(
     message: String,
-    child: &mut Child,
+    child: &mut GroupChild,
     output: &ChildOutput,
 ) -> LaunchFailure {
-    kill_process_tree(child);
+    child.kill_tree();
     output.wait_for_eof().await;
     let message = format!("{message}{}", output.detail());
     if output.is_bind_conflict() {
@@ -129,16 +129,6 @@ pub(crate) async fn exited(
     }
 }
 
-/// Puts the child in its own process group so its whole tree can be stopped.
-#[cfg(unix)]
-pub(crate) fn own_process_group(command: &mut Command) {
-    use std::os::unix::process::CommandExt;
-    command.process_group(0);
-}
-
-#[cfg(not(unix))]
-pub(crate) fn own_process_group(_command: &mut Command) {}
-
 /// A spawned group leader has PGID == PID. Negating 1 would broadcast to
 /// every process we can signal rather than target a group.
 #[cfg(unix)]
@@ -146,16 +136,146 @@ pub(crate) fn process_group_id(pid: u32) -> Option<i32> {
     crate::connection::positive_pid(pid).filter(|pid| *pid > 1)
 }
 
-/// Stops the child and every process it started, so nothing keeps its pipes
-/// open, then reaps it.
-pub(crate) fn kill_process_tree(child: &mut Child) {
-    #[cfg(unix)]
-    if let Some(pgid) = process_group_id(child.id()) {
-        // SAFETY: This child was spawned with process_group(0), and -pgid < -1.
-        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+/// Observe a child exit without releasing the PID that reserves its group.
+#[cfg(unix)]
+pub(crate) fn leader_exited(id: u32) -> std::io::Result<bool> {
+    // SAFETY: siginfo_t is plain C data. P_PID selects only our child, and
+    // waitid writes the status into the supplied buffer without reaping.
+    unsafe {
+        let mut info = std::mem::zeroed();
+        loop {
+            if libc::waitid(
+                libc::P_PID,
+                id,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            ) == 0
+            {
+                // Darwin can report CLD_STOPPED even with only WEXITED.
+                return Ok(info.si_pid() != 0
+                    && matches!(
+                        info.si_code,
+                        libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED
+                    ));
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
     }
-    let _ = child.kill();
-    let _ = child.wait();
+}
+
+#[cfg(target_os = "macos")]
+fn only_zombie_leader(pgid: i32) -> bool {
+    // Darwin returns EPERM for a group containing only an unreaped zombie.
+    // Two slots suffice to distinguish that case from a surviving helper.
+    if !matches!(leader_exited(pgid as u32), Ok(true)) {
+        return false;
+    }
+    let mut members = [0i32; 2];
+    // SAFETY: The size is in bytes and the buffer holds two pid_t values.
+    let count = unsafe {
+        libc::proc_listpgrppids(
+            pgid,
+            members.as_mut_ptr().cast(),
+            std::mem::size_of_val(&members) as i32,
+        )
+    };
+    count == 1 && members[0] == pgid
+}
+
+#[cfg(unix)]
+pub(crate) fn signal_group(pgid: i32) -> std::io::Result<()> {
+    // SAFETY: Callers own the unreaped group leader, and -pgid is less than -1.
+    if unsafe { libc::kill(-pgid, libc::SIGKILL) } == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    if error.raw_os_error() == Some(libc::EPERM) && only_zombie_leader(pgid) {
+        return Ok(());
+    }
+    Err(error)
+}
+
+/// Keep the raw child private: every path that reaps it must also retire
+/// permission to signal the group, even during startup or cancellation.
+pub(crate) struct GroupChild {
+    child: Child,
+    pub(crate) stderr: Option<ChildStderr>,
+    #[cfg(unix)]
+    pgid: Option<i32>,
+}
+
+impl GroupChild {
+    pub(crate) fn spawn(command: &mut Command) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // Command::spawn propagates a failed setpgid to the parent.
+            command.process_group(0);
+        }
+        let mut child = command.spawn()?;
+        Ok(Self {
+            #[cfg(unix)]
+            pgid: process_group_id(child.id()),
+            stderr: child.stderr.take(),
+            child,
+        })
+    }
+
+    pub(crate) fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            match leader_exited(self.id()) {
+                Ok(false) => return Ok(None),
+                Ok(true) => signal_group(pgid)?,
+                Err(error) => {
+                    if error.raw_os_error() == Some(libc::ECHILD) {
+                        self.pgid = None;
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        self.try_reap()
+    }
+
+    /// Appium only observes the server. Its existing sessions can outlive
+    /// that server. Reaping still retires permission to signal the old group.
+    pub(crate) fn try_reap(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        let status = self.child.try_wait();
+        #[cfg(unix)]
+        if matches!(status, Ok(Some(_)))
+            || matches!(&status, Err(error) if error.raw_os_error() == Some(libc::ECHILD))
+        {
+            self.pgid = None;
+        }
+        status
+    }
+
+    pub(crate) fn kill_tree(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.take() {
+            let _ = signal_group(pgid);
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for GroupChild {
+    fn drop(&mut self) {
+        self.kill_tree();
+    }
 }
 
 /// The last bytes a child wrote to each pipe, bounded so a chatty browser cannot
@@ -169,12 +289,12 @@ pub(crate) struct ChildOutput {
 
 impl ChildOutput {
     /// Starts reading both pipes of `child`, so a full pipe cannot block it.
-    pub(crate) fn capture(child: &mut Child) -> Self {
+    pub(crate) fn capture(child: &mut GroupChild) -> Self {
         let stdout = Bytes::default();
         let stderr = Bytes::default();
         let readers = Arc::new(AtomicUsize::new(0));
         let mut expected_readers = 0;
-        if let Some(pipe) = child.stdout.take() {
+        if let Some(pipe) = child.child.stdout.take() {
             spawn_reader(pipe, stdout.clone(), readers.clone());
             expected_readers += 1;
         }
@@ -409,6 +529,37 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn polling_an_exited_leader_stops_helpers_before_retiring_the_group() {
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+
+        let mut leader = GroupChild::spawn(Command::new("cat").stdin(Stdio::piped())).unwrap();
+        let pgid = leader.pgid.unwrap();
+        let mut helper = Command::new("sleep")
+            .arg("30")
+            .process_group(pgid)
+            .spawn()
+            .unwrap();
+        drop(leader.child.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !leader_exited(leader.id()).unwrap() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        #[cfg(target_os = "macos")]
+        assert!(
+            !only_zombie_leader(pgid),
+            "a helper still belongs to the group"
+        );
+        assert!(helper.try_wait().unwrap().is_none());
+        assert!(leader.try_wait().unwrap().unwrap().success());
+        assert!(leader.pgid.is_none());
+        assert_eq!(helper.wait().unwrap().signal(), Some(libc::SIGKILL));
+        leader.kill_tree();
+        assert!(leader.try_wait().unwrap().unwrap().success());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn group_ids_cannot_form_broadcast_targets() {
         for pid in [0, 1, i32::MAX as u32 + 1, u32::MAX] {
             assert_eq!(process_group_id(pid), None);
@@ -418,7 +569,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    async fn wait_for_exit(child: &mut Child) {
+    async fn wait_for_exit(child: &mut GroupChild) {
         while child.try_wait().unwrap().is_none() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -513,13 +664,14 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_child_with_no_output_is_a_fatal_exit() {
-        let mut child = Command::new("/bin/sh")
-            .args(["-c", "exit 1"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = GroupChild::spawn(
+            Command::new("/bin/sh")
+                .args(["-c", "exit 1"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
+        .unwrap();
         let output = ChildOutput::capture(&mut child);
 
         let failure = exited(
@@ -539,13 +691,14 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_child_that_lost_its_port_is_a_conflict() {
-        let mut child = Command::new("/bin/sh")
-            .args(["-c", "echo 'Address already in use' >&2; exit 1"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = GroupChild::spawn(
+            Command::new("/bin/sh")
+                .args(["-c", "echo 'Address already in use' >&2; exit 1"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
+        .unwrap();
         let output = ChildOutput::capture(&mut child);
         wait_for_exit(&mut child).await;
 
@@ -559,18 +712,19 @@ mod tests {
     #[tokio::test]
     async fn captured_output_keeps_only_the_last_bytes() {
         let oversized = "x".repeat(OUTPUT_BYTES * 2);
-        let mut child = Command::new("/bin/sh")
-            .args([
-                "-c",
-                &format!("printf '{}'; printf 'tail-marker'", oversized),
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = GroupChild::spawn(
+            Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    &format!("printf '{}'; printf 'tail-marker'", oversized),
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
+        .unwrap();
         let output = ChildOutput::capture(&mut child);
-        let _ = child.wait();
+        wait_for_exit(&mut child).await;
         output.wait_for_eof().await;
 
         let text = output.text();

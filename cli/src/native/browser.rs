@@ -6616,10 +6616,10 @@ mod tests {
     #[cfg(unix)]
     fn obscura_initialization_process(url: &str) -> (tempfile::TempDir, BrowserProcess) {
         let dir = tempfile::tempdir().unwrap();
-        let child = std::process::Command::new("/bin/sleep")
-            .arg("60")
-            .spawn()
-            .unwrap();
+        let child = crate::native::browser_process::GroupChild::spawn(
+            std::process::Command::new("/bin/sleep").arg("60"),
+        )
+        .unwrap();
         std::fs::write(dir.path().join("pid"), child.id().to_string()).unwrap();
         (
             dir,

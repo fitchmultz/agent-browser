@@ -1,9 +1,9 @@
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use super::discovery::wait_for_cdp;
-use crate::native::browser_process::{self, ChildOutput, LaunchFailure};
+use crate::native::browser_process::{self, ChildOutput, GroupChild as Child, LaunchFailure};
 
 const LIGHTPANDA_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const LIGHTPANDA_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -21,13 +21,7 @@ impl LightpandaProcess {
     }
 
     pub fn kill(&mut self) {
-        browser_process::kill_process_tree(&mut self.child);
-    }
-}
-
-impl Drop for LightpandaProcess {
-    fn drop(&mut self) {
-        self.kill();
+        self.child.kill_tree();
     }
 }
 
@@ -128,9 +122,7 @@ async fn launch_on_port(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    browser_process::own_process_group(&mut command);
-    let mut child = command
-        .spawn()
+    let mut child = Child::spawn(&mut command)
         .map_err(|error| browser_process::spawn_failure("Lightpanda", binary_path, error))?;
 
     let output = ChildOutput::capture(&mut child);
@@ -168,13 +160,14 @@ mod tests {
 
     #[cfg(unix)]
     fn stub_child(script: &str) -> Child {
-        Command::new("/bin/sh")
-            .args(["-c", script])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap()
+        Child::spawn(
+            Command::new("/bin/sh")
+                .args(["-c", script])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
+        .unwrap()
     }
 
     #[cfg(unix)]

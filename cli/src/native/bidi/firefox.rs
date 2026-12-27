@@ -7,12 +7,12 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+#[cfg(not(windows))]
+pub(crate) use crate::native::browser_process::GroupChild as Child;
 use crate::native::cdp::chrome::LaunchOptions;
 #[cfg(windows)]
 pub(crate) use crate::native::cdp::windows_process::Child;
 use crate::session_settings::Connection;
-#[cfg(not(windows))]
-pub(crate) use std::process::Child;
 
 const DOWNLOAD_LINK: &str = "https://www.mozilla.org/firefox/new/";
 const MIN_MAJOR: u32 = 150;
@@ -526,7 +526,7 @@ impl FirefoxProcess {
 
     /// Returns true if the process has exited.
     pub fn has_exited(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(Some(_)) | Err(_))
+        matches!(self.child.try_wait(), Ok(Some(_)))
     }
 
     /// Kills the process tree.
@@ -560,7 +560,7 @@ pub(crate) fn remove_private_dir(dir: &Path) {
 /// Kills a Firefox process tree and reaps it.
 pub(crate) fn kill_tree(child: &mut Child) {
     #[cfg(unix)]
-    crate::native::browser_process::kill_process_tree(child);
+    child.kill_tree();
     #[cfg(not(unix))]
     {
         let _ = child.kill();
@@ -584,19 +584,12 @@ pub(crate) fn spawn(path: &Path, args: &[String], headless: bool) -> Result<Chil
 
 #[cfg(not(windows))]
 pub(crate) fn spawn(path: &Path, args: &[String], _headless: bool) -> Result<Child, String> {
-    use std::os::unix::process::CommandExt;
     let mut cmd = std::process::Command::new(path);
     cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setpgid(0, 0);
-            Ok(())
-        });
-    }
-    cmd.spawn().map_err(|e| spawn_error(path, e))
+    Child::spawn(&mut cmd).map_err(|e| spawn_error(path, e))
 }
 
 #[cfg(test)]

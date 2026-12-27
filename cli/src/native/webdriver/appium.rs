@@ -1,9 +1,9 @@
 use serde_json::{json, Value};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use super::backend::whole;
-use crate::native::browser_process::{self, ChildOutput};
+use crate::native::browser_process::{ChildOutput, GroupChild as Child};
 use crate::native::connect::Endpoint;
 use crate::native::webdriver::client::WebDriverClient;
 use crate::tls::TrustOptions;
@@ -17,10 +17,6 @@ pub struct AppiumManager {
     appium_process: Option<Child>,
     /// The server's pipes, read so a chatty server cannot block on a full pipe.
     output: Option<ChildOutput>,
-    /// Whether `has_exited` already collected the server's exit status. An
-    /// unreaped child still holds its pid, so only then is the pid, and the
-    /// process group id that follows it, still ours to signal.
-    server_reaped: bool,
     pub device_udid: Option<String>,
 }
 
@@ -42,7 +38,6 @@ impl AppiumManager {
                 Self {
                     appium_process: None,
                     output: None,
-                    server_reaped: false,
                     device_udid: device_udid.map(String::from),
                 },
                 endpoint,
@@ -53,7 +48,6 @@ impl AppiumManager {
         let mut manager = Self {
             appium_process: Some(child),
             output: Some(output),
-            server_reaped: false,
             device_udid: device_udid.map(String::from),
         };
         if let Err(error) = WebDriverClient::wait_until_ready(&endpoint, startup_timeout).await {
@@ -152,13 +146,7 @@ impl AppiumManager {
     /// another process by now, so signalling its old process group could kill
     /// something unrelated.
     fn kill_process(&mut self) {
-        if let Some(mut child) = self.appium_process.take() {
-            if self.server_reaped {
-                let _ = child.wait();
-                return;
-            }
-            browser_process::kill_process_tree(&mut child);
-        }
+        drop(self.appium_process.take());
     }
 
     #[cfg(test)]
@@ -175,25 +163,9 @@ impl AppiumManager {
     /// Collecting the exit status reaps the child, so teardown stops signalling
     /// its process group from then on.
     pub fn has_exited(&mut self) -> bool {
-        if self.server_reaped {
-            return true;
-        }
-        match self.appium_process.as_mut() {
-            Some(child) => match child.try_wait() {
-                Ok(Some(_)) => {
-                    self.server_reaped = true;
-                    true
-                }
-                Ok(None) | Err(_) => false,
-            },
-            None => false,
-        }
-    }
-}
-
-impl Drop for AppiumManager {
-    fn drop(&mut self) {
-        self.kill_process();
+        self.appium_process
+            .as_mut()
+            .is_some_and(|child| matches!(child.try_reap(), Ok(Some(_))))
     }
 }
 
@@ -212,8 +184,7 @@ fn appium_command(program: &str, args: &[&str]) -> Command {
 /// pipes, so the server never blocks on a full pipe and its whole tree can be
 /// stopped later.
 fn spawn_server(command: &mut Command) -> std::io::Result<(Child, ChildOutput)> {
-    browser_process::own_process_group(command);
-    let mut child = command.spawn()?;
+    let mut child = Child::spawn(command)?;
     let output = ChildOutput::capture(&mut child);
     Ok((child, output))
 }
@@ -280,7 +251,6 @@ mod tests {
         AppiumManager {
             appium_process: Some(child),
             output: Some(output),
-            server_reaped: false,
             device_udid: None,
         }
     }
