@@ -265,13 +265,11 @@ fn check_agent_browser_process(pid: u32) -> std::io::Result<bool> {
         let _ = pid;
         path = None;
     }
+    let path = path.ok_or(std::io::ErrorKind::Unsupported)?;
     Ok(path
-        .and_then(|p| {
-            p.rsplit(['/', '\\'])
-                .next()
-                .map(|n| n.to_ascii_lowercase().starts_with("agent-browser"))
-        })
-        .unwrap_or(false))
+        .rsplit(['/', '\\'])
+        .next()
+        .is_some_and(|n| n.to_ascii_lowercase().starts_with("agent-browser")))
 }
 
 /// A currently-running daemon session discovered by [`walk_daemons`].
@@ -343,14 +341,49 @@ pub fn walk_daemons() -> DaemonInventory {
     walk_daemons_with(check_agent_browser_process)
 }
 
+/// A full listen backlog, inaccessible socket, or other inconclusive probe
+/// is not evidence that a session can be unlinked. Never block list on it.
+#[cfg(unix)]
+fn session_endpoint_stale(session: &str) -> bool {
+    let path = get_socket_path(session);
+    // The daemon publishes its PID before renaming the bound socket. Probe
+    // the pending path first so a concurrent rename can't hide both paths.
+    socket_stale(crate::native::daemon::pending_socket_path(&path)) && socket_stale(path)
+}
+
+#[cfg(unix)]
+fn socket_stale(path: PathBuf) -> bool {
+    if matches!(path.try_exists(), Ok(false)) {
+        return true;
+    }
+    let probe = socket2::SockAddr::unix(path).and_then(|address| {
+        let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+        socket.set_nonblocking(true)?;
+        socket.connect(&address)
+    });
+    probe.is_err_and(|error| {
+        matches!(
+            error.raw_os_error(),
+            Some(libc::ENOENT | libc::ECONNREFUSED | libc::ENOTSOCK)
+        )
+    })
+}
+
+#[cfg(windows)]
+fn session_endpoint_stale(session: &str) -> bool {
+    resolve_port(session).is_none_or(loopback_endpoint_stale)
+}
+
+fn loopback_endpoint_stale(port: u16) -> bool {
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&address, Duration::from_millis(50))
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionRefused)
+}
+
 fn walk_daemons_with(check_image: impl Fn(u32) -> std::io::Result<bool>) -> DaemonInventory {
-    // An inaccessible executable is not proof of PID reuse. Preserve live
-    // daemons across UIDs without authorizing signals to unverified images.
-    let daemon_alive = |pid| {
-        is_pid_alive(pid)
-            && check_image(pid)
-                .unwrap_or_else(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
-    };
+    // current_exe() can launch a renamed CLI. Only a known name mismatch
+    // warrants probing its endpoint; unknown images never authorize signals.
+    let other_image = |pid| matches!(check_image(pid), Ok(false));
     let socket_dir = get_socket_dir();
     let mut inventory = DaemonInventory::default();
 
@@ -365,7 +398,10 @@ fn walk_daemons_with(check_image: impl Fn(u32) -> std::io::Result<bool>) -> Daem
         if name == "dashboard.pid" {
             if let Ok(s) = fs::read_to_string(entry.path()) {
                 if let Ok(pid) = s.trim().parse::<u32>() {
-                    let alive = daemon_alive(pid);
+                    let alive = is_pid_alive(pid)
+                        && !(other_image(pid)
+                            && crate::read_dashboard_config()
+                                .is_some_and(|config| loopback_endpoint_stale(config.port)));
                     inventory.dashboard = Some(DashboardInfo { pid, alive });
                     if !alive {
                         let _ = fs::remove_file(entry.path());
@@ -391,6 +427,9 @@ fn walk_daemons_with(check_image: impl Fn(u32) -> std::io::Result<bool>) -> Daem
         {
             Some(p) => p,
             None => {
+                if !session_endpoint_stale(&session_name) {
+                    continue;
+                }
                 cleanup_stale_files(&session_name);
                 inventory.cleaned.push(CleanedSession {
                     name: session_name,
@@ -400,7 +439,7 @@ fn walk_daemons_with(check_image: impl Fn(u32) -> std::io::Result<bool>) -> Daem
             }
         };
 
-        if !daemon_alive(pid) {
+        if !is_pid_alive(pid) || (other_image(pid) && session_endpoint_stale(&session_name)) {
             cleanup_stale_files(&session_name);
             inventory.cleaned.push(CleanedSession {
                 name: session_name,
@@ -427,7 +466,7 @@ fn walk_daemons_with(check_image: impl Fn(u32) -> std::io::Result<bool>) -> Daem
                     continue;
                 }
                 let pid_path = SessionFile::Pid.path_in(&socket_dir, session_name);
-                if !pid_path.exists() {
+                if !pid_path.exists() && session_endpoint_stale(session_name) {
                     cleanup_stale_files(session_name);
                     inventory.cleaned.push(CleanedSession {
                         name: session_name.to_string(),
@@ -2312,6 +2351,53 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn walk_daemons_keeps_a_renamed_listener_and_cleans_stale_endpoints() {
+        use std::os::unix::net::UnixListener;
+        let guard = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR", "AGENT_BROWSER_NAMESPACE"]);
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        guard.remove("AGENT_BROWSER_NAMESPACE");
+
+        // The test executable itself has a noncanonical basename.
+        let pid = std::process::id();
+        assert!(!is_agent_browser_process(pid));
+        for session in ["renamed", "refused", "missing"] {
+            fs::write(get_pid_path(session), pid.to_string()).unwrap();
+        }
+        fs::write(get_version_path("renamed"), "1.2.3").unwrap();
+        let _listener = UnixListener::bind(get_socket_path("renamed")).unwrap();
+        let _orphan = UnixListener::bind(get_socket_path("orphan")).unwrap();
+        let _starting = UnixListener::bind(get_socket_path("starting")).unwrap();
+        fs::write(get_pid_path("starting"), "").unwrap();
+        let publishing = get_socket_path("publishing");
+        let _pending =
+            UnixListener::bind(crate::native::daemon::pending_socket_path(&publishing)).unwrap();
+        fs::write(get_pid_path("publishing"), pid.to_string()).unwrap();
+        drop(UnixListener::bind(get_socket_path("refused")).unwrap());
+        fs::write(get_pid_path("gone"), u32::MAX.to_string()).unwrap();
+
+        let inventory = walk_daemons();
+        assert_eq!(inventory.sessions.len(), 2);
+        let renamed = inventory
+            .sessions
+            .iter()
+            .find(|s| s.name == "renamed")
+            .unwrap();
+        assert_eq!(renamed.version.as_deref(), Some("1.2.3"));
+        assert!(get_pid_path("publishing").exists());
+        assert!(get_pid_path("renamed").exists());
+        assert!(daemon_ready("renamed"));
+        assert!(daemon_ready("orphan"));
+        assert!(daemon_ready("starting"));
+        assert_eq!(inventory.cleaned.len(), 3);
+        for session in ["refused", "missing", "gone"] {
+            assert!(!get_pid_path(session).exists());
+            assert!(!get_socket_path(session).exists());
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn walk_daemons_preserves_live_processes_with_private_images() {
         let guard = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR", "AGENT_BROWSER_NAMESPACE"]);
         let dir = tempfile::tempdir().unwrap();
@@ -2327,7 +2413,7 @@ mod tests {
         for file in files {
             fs::write(dir.path().join(file), std::process::id().to_string()).unwrap();
         }
-        for code in [libc::EACCES, libc::EPERM] {
+        for code in [libc::EACCES, libc::EPERM, libc::ENOTSUP] {
             let inventory = walk_daemons_with(|_| Err(std::io::Error::from_raw_os_error(code)));
             assert!(inventory.cleaned.is_empty());
             assert_eq!(inventory.sessions.len(), 1);
@@ -2336,8 +2422,23 @@ mod tests {
                 assert!(dir.path().join(file).exists(), "{file}");
             }
         }
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        fs::write(
+            dir.path().join("dashboard.config"),
+            json!({
+                "port": listener.local_addr().unwrap().port(),
+                "allowed_origins": []
+            })
+            .to_string(),
+        )
+        .unwrap();
         let inventory = walk_daemons_with(|_| Ok(false));
-        assert_eq!(inventory.cleaned.len(), 2);
+        assert!(inventory.dashboard.unwrap().alive);
+        assert_eq!(inventory.cleaned.len(), 1);
+        drop(listener);
+        let inventory = walk_daemons_with(|_| Ok(false));
+        assert!(!inventory.dashboard.unwrap().alive);
+        assert_eq!(inventory.cleaned.len(), 1);
         for file in files {
             assert!(!dir.path().join(file).exists(), "{file}");
         }
