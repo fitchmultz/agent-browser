@@ -371,7 +371,8 @@ fn socket_stale(path: PathBuf) -> bool {
 
 #[cfg(windows)]
 fn session_endpoint_stale(session: &str) -> bool {
-    resolve_port(session).is_none_or(loopback_endpoint_stale)
+    // The daemon writes its PID before publishing the port.
+    resolve_port(session).is_some_and(loopback_endpoint_stale)
 }
 
 fn loopback_endpoint_stale(port: u16) -> bool {
