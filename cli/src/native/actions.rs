@@ -2350,21 +2350,13 @@ impl DaemonState {
         }
     }
 
-    /// Failed BiDi operations that can be retried without waiting for another event.
-    pub(super) fn bidi_maintenance_pending(&self) -> bool {
-        self.bidi.as_ref().is_some_and(|ff| {
-            bidi::network::collector_pending(self, ff)
-                || self
-                    .pending_pointer_release
-                    .as_ref()
-                    .is_some_and(|release| {
-                        bidi::interact::pending_release_ready(
-                            ff,
-                            self.pending_dialog.as_ref(),
-                            release,
-                        )
-                    })
-        })
+    pub(super) fn bidi_release_pending(&self) -> bool {
+        self.bidi
+            .as_ref()
+            .zip(self.pending_pointer_release.as_ref())
+            .is_some_and(|(ff, release)| {
+                bidi::interact::pending_release_ready(ff, self.pending_dialog.as_ref(), release)
+            })
     }
 
     /// Records a HAR entry while enforcing `HAR_MAX_ENTRIES`, URL/header size caps, and the
