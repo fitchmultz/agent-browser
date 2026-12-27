@@ -1012,7 +1012,6 @@ struct FetchedFrame {
     effective_session_id: String,
     tree_nodes: Vec<TreeNode>,
     effective_roots: Vec<usize>,
-    cursor_elements: HashMap<i64, CursorElementInfo>,
     iframe_metadata: Vec<(usize, IframeMetadata)>,
 }
 
@@ -1252,7 +1251,6 @@ async fn fetch_frame_snapshot(
         effective_session_id: effective_session_id.to_string(),
         tree_nodes,
         effective_roots,
-        cursor_elements,
         iframe_metadata,
     })
 }
@@ -1281,7 +1279,6 @@ async fn apply_fetched_frame(
 
     assign_refs(
         &mut frame.tree_nodes,
-        &frame.cursor_elements,
         &HashMap::new(),
         ref_map,
         session_id,
@@ -1482,10 +1479,9 @@ fn mark_ref_eligible(
     }
 }
 
-/// Allocates or reuses refs for interactive and named content nodes and records them in `ref_map`.
+/// Allocates or reuses refs for nodes previously marked eligible by [`mark_ref_eligible`] and records them in `ref_map`.
 fn assign_refs(
     tree_nodes: &mut [TreeNode],
-    cursor_elements: &HashMap<i64, CursorElementInfo>,
     node_contexts: &HashMap<i64, String>,
     ref_map: &mut RefMap,
     session_id: &str,
@@ -1511,7 +1507,7 @@ fn assign_refs(
             .entry(context)
             .or_insert_with(RoleNameTracker::new)
             .track(role, &node.name, idx);
-        if should_assign_ref(node, cursor_elements) {
+        if node.has_ref {
             nodes_with_refs.push((idx, nth));
         }
     }
@@ -1574,17 +1570,7 @@ fn assign_refs(
             ref_map.bind_recorded_document(&ref_id, session_id, frame_id);
         }
 
-        tree_nodes[*idx].has_ref = true;
         tree_nodes[*idx].ref_id = Some(ref_id);
-    }
-
-    // Populate cursor_info for ref-bearing nodes
-    for (idx, _) in &nodes_with_refs {
-        if let Some(bid) = tree_nodes[*idx].backend_node_id {
-            if let Some(cursor_info) = cursor_elements.get(&bid) {
-                tree_nodes[*idx].cursor_info = Some((*cursor_info).clone());
-            }
-        }
     }
 
     ref_map.set_next_ref_num(next_ref);
@@ -1643,9 +1629,9 @@ pub async fn snapshot_from_ax_nodes_scoped<F: std::future::Future<Output = Vec<(
         build_tree_with_index(nodes, protected.as_ref(), &id_to_idx);
     let roots = scope_indices.unwrap_or(default_roots);
     promote_hidden_inputs(&mut tree_nodes, cursor_elements);
+    mark_ref_eligible(&mut tree_nodes, cursor_elements);
     assign_refs(
         &mut tree_nodes,
-        cursor_elements,
         refs.node_contexts,
         ref_map,
         refs.session_id,
