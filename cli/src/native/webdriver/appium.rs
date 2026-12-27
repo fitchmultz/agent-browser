@@ -372,6 +372,41 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
+    async fn dead_webdriver_client_stops_waiting_for_appium_helpers() {
+        use crate::native::browser_process::leader_exited;
+        use crate::native::webdriver::backend::{OwnedDriver, WebDriverSession};
+
+        let (child, mut helper) = Child::exited_with_zombie();
+        let id = child.id();
+        let manager = AppiumManager {
+            appium_process: Some(child),
+            output: None,
+            device_udid: None,
+        };
+        let mut session = WebDriverSession::with_driver(
+            WebDriverClient::new_stub(),
+            Some(OwnedDriver::Appium(manager)),
+        );
+        assert_eq!(session.process_state(), ProcessState::Draining);
+        session.client.mark_dead();
+        let state = session.process_state();
+        let (_, driver) = session.close_with_driver().await;
+        let mut driver = driver.unwrap();
+        let result = driver.kill_process();
+        let reserved = leader_exited(id);
+        helper.wait().unwrap();
+        assert_eq!(state, ProcessState::Exited);
+        assert!(result.unwrap_err().contains("browser process group"));
+        assert!(reserved.unwrap());
+        driver.kill_process().unwrap();
+        assert_eq!(
+            leader_exited(id).unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
     async fn appium_failed_cleanup_includes_server_output() {
         let (mut child, mut helper) = Child::exited_with_zombie();
         let output = ChildOutput::capture(&mut child);

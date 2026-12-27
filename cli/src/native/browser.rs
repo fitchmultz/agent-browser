@@ -1071,7 +1071,7 @@ impl BrowserManager {
         options: LaunchOptions,
         engine: Option<&str>,
         background: bool,
-        defer_teardown: impl FnOnce(BrowserProcess),
+        mut defer_teardown: impl FnMut(BrowserProcess),
     ) -> Result<Self, String> {
         let engine = engine.unwrap_or("chrome");
         let deadline = Instant::now() + CHROME_STARTUP_BUDGET;
@@ -1155,16 +1155,14 @@ impl BrowserManager {
         };
 
         let manager = if engine == "lightpanda" {
-            initialize_lightpanda_manager(ws_url, process, background).await?
+            initialize_lightpanda_manager(ws_url, process, background, &mut defer_teardown).await?
         } else if engine == "obscura" {
-            initialize_obscura_manager(ws_url, process, background).await?
+            initialize_obscura_manager(ws_url, process, background, &mut defer_teardown).await?
         } else {
             let client = match within_launch_deadline(deadline, CdpClient::connect(&ws_url)).await {
                 Ok(client) => Arc::new(client),
                 Err(error) => {
-                    let (leftover, cleanup) =
-                        kill_shared_process(process, BrowserProcess::kill_and_wait).await;
-                    return Err(Self::launch_error(error, cleanup, leftover, defer_teardown));
+                    return Err(Self::failed_connection(process, error, defer_teardown).await);
                 }
             };
             let mut manager = Self {
@@ -2507,6 +2505,16 @@ impl BrowserManager {
 
     pub async fn close(&mut self) -> Result<(), String> {
         self.close_with_timeout(None).await
+    }
+
+    /// The engine never acquired a manager, so stop the process directly.
+    async fn failed_connection(
+        process: BrowserProcess,
+        error: String,
+        defer_teardown: impl FnOnce(BrowserProcess),
+    ) -> String {
+        let (leftover, cleanup) = kill_shared_process(process, BrowserProcess::kill_and_wait).await;
+        Self::launch_error(error, cleanup, leftover, defer_teardown)
     }
 
     async fn failed_initialization(
@@ -4206,11 +4214,10 @@ async fn initialize_lightpanda_manager(
     ws_url: String,
     process: BrowserProcess,
     background: bool,
+    defer_teardown: impl FnOnce(BrowserProcess),
 ) -> Result<BrowserManager, String> {
     let deadline = Instant::now() + LIGHTPANDA_TARGET_INIT_TIMEOUT;
-    let mut process = Some(process);
-
-    loop {
+    let error = loop {
         let client = match connect_cdp_with_retry(
             &ws_url,
             LIGHTPANDA_CDP_CONNECT_TIMEOUT,
@@ -4221,7 +4228,7 @@ async fn initialize_lightpanda_manager(
             Ok(client) => client,
             Err(err) => {
                 if Instant::now() >= deadline {
-                    return Err(lightpanda_target_init_timeout(Some(&err)));
+                    break lightpanda_target_init_timeout(Some(&err));
                 }
                 tokio::time::sleep(LIGHTPANDA_CDP_CONNECT_POLL_INTERVAL).await;
                 continue;
@@ -4252,7 +4259,7 @@ async fn initialize_lightpanda_manager(
 
         match discover_and_attach_lightpanda_targets(&mut manager, deadline).await {
             Ok(()) => {
-                manager.browser_process = process.take();
+                manager.browser_process = Some(process);
                 return Ok(manager);
             }
             Err(err) => {
@@ -4260,12 +4267,13 @@ async fn initialize_lightpanda_manager(
                     .close_with_timeout(Some(FAILED_INITIALIZATION_CLOSE_TIMEOUT))
                     .await;
                 if Instant::now() >= deadline {
-                    return Err(lightpanda_target_init_timeout(Some(&err)));
+                    break lightpanda_target_init_timeout(Some(&err));
                 }
                 tokio::time::sleep(LIGHTPANDA_CDP_CONNECT_POLL_INTERVAL).await;
             }
         }
-    }
+    };
+    Err(BrowserManager::failed_connection(process, error, defer_teardown).await)
 }
 
 async fn discover_and_attach_lightpanda_targets(
@@ -4334,11 +4342,10 @@ async fn initialize_obscura_manager(
     ws_url: String,
     process: BrowserProcess,
     background: bool,
+    defer_teardown: impl FnOnce(BrowserProcess),
 ) -> Result<BrowserManager, String> {
     let deadline = Instant::now() + OBSCURA_TARGET_INIT_TIMEOUT;
-    let mut process = Some(process);
-
-    loop {
+    let error = loop {
         let client = match run_with_obscura_deadline(
             deadline,
             connect_cdp_with_retry(
@@ -4353,7 +4360,7 @@ async fn initialize_obscura_manager(
             Ok(client) => client,
             Err(err) => {
                 if Instant::now() >= deadline {
-                    return Err(obscura_target_init_timeout(Some(&err)));
+                    break obscura_target_init_timeout(Some(&err));
                 }
                 tokio::time::sleep(OBSCURA_CDP_CONNECT_POLL_INTERVAL).await;
                 continue;
@@ -4390,7 +4397,7 @@ async fn initialize_obscura_manager(
         .await
         {
             Ok(()) => {
-                manager.browser_process = process.take();
+                manager.browser_process = Some(process);
                 return Ok(manager);
             }
             Err(err) => {
@@ -4398,12 +4405,13 @@ async fn initialize_obscura_manager(
                     .close_with_timeout(Some(FAILED_INITIALIZATION_CLOSE_TIMEOUT))
                     .await;
                 if Instant::now() >= deadline {
-                    return Err(obscura_target_init_timeout(Some(&err)));
+                    break obscura_target_init_timeout(Some(&err));
                 }
                 tokio::time::sleep(OBSCURA_CDP_CONNECT_POLL_INTERVAL).await;
             }
         }
-    }
+    };
+    Err(BrowserManager::failed_connection(process, error, defer_teardown).await)
 }
 
 /// Bounds Obscura connection and target setup; failed managers still need explicit cleanup.
@@ -6646,7 +6654,7 @@ mod tests {
         .unwrap();
         let mut manager = tokio::time::timeout(
             Duration::from_secs(4),
-            initialize_lightpanda_manager(url, BrowserProcess::Chrome(process), false),
+            initialize_lightpanda_manager(url, BrowserProcess::Chrome(process), false, drop),
         )
         .await
         .expect("Lightpanda should release the failed connection and retry")
@@ -6657,6 +6665,39 @@ mod tests {
         assert!(!observed[0].iter().any(|method| method == "Browser.close"));
         assert!(observed[1].iter().any(|method| method == "Browser.close"));
         assert_initialization_process_reaped(dir.path());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn failed_engine_initialization_keeps_the_group_for_maintenance() {
+        use crate::native::browser_process::{leader_exited, GroupChild};
+
+        async fn check(engine: &str) {
+            let (child, mut helper) = GroupChild::exited_with_zombie();
+            let id = child.id();
+            let url = "ws://127.0.0.1:0".to_string();
+            let mut pending = None;
+            let defer = |process| pending = Some(process);
+            let result = if engine == "lightpanda" {
+                let process =
+                    BrowserProcess::Lightpanda(LightpandaProcess::for_test(child, url.clone()));
+                initialize_lightpanda_manager(url, process, false, defer).await
+            } else {
+                let process = BrowserProcess::Obscura(ObscuraProcess::for_test(child, url.clone()));
+                initialize_obscura_manager(url, process, false, defer).await
+            };
+            let reserved = leader_exited(id);
+            helper.wait().unwrap();
+            let error = result.err().expect("failed connection must fail launch");
+            assert!(reserved.unwrap(), "{engine} lost its group");
+            assert!(error.contains("browser process group"), "{error}");
+            pending.unwrap().kill_and_wait().unwrap();
+            assert_eq!(
+                leader_exited(id).unwrap_err().raw_os_error(),
+                Some(libc::ECHILD)
+            );
+        }
+        tokio::join!(check("lightpanda"), check("obscura"));
     }
 
     #[cfg(unix)]
@@ -6689,7 +6730,7 @@ mod tests {
             let (dir, process) = obscura_initialization_process(&url);
             let mut manager = tokio::time::timeout(
                 Duration::from_secs(4),
-                initialize_obscura_manager(url, process, false),
+                initialize_obscura_manager(url, process, false, drop),
             )
             .await
             .expect("Obscura should disconnect before retrying")
@@ -6720,7 +6761,7 @@ mod tests {
         let started = Instant::now();
         let error = tokio::time::timeout(
             OBSCURA_TARGET_INIT_TIMEOUT + Duration::from_secs(2),
-            initialize_obscura_manager(url, process, false),
+            initialize_obscura_manager(url, process, false, drop),
         )
         .await
         .expect("Obscura handshake must obey its startup deadline")
@@ -6765,7 +6806,7 @@ mod tests {
         let (dir, process) = obscura_initialization_process(&url);
         let error = tokio::time::timeout(
             OBSCURA_TARGET_INIT_TIMEOUT + Duration::from_secs(2),
-            initialize_obscura_manager(url, process, false),
+            initialize_obscura_manager(url, process, false, drop),
         )
         .await
         .expect("Obscura target setup must obey its startup deadline")

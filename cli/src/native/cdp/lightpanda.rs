@@ -16,6 +16,16 @@ pub struct LightpandaProcess {
 }
 
 impl LightpandaProcess {
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn for_test(mut child: Child, ws_url: String) -> Self {
+        let output = ChildOutput::capture(&mut child);
+        Self {
+            child,
+            ws_url,
+            output,
+        }
+    }
+
     pub(crate) fn process_state(&mut self) -> browser_process::ProcessState {
         browser_process::ProcessState::from_wait(self.child.try_wait())
     }

@@ -468,15 +468,14 @@ impl WebDriverSession {
     }
 
     pub(crate) fn process_state(&mut self) -> ProcessState {
-        let state = self
-            .owned_driver
-            .as_mut()
-            .map_or(ProcessState::Running, OwnedDriver::process_state);
-        if state == ProcessState::Running && self.client.is_dead() {
-            ProcessState::Exited
-        } else {
-            state
+        // A dead session needs explicit teardown even when an Appium server
+        // exited earlier and its helpers are still draining.
+        if self.client.is_dead() {
+            return ProcessState::Exited;
         }
+        self.owned_driver
+            .as_mut()
+            .map_or(ProcessState::Running, OwnedDriver::process_state)
     }
 
     /// Whether the session's window is gone until the caller explicitly binds another one.
