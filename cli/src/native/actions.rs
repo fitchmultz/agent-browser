@@ -24140,11 +24140,11 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn human_command_does_not_change_session_default() {
-        let mut state = super::DaemonState::new();
+        let (_env, mut state) = isolated_state();
         // Even a rejected command must not leak a per-command override.
         let _ = super::execute_command(
             &serde_json::json!({
-                "action": "unknown-test-command", "inputMode": "human"
+                "action": "cdp_url", "inputMode": "human"
             }),
             &mut state,
         )
@@ -24154,20 +24154,16 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn explicit_input_mode_sets_session_default() {
-        let mut state = super::DaemonState::new();
+        let (_env, mut state) = isolated_state();
         let _ = super::execute_command(
             &serde_json::json!({
-                "action": "unknown-test-command", "defaultInputMode": "smooth", "inputMode": "human"
+                "action": "cdp_url", "defaultInputMode": "smooth", "inputMode": "human"
             }),
             &mut state,
         )
         .await;
         assert_eq!(state.input_mode, "smooth");
-        let _ = super::execute_command(
-            &serde_json::json!({"action": "unknown-test-command"}),
-            &mut state,
-        )
-        .await;
+        let _ = super::execute_command(&serde_json::json!({"action": "cdp_url"}), &mut state).await;
         assert_eq!(state.input_mode, "smooth");
     }
 
