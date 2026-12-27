@@ -208,17 +208,23 @@ pub fn is_pid_alive(pid: u32) -> bool {
 /// Returns true only when the process image name starts with "agent-browser" (case-insensitive), and false when it cannot be determined.
 /// Another agent-browser process that reuses the PID still passes.
 pub fn is_agent_browser_process(pid: u32) -> bool {
+    check_agent_browser_process(pid).unwrap_or(false)
+}
+
+fn check_agent_browser_process(pid: u32) -> std::io::Result<bool> {
     let path: Option<String>;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        path = fs::read_link(format!("/proc/{}/exe", pid))
-            .ok()
-            .map(|p| p.to_string_lossy().into_owned());
+        path = Some(
+            fs::read_link(format!("/proc/{pid}/exe"))?
+                .to_string_lossy()
+                .into_owned(),
+        );
     }
     #[cfg(target_os = "macos")]
     {
         let Some(pid) = positive_pid(pid) else {
-            return false;
+            return Ok(false);
         };
         let mut buf = vec![0u8; 4096];
         // SAFETY: The buffer has the requested capacity and pid is positive.
@@ -226,7 +232,7 @@ pub fn is_agent_browser_process(pid: u32) -> bool {
         path = if n > 0 {
             Some(String::from_utf8_lossy(&buf[..n as usize]).into_owned())
         } else {
-            None
+            return Err(std::io::Error::last_os_error());
         };
     }
     #[cfg(windows)]
@@ -259,12 +265,13 @@ pub fn is_agent_browser_process(pid: u32) -> bool {
         let _ = pid;
         path = None;
     }
-    path.and_then(|p| {
-        p.rsplit(['/', '\\'])
-            .next()
-            .map(|n| n.to_ascii_lowercase().starts_with("agent-browser"))
-    })
-    .unwrap_or(false)
+    Ok(path
+        .and_then(|p| {
+            p.rsplit(['/', '\\'])
+                .next()
+                .map(|n| n.to_ascii_lowercase().starts_with("agent-browser"))
+        })
+        .unwrap_or(false))
 }
 
 /// A currently-running daemon session discovered by [`walk_daemons`].
@@ -333,6 +340,17 @@ pub fn read_session_version(session: &str) -> Option<String> {
 /// If the socket directory doesn't exist, returns an empty inventory with
 /// no side effects.
 pub fn walk_daemons() -> DaemonInventory {
+    walk_daemons_with(check_agent_browser_process)
+}
+
+fn walk_daemons_with(check_image: impl Fn(u32) -> std::io::Result<bool>) -> DaemonInventory {
+    // An inaccessible executable is not proof of PID reuse. Preserve live
+    // daemons across UIDs without authorizing signals to unverified images.
+    let daemon_alive = |pid| {
+        is_pid_alive(pid)
+            && check_image(pid)
+                .unwrap_or_else(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+    };
     let socket_dir = get_socket_dir();
     let mut inventory = DaemonInventory::default();
 
@@ -347,7 +365,7 @@ pub fn walk_daemons() -> DaemonInventory {
         if name == "dashboard.pid" {
             if let Ok(s) = fs::read_to_string(entry.path()) {
                 if let Ok(pid) = s.trim().parse::<u32>() {
-                    let alive = is_pid_alive(pid) && is_agent_browser_process(pid);
+                    let alive = daemon_alive(pid);
                     inventory.dashboard = Some(DashboardInfo { pid, alive });
                     if !alive {
                         let _ = fs::remove_file(entry.path());
@@ -382,7 +400,7 @@ pub fn walk_daemons() -> DaemonInventory {
             }
         };
 
-        if !is_pid_alive(pid) || !is_agent_browser_process(pid) {
+        if !daemon_alive(pid) {
             cleanup_stale_files(&session_name);
             inventory.cleaned.push(CleanedSession {
                 name: session_name,
@@ -2263,6 +2281,39 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn walk_daemons_preserves_live_processes_with_private_images() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR", "AGENT_BROWSER_NAMESPACE"]);
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        guard.remove("AGENT_BROWSER_NAMESPACE");
+        let files = [
+            "private.pid",
+            "private.sock",
+            "private.version",
+            "dashboard.pid",
+            "dashboard.config",
+        ];
+        for file in files {
+            fs::write(dir.path().join(file), std::process::id().to_string()).unwrap();
+        }
+        for code in [libc::EACCES, libc::EPERM] {
+            let inventory = walk_daemons_with(|_| Err(std::io::Error::from_raw_os_error(code)));
+            assert!(inventory.cleaned.is_empty());
+            assert_eq!(inventory.sessions.len(), 1);
+            assert!(inventory.dashboard.unwrap().alive);
+            for file in files {
+                assert!(dir.path().join(file).exists(), "{file}");
+            }
+        }
+        let inventory = walk_daemons_with(|_| Ok(false));
+        assert_eq!(inventory.cleaned.len(), 2);
+        for file in files {
+            assert!(!dir.path().join(file).exists(), "{file}");
+        }
+    }
+
+    #[test]
     fn test_walk_daemons_only_lists_current_namespace() {
         const FIXTURE: &str = "TEST_WALK_DAEMONS_CHILD";
         if env::var_os(FIXTURE).is_some() {
@@ -2302,7 +2353,9 @@ mod tests {
         fs::write(ns_one.join("current.pid"), &pid).unwrap();
         fs::write(ns_two.join("other.pid"), &pid).unwrap();
         #[cfg(unix)]
-        fs::write(ns_one.join("recycled.pid"), "1").unwrap();
+        let mut unrelated = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
+        #[cfg(unix)]
+        fs::write(ns_one.join("recycled.pid"), unrelated.id().to_string()).unwrap();
 
         _guard.set("AGENT_BROWSER_NAMESPACE", "one");
         let inventory = walk_daemons();
@@ -2310,6 +2363,7 @@ mod tests {
         assert!(daemon.wait().unwrap().success());
         #[cfg(unix)]
         {
+            assert!(unrelated.wait().unwrap().success());
             assert!(inventory
                 .cleaned
                 .iter()

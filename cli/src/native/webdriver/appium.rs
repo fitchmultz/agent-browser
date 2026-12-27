@@ -3,7 +3,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use super::backend::whole;
-use crate::native::browser_process::{ChildOutput, GroupChild as Child};
+use crate::native::browser_process::{ChildOutput, GroupChild as Child, ProcessState};
 use crate::native::connect::Endpoint;
 use crate::native::webdriver::client::WebDriverClient;
 use crate::tls::TrustOptions;
@@ -21,6 +21,17 @@ pub struct AppiumManager {
 }
 
 impl AppiumManager {
+    #[cfg(all(test, unix))]
+    pub(crate) fn draining_for_test() -> (Self, std::process::Child) {
+        let (child, helper) = Child::exited_with_helper(Command::new("sleep").arg("30"));
+        let manager = Self {
+            appium_process: Some(child),
+            output: None,
+            device_udid: None,
+        };
+        (manager, helper)
+    }
+
     /// Connects to a running Appium server or starts one, returning the server
     /// endpoint so the caller can open the WebDriver session.
     pub async fn connect_or_launch(device_udid: Option<&str>) -> Result<(Self, Endpoint), String> {
@@ -51,22 +62,22 @@ impl AppiumManager {
             device_udid: device_udid.map(String::from),
         };
         if let Err(error) = WebDriverClient::wait_until_ready(&endpoint, startup_timeout).await {
-            manager.kill_process().map_err(|cleanup| {
-                format!("driver_failed_to_start: Appium failed to become ready: {error}; {cleanup}")
-            })?;
-            let detail = match manager.output.as_ref() {
-                Some(output) => {
-                    output.wait_for_eof().await;
-                    output.detail()
-                }
-                None => String::new(),
-            };
-            return Err(format!(
-                "driver_failed_to_start: Appium failed to become ready: {error}{detail}"
-            ));
+            return Err(manager.failed_start(error).await);
         }
 
         Ok((manager, endpoint))
+    }
+
+    async fn failed_start(&mut self, error: String) -> String {
+        let mut message = format!("driver_failed_to_start: Appium failed to become ready: {error}");
+        if let Err(cleanup) = self.kill_process().await {
+            message.push_str(&format!("; {cleanup}"));
+        }
+        if let Some(output) = &self.output {
+            output.wait_for_eof().await;
+            message.push_str(&output.detail());
+        }
+        message
     }
 
     pub fn build_ios_capabilities(
@@ -147,10 +158,11 @@ impl AppiumManager {
     /// `has_exited` already reaped is only dropped: its pid may belong to
     /// another process by now, so signalling its old process group could kill
     /// something unrelated.
-    fn kill_process(&mut self) -> Result<(), String> {
-        if let Some(child) = &mut self.appium_process {
-            child.kill_tree()?;
-            self.appium_process = None;
+    async fn kill_process(&mut self) -> Result<(), String> {
+        if let Some(mut child) = self.appium_process.take() {
+            tokio::task::spawn_blocking(move || child.finish_tree())
+                .await
+                .map_err(|error| format!("Appium cleanup task failed: {error}"))??;
         }
         Ok(())
     }
@@ -163,6 +175,12 @@ impl AppiumManager {
     /// Whether this manager started the Appium server it talks to.
     pub fn owns_process(&self) -> bool {
         self.appium_process.is_some()
+    }
+
+    pub(crate) fn process_state(&mut self) -> ProcessState {
+        self.appium_process
+            .as_mut()
+            .map_or(ProcessState::Running, Child::observe_group)
     }
 
     /// Whether the Appium server this manager started has exited. An attached server is never ours.
@@ -329,6 +347,43 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn webdriver_observes_appium_draining_without_stopping_sessions() {
+        use crate::native::webdriver::backend::{OwnedDriver, WebDriverSession};
+
+        let (manager, mut helper) = AppiumManager::draining_for_test();
+        let mut session = WebDriverSession::with_driver(
+            WebDriverClient::new_stub(),
+            Some(OwnedDriver::Appium(manager)),
+        );
+        let state = session.process_state();
+        let alive = helper.try_wait().unwrap().is_none();
+        helper.kill().unwrap();
+        helper.wait().unwrap();
+        assert_eq!(state, ProcessState::Draining);
+        assert!(alive);
+        assert_eq!(session.process_state(), ProcessState::Exited);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn appium_failed_cleanup_includes_server_output() {
+        let (mut child, mut helper) = Child::exited_with_zombie();
+        let output = ChildOutput::capture(&mut child);
+        let mut manager = AppiumManager {
+            appium_process: Some(child),
+            output: Some(output),
+            device_udid: None,
+        };
+        let error = manager.failed_start("probe failed".into()).await;
+        helper.wait().unwrap();
+        assert!(error.contains("probe failed"), "{error}");
+        assert!(error.contains("browser process group"), "{error}");
+        assert!(error.contains("startup-error"), "{error}");
+        assert!(!manager.owns_process());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn kill_process_stops_the_whole_server_tree() {
         // The background sleep stands in for the Appium server a wrapper
         // process starts: killing only the wrapper would orphan it.
@@ -338,7 +393,7 @@ mod tests {
             .parse()
             .expect("the stub server prints its child pid");
 
-        manager.kill_process().unwrap();
+        manager.kill_process().await.unwrap();
 
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while unsafe { libc::kill(grandchild, 0) } == 0 {
@@ -373,7 +428,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
-        manager.kill_process().unwrap();
+        manager.kill_process().await.unwrap();
 
         // Give the process group time to receive a signal it should never get.
         let deadline = std::time::Instant::now() + Duration::from_secs(2);

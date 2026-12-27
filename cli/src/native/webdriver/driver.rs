@@ -19,9 +19,8 @@ pub struct DriverProcess {
 }
 
 impl DriverProcess {
-    /// Whether the spawned driver has exited, so a command can stop before its own timeout.
-    pub fn has_exited(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(Some(_)))
+    pub(crate) fn process_state(&mut self) -> browser_process::ProcessState {
+        browser_process::ProcessState::from_wait(self.child.try_wait())
     }
 
     /// Stops a driver that could not serve the launch and says why.
@@ -293,7 +292,10 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(!process.has_exited());
+        assert_eq!(
+            process.process_state(),
+            browser_process::ProcessState::Running
+        );
     }
 
     #[cfg(unix)]

@@ -18,6 +18,7 @@ use super::discovery::discover_cdp_url;
 use crate::ca_bundle::CaBundle;
 #[cfg(all(test, unix))]
 use crate::native::browser_process::leader_exited;
+use crate::native::browser_process::ProcessState;
 #[cfg(unix)]
 use crate::native::browser_process::{kill_group_and_wait, process_group_id, try_wait_group};
 use crate::native::error_code;
@@ -167,16 +168,13 @@ impl ChromeProcess {
         self.child.try_wait()
     }
 
-    /// Non-blocking check whether Chrome has exited.
-    /// Returns `true` if the process has exited (and reaps it), `false` if still running.
+    pub(crate) fn process_state(&mut self) -> ProcessState {
+        ProcessState::from_wait(self.try_wait())
+    }
+
+    #[cfg(test)]
     pub fn has_exited(&mut self) -> bool {
-        match self.try_wait() {
-            Ok(status) => status.is_some(),
-            #[cfg(unix)]
-            Err(error) => error.raw_os_error() == Some(libc::ECHILD),
-            #[cfg(not(unix))]
-            Err(_) => true,
-        }
+        self.process_state() == ProcessState::Exited
     }
 
     /// Wait for Chrome to exit on its own (after Browser.close CDP command),
@@ -189,11 +187,10 @@ impl ChromeProcess {
         let poll_interval = Duration::from_millis(50);
 
         while start.elapsed() < timeout {
-            match self.try_wait() {
-                Ok(Some(_)) => return Ok(()),
-                #[cfg(unix)]
-                Err(error) if error.raw_os_error() == Some(libc::ECHILD) => return Ok(()),
-                Ok(None) | Err(_) => std::thread::sleep(poll_interval),
+            match self.process_state() {
+                ProcessState::Exited => return Ok(()),
+                ProcessState::Running => std::thread::sleep(poll_interval),
+                ProcessState::Draining => break,
             }
         }
 
@@ -2593,7 +2590,7 @@ fn expand_tilde(path: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::test_utils::EnvGuard;
 
@@ -2632,7 +2629,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn exited_chrome_with_unreaped_helper() -> (ChromeProcess, Child) {
+    pub(crate) fn exited_chrome_with_unreaped_helper() -> (ChromeProcess, Child) {
         let child = Command::new("cat")
             .stdin(Stdio::piped())
             .process_group(0)
@@ -2657,11 +2654,16 @@ mod tests {
 
         let (chrome, mut helper) = exited_chrome_with_unreaped_helper();
         let id = chrome.id();
+        let started = std::time::Instant::now();
         let (leftover, result) = kill_shared_process(BrowserProcess::Chrome(chrome), |process| {
-            process.wait_or_kill(Duration::ZERO)
+            process.wait_or_kill(Duration::from_secs(5))
         })
         .await;
         helper.wait().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "EPERM consumed the grace period"
+        );
         let error = result.expect_err("forced close must report an unconfirmed group");
         assert!(error.contains("browser process group"), "{error}");
         let mut process = leftover.expect("failed close must preserve the process handle");

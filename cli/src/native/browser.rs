@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, watch, Mutex};
 
+use super::browser_process::ProcessState;
 use super::cdp::chrome::{
     auto_connect_cdp, launch_chrome, ChromeProcess, LaunchOptions, CHROME_STARTUP_BUDGET,
 };
@@ -777,13 +778,17 @@ impl BrowserProcess {
         }
     }
 
-    /// Non-blocking check whether the browser process has exited.
-    pub fn has_exited(&mut self) -> bool {
+    fn process_state(&mut self) -> ProcessState {
         match self {
-            BrowserProcess::Chrome(p) => p.has_exited(),
-            BrowserProcess::Lightpanda(p) => p.has_exited(),
-            BrowserProcess::Obscura(p) => p.has_exited(),
+            BrowserProcess::Chrome(p) => p.process_state(),
+            BrowserProcess::Lightpanda(p) => p.process_state(),
+            BrowserProcess::Obscura(p) => p.process_state(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn has_exited(&mut self) -> bool {
+        self.process_state() == ProcessState::Exited
     }
 }
 
@@ -1148,7 +1153,7 @@ impl BrowserManager {
             }
         };
 
-        let mut manager = if engine == "lightpanda" {
+        let manager = if engine == "lightpanda" {
             initialize_lightpanda_manager(ws_url, process, background).await?
         } else if engine == "obscura" {
             initialize_obscura_manager(ws_url, process, background).await?
@@ -1179,10 +1184,7 @@ impl BrowserManager {
             if let Err(error) =
                 within_launch_deadline(deadline, manager.discover_and_attach_targets()).await
             {
-                let _ = manager
-                    .close_with_timeout(Some(FAILED_INITIALIZATION_CLOSE_TIMEOUT))
-                    .await;
-                return Err(error);
+                return Err(manager.failed_initialization(error).await);
             }
             manager
         };
@@ -1190,10 +1192,7 @@ impl BrowserManager {
         let session_id = match manager.active_session_id() {
             Ok(session_id) => session_id.to_string(),
             Err(error) => {
-                let _ = manager
-                    .close_with_timeout(Some(FAILED_INITIALIZATION_CLOSE_TIMEOUT))
-                    .await;
-                return Err(error);
+                return Err(manager.failed_initialization(error).await);
             }
         };
 
@@ -1505,10 +1504,7 @@ impl BrowserManager {
             manager.discover_and_attach_targets().await
         };
         if let Err(error) = initialization {
-            let _ = manager
-                .close_with_timeout(Some(FAILED_INITIALIZATION_CLOSE_TIMEOUT))
-                .await;
-            return Err(error);
+            return Err(manager.failed_initialization(error).await);
         }
         Ok(manager)
     }
@@ -2520,6 +2516,23 @@ impl BrowserManager {
         self.close_with_timeout(None).await
     }
 
+    async fn failed_initialization(mut self, error: String) -> String {
+        match self
+            .close_with_timeout(Some(FAILED_INITIALIZATION_CLOSE_TIMEOUT))
+            .await
+        {
+            Ok(()) => error,
+            Err(cleanup) => {
+                // No daemon owns this failed launch. Keep the final attempt,
+                // including profile removal, off the async worker.
+                if let Some(process) = self.browser_process.take() {
+                    let _ = tokio::task::spawn_blocking(move || drop(process)).await;
+                }
+                format!("{error} (also failed to close browser: {cleanup})")
+            }
+        }
+    }
+
     /// Kills the launched browser process tree and waits for it to exit, so it is
     /// reaped before this returns. On failure the handle stays on the manager, so
     /// the caller keeps an owner for the process and can try again, even when the
@@ -2628,11 +2641,13 @@ impl BrowserManager {
     /// (crashed or terminated). Also reaps the zombie if it has exited.
     /// Returns false for external CDP connections (no child process to monitor).
     pub fn has_process_exited(&mut self) -> bool {
-        if let Some(ref mut process) = self.browser_process {
-            process.has_exited()
-        } else {
-            false
-        }
+        self.process_state() == ProcessState::Exited
+    }
+
+    pub(crate) fn process_state(&mut self) -> ProcessState {
+        self.browser_process
+            .as_mut()
+            .map_or(ProcessState::Running, BrowserProcess::process_state)
     }
 
     pub fn get_cdp_url(&self) -> &str {
@@ -6571,6 +6586,34 @@ mod tests {
             assert!(observed[0].iter().any(|method| method == "Browser.close"));
             assert_initialization_process_reaped(dir.path());
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn failed_initialization_reports_unconfirmed_group_and_reaps_the_leader() {
+        use crate::native::{
+            actions::tests::mock_cdp, browser_process::leader_exited,
+            cdp::chrome::tests::exited_chrome_with_unreaped_helper,
+        };
+
+        let (process, mut helper) = exited_chrome_with_unreaped_helper();
+        let id = process.id();
+        let (client, _) = mock_cdp(|_| Ok(Value::Null)).await;
+        let manager = BrowserManager::for_test_with_process(
+            client,
+            String::new(),
+            BrowserProcess::Chrome(process),
+        );
+        let error = manager
+            .failed_initialization("initialization failed".into())
+            .await;
+        helper.wait().unwrap();
+        assert!(error.contains("initialization failed"), "{error}");
+        assert!(error.contains("browser process group"), "{error}");
+        assert_eq!(
+            leader_exited(id).unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
     }
 
     #[cfg(unix)]

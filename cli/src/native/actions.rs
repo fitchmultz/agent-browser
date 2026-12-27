@@ -4294,7 +4294,14 @@ pub(crate) async fn close_current_browser(state: &mut DaemonState) -> Result<(),
     reset_browser_scoped_state(state).await;
 
     let close_error = if let Some(mut mgr) = browser {
-        mgr.close().await.err()
+        let error = mgr.close().await.err();
+        if error.is_some() && mgr.owns_browser() {
+            // The group is still reserved by its unreaped leader. Let
+            // maintenance retry rather than blocking this worker in Drop.
+            state.browser = Some(mgr);
+            state.maintenance_wake.notify_one();
+        }
+        error
     } else {
         None
     };

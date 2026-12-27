@@ -18,6 +18,7 @@ use super::actions::{
     auto_save_restore_state, close_all_browser_backends, execute_command,
     maybe_autosave_restore_state, next_autosave_deadline, DaemonState,
 };
+use super::browser_process::ProcessState;
 use super::cdp::client::CdpClient;
 use super::state;
 use super::stream::{IdleActivity, StreamServer};
@@ -794,16 +795,21 @@ async fn browser_maintenance(
 async fn maintain_browser(state: &mut DaemonState, autosave_interval_ms: u64) -> Option<Instant> {
     // Only reap children this daemon owns. A closed CDP transport alone says
     // nothing about whether its process exited.
-    let process_exited = state
+    let process_state = state
         .browser
         .as_mut()
-        .map(|mgr| mgr.has_process_exited())
-        .or_else(|| state.bidi.as_mut().map(|ff| ff.has_exited()))
-        .or_else(|| state.webdriver.as_mut().map(|wb| wb.has_exited()))
-        .unwrap_or(false);
-    if process_exited {
-        let _ = close_all_browser_backends(state).await;
-        return None;
+        .map(|mgr| mgr.process_state())
+        .or_else(|| state.bidi.as_mut().map(|ff| ff.process_state()))
+        .or_else(|| state.webdriver.as_mut().map(|wb| wb.process_state()))
+        .unwrap_or(ProcessState::Running);
+    match process_state {
+        ProcessState::Exited => {
+            let _ = close_all_browser_backends(state).await;
+            return None;
+        }
+        // Orphaned helpers report to init, not to our SIGCHLD listener.
+        ProcessState::Draining => return Some(Instant::now() + Duration::from_millis(100)),
+        ProcessState::Running => {}
     }
     if state.browser.is_none() && state.bidi.is_none() {
         return None;
@@ -1608,6 +1614,69 @@ mod tests {
 
     fn maintenance_state() -> DaemonState {
         DaemonState::with_store(Running::defaults(), Arc::new(MemStore::default()))
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn draining_browser() -> (DaemonState, std::process::Child, u32) {
+        use crate::native::{
+            browser::BrowserProcess, cdp::chrome::tests::exited_chrome_with_unreaped_helper,
+        };
+
+        let (process, helper) = exited_chrome_with_unreaped_helper();
+        let id = process.id();
+        let (client, _) = mock_cdp(|_| Ok(Value::Null)).await;
+        let mut state = maintenance_state();
+        state.browser = Some(BrowserManager::for_test_with_process(
+            client,
+            String::new(),
+            BrowserProcess::Chrome(process),
+        ));
+        (state, helper, id)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn failed_close_keeps_the_unreaped_manager_for_retry() {
+        use crate::native::{actions::close_current_browser, browser_process::leader_exited};
+
+        let (mut state, mut helper, id) = draining_browser().await;
+        let result = close_current_browser(&mut state).await;
+        helper.wait().unwrap();
+        assert!(result.unwrap_err().contains("browser process group"));
+        assert_eq!(
+            state.browser.as_ref().and_then(BrowserManager::process_id),
+            Some(id)
+        );
+        assert!(leader_exited(id).unwrap());
+        close_current_browser(&mut state).await.unwrap();
+        assert!(state.browser.is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(start_paused = true)]
+    async fn browser_maintenance_reaps_draining_group_without_another_wake() {
+        use crate::native::browser_process::leader_exited;
+
+        let (state, mut helper, id) = draining_browser().await;
+        let wake = state.maintenance_wake.clone();
+        let state = Arc::new(Mutex::new(state));
+        let mut worker = std::pin::pin!(browser_maintenance(state.clone(), wake.clone(), 0));
+        wake.notify_one();
+        assert!(futures_util::poll!(&mut worker).is_pending());
+        assert!(state.try_lock().unwrap().browser.is_some());
+        assert!(leader_exited(id).unwrap());
+        helper.wait().unwrap();
+        // No SIGCHLD listener or autosave timer to give the worker another pass.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::select! {
+            biased;
+            _ = &mut worker => panic!("maintenance stopped"),
+            state = state.lock() => assert!(state.browser.is_none()),
+        }
+        assert_eq!(
+            leader_exited(id).unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
     }
 
     #[tokio::test]

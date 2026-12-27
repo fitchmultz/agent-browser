@@ -16,8 +16,8 @@ pub struct LightpandaProcess {
 }
 
 impl LightpandaProcess {
-    pub fn has_exited(&mut self) -> bool {
-        self.child.try_wait().ok().flatten().is_some()
+    pub(crate) fn process_state(&mut self) -> browser_process::ProcessState {
+        browser_process::ProcessState::from_wait(self.child.try_wait())
     }
 
     pub fn kill(&mut self) -> Result<(), String> {

@@ -9,6 +9,7 @@ use serde_json::Value;
 
 #[cfg(not(windows))]
 pub(crate) use crate::native::browser_process::GroupChild as Child;
+use crate::native::browser_process::ProcessState;
 use crate::native::cdp::chrome::LaunchOptions;
 #[cfg(windows)]
 pub(crate) use crate::native::cdp::windows_process::Child;
@@ -457,6 +458,26 @@ fn prepare(path: &Path, profile_dir: &Path, options: &LaunchOptions) -> Result<C
 }
 
 impl FirefoxProcess {
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn draining_for_test() -> (Self, std::process::Child) {
+        let (mut child, helper) = Child::exited_with_zombie();
+        let mut tail = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut tail)
+            .unwrap();
+        let process = Self {
+            child,
+            bidi_url: String::new(),
+            profile_dir: tempfile::tempdir().unwrap().keep(),
+            tail: Arc::new(Mutex::new(VecDeque::from([tail]))),
+            reader: None,
+        };
+        (process, helper)
+    }
+
     /// Spawns Firefox with a fresh temp profile and waits for the BiDi URL until `timeout`.
     pub fn launch(path: &Path, options: &LaunchOptions, timeout: Duration) -> Result<Self, String> {
         let id = &uuid::Uuid::new_v4().simple().to_string()[..8];
@@ -505,7 +526,9 @@ impl FirefoxProcess {
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     break "Firefox exited before it was ready"
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) if p.has_exited() => {
+                Err(mpsc::RecvTimeoutError::Timeout)
+                    if p.process_state() == ProcessState::Exited =>
+                {
                     break "Firefox exited before it was ready"
                 }
                 Err(_) if Instant::now() >= deadline => {
@@ -514,20 +537,28 @@ impl FirefoxProcess {
                 Err(_) => {}
             }
         };
-        p.kill()
-            .map_err(|cleanup| format!("driver_failed_to_start: {failure}; {cleanup}"))?;
-        if let Some(r) = p.reader.take() {
-            let _ = r.join();
-        }
-        Err(format!(
-            "driver_failed_to_start: {failure}\nstderr:\n{}",
-            p.stderr_tail()
-        ))
+        Err(p.failed_start(failure))
     }
 
-    /// Returns true if the process has exited.
-    pub fn has_exited(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(Some(_)))
+    fn failed_start(&mut self, failure: &str) -> String {
+        let cleanup = match self.kill() {
+            Ok(()) => {
+                if let Some(r) = self.reader.take() {
+                    let _ = r.join();
+                }
+                String::new()
+            }
+            // A surviving helper could still hold stderr open.
+            Err(error) => format!("; {error}"),
+        };
+        format!(
+            "driver_failed_to_start: {failure}{cleanup}\nstderr:\n{}",
+            self.stderr_tail()
+        )
+    }
+
+    pub(crate) fn process_state(&mut self) -> ProcessState {
+        ProcessState::from_wait(self.child.try_wait())
     }
 
     /// Kills the process tree.
@@ -564,7 +595,7 @@ pub(crate) fn remove_private_dir(dir: &Path) {
 /// Kills a Firefox process tree and reaps it.
 pub(crate) fn kill_tree(child: &mut Child) -> Result<(), String> {
     #[cfg(unix)]
-    return child.kill_tree();
+    return child.finish_tree();
     #[cfg(not(unix))]
     {
         child.kill().map_err(|error| error.to_string())?;
@@ -995,6 +1026,18 @@ mod tests {
             .unwrap();
         assert!(start.elapsed() < Duration::from_secs(10));
         assert!(e.contains("bad profile"), "{e}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn firefox_failed_cleanup_includes_the_stderr_tail() {
+        let (mut process, mut helper) = FirefoxProcess::draining_for_test();
+        let error = process.failed_start("startup failed");
+        drop(process);
+        helper.wait().unwrap();
+        assert!(error.contains("startup failed"), "{error}");
+        assert!(error.contains("browser process group"), "{error}");
+        assert!(error.contains("startup-error"), "{error}");
     }
 
     #[cfg(unix)]

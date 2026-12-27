@@ -19,6 +19,7 @@ use super::network::{
 use super::permissions;
 use super::types::UserPromptOpened;
 use crate::native::actions::{EmulatedMedia, PendingDialog};
+use crate::native::browser_process::ProcessState;
 use crate::native::cdp::chrome::LaunchOptions;
 use crate::native::interaction::PendingRelease;
 use crate::native::webdriver::backend::OwnedDriver;
@@ -840,10 +841,20 @@ impl BidiSession {
 
     /// True once the Firefox process has exited or its BiDi connection has closed.
     pub fn has_exited(&mut self) -> bool {
-        self.process
-            .as_mut()
-            .is_some_and(FirefoxProcess::has_exited)
-            || self.bidi.is_closed()
+        self.bidi.is_closed() || self.process_state() == ProcessState::Exited
+    }
+
+    pub(crate) fn process_state(&mut self) -> ProcessState {
+        let state = match (&mut self.process, &mut self.end) {
+            (Some(firefox), _) => firefox.process_state(),
+            (None, SessionEnd::HttpDelete(_, Some(driver))) => driver.process_state(),
+            _ => ProcessState::Running,
+        };
+        if state == ProcessState::Running && self.bidi.is_closed() {
+            ProcessState::Exited
+        } else {
+            state
+        }
     }
 
     /// Whether this session drives a Gecko browser, which reports engine diagnostics as
@@ -1704,6 +1715,38 @@ pub(crate) mod tests {
         .await
         .unwrap();
         session_over_bidi(bidi).await
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn closed_bidi_is_unusable_while_firefox_helpers_drain() {
+        let mut session = fake_session_dead().await;
+        let (process, mut helper) = FirefoxProcess::draining_for_test();
+        session.process = Some(process);
+        let state = session.process_state();
+        let exited = session.has_exited();
+        helper.wait().unwrap();
+        assert_eq!(state, ProcessState::Draining);
+        assert!(exited);
+        assert_eq!(session.process_state(), ProcessState::Exited);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn upgraded_webdriver_keeps_observing_appium_helpers() {
+        use crate::native::webdriver::appium::AppiumManager;
+
+        let mut session = fake_session_dead().await;
+        let (manager, mut helper) = AppiumManager::draining_for_test();
+        session.end = SessionEnd::HttpDelete(
+            Box::new(WebDriverClient::new_stub()),
+            Some(OwnedDriver::Appium(manager)),
+        );
+        let state = session.process_state();
+        helper.kill().unwrap();
+        helper.wait().unwrap();
+        assert_eq!(state, ProcessState::Draining);
+        assert_eq!(session.process_state(), ProcessState::Exited);
     }
 
     async fn session_over_bidi(bidi: Arc<BidiClient>) -> BidiSession {

@@ -10,6 +10,7 @@ use super::appium::AppiumManager;
 use super::client::{ProtocolError, WebDriverClient, ELEMENT_KEY};
 use super::driver::DriverProcess;
 use crate::native::browser::format_tab_id;
+use crate::native::browser_process::ProcessState;
 use crate::native::connect::{is_loopback_url, Endpoint};
 use crate::native::cookies::Cookie;
 use crate::native::dom_walk::DOM_ACCESS_JS;
@@ -181,6 +182,13 @@ pub(crate) enum OwnedDriver {
 }
 
 impl OwnedDriver {
+    pub(crate) fn process_state(&mut self) -> ProcessState {
+        match self {
+            Self::Local(driver) => driver.process_state(),
+            Self::Appium(manager) => manager.process_state(),
+        }
+    }
+
     fn is_safari(&self) -> bool {
         matches!(self, OwnedDriver::Local(process) if process.driver.is_safari())
     }
@@ -444,13 +452,23 @@ impl WebDriverSession {
     /// Whether the driver this session spawned has exited, so callers can stop before their own
     /// timeouts. A session attached to a remote endpoint has no process of ours and never does.
     pub fn has_exited(&mut self) -> bool {
-        if self.client.is_dead() {
-            return true;
-        }
-        match self.owned_driver.as_mut() {
-            Some(OwnedDriver::Local(driver)) => driver.has_exited(),
-            Some(OwnedDriver::Appium(manager)) => manager.has_exited(),
-            None => false,
+        self.client.is_dead()
+            || match self.owned_driver.as_mut() {
+                Some(OwnedDriver::Appium(manager)) => manager.has_exited(),
+                Some(OwnedDriver::Local(driver)) => driver.process_state() == ProcessState::Exited,
+                None => false,
+            }
+    }
+
+    pub(crate) fn process_state(&mut self) -> ProcessState {
+        let state = self
+            .owned_driver
+            .as_mut()
+            .map_or(ProcessState::Running, OwnedDriver::process_state);
+        if state == ProcessState::Running && self.client.is_dead() {
+            ProcessState::Exited
+        } else {
+            state
         }
     }
 

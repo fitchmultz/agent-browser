@@ -214,10 +214,40 @@ fn signal_group(pgid: i32) -> std::io::Result<()> {
     Err(error)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProcessState {
+    Running,
+    Draining,
+    Exited,
+}
+
+impl ProcessState {
+    pub(crate) fn from_wait(result: std::io::Result<Option<ExitStatus>>) -> Self {
+        match result {
+            Ok(None) => Self::Running,
+            Ok(Some(_)) => Self::Exited,
+            #[cfg(unix)]
+            Err(error) if error.raw_os_error() == Some(libc::ECHILD) => Self::Exited,
+            // A failed group signal or inspection must not strand an
+            // unreaped leader just because no further SIGCHLD is due.
+            Err(_) => Self::Draining,
+        }
+    }
+}
+
 #[cfg(unix)]
 pub(crate) fn try_wait_group(
     child: &mut Child,
     group: &mut Option<i32>,
+) -> std::io::Result<Option<ExitStatus>> {
+    poll_group(child, group, signal_group)
+}
+
+#[cfg(unix)]
+fn poll_group(
+    child: &mut Child,
+    group: &mut Option<i32>,
+    on_leader_exit: impl FnOnce(i32) -> std::io::Result<()>,
 ) -> std::io::Result<Option<ExitStatus>> {
     if let Some(pgid) = *group {
         match leader_exited(child.id()) {
@@ -228,10 +258,12 @@ pub(crate) fn try_wait_group(
                 }
                 return Err(error);
             }
-            Ok(true) => signal_group(pgid)?,
+            Ok(true) => on_leader_exit(pgid)?,
         }
         if !group_exited(pgid)? {
-            return Ok(None);
+            // None means the leader is still running. Its helpers are not
+            // our children, so their exit may never wake the daemon.
+            return Err(std::io::ErrorKind::WouldBlock.into());
         }
         *group = None;
     }
@@ -277,19 +309,40 @@ const GROUP_EXIT_TIMEOUT: Duration = Duration::from_millis(1500);
 #[cfg(unix)]
 const GROUP_EXIT_POLL: Duration = Duration::from_millis(25);
 
-/// /proc/pid/stat fields 3-5. The parenthesized command can contain spaces,
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, PartialEq)]
+struct LinuxProcessStat {
+    ppid: u32,
+    pgrp: u32,
+    dead: bool,
+}
+
+/// /proc/pid/stat fields 3-5 and 20. The parenthesized command can contain spaces,
 /// closing parentheses and non-UTF-8 bytes. Only the suffix is ASCII.
 #[cfg(any(target_os = "linux", test))]
-fn linux_process_stat(stat: &[u8]) -> Option<(&str, u32, u32)> {
+fn linux_process_stat(stat: &[u8]) -> Option<LinuxProcessStat> {
     let end = stat.iter().rposition(|&byte| byte == b')')?;
     let mut fields = std::str::from_utf8(&stat[end + 1..])
         .ok()?
         .split_ascii_whitespace();
-    Some((
-        fields.next()?,
-        fields.next()?.parse().ok()?,
-        fields.next()?.parse().ok()?,
-    ))
+    let state = fields.next()?;
+    let ppid = fields.next()?.parse().ok()?;
+    let pgrp = fields.next()?.parse().ok()?;
+    let threads: u32 = fields.nth(14)?.parse().ok()?;
+    Some(LinuxProcessStat {
+        ppid,
+        pgrp,
+        // A thread-group leader can be a zombie while its workers still run.
+        dead: matches!(state, "Z" | "X") && threads <= 1,
+    })
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn linux_group_lookup_error(error: std::io::Error) -> std::io::Result<()> {
+    match error.raw_os_error() {
+        Some(libc::ESRCH | libc::EACCES | libc::EPERM) => Ok(()),
+        _ => Err(error),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -311,10 +364,9 @@ fn only_zombies_in_group(pgid: i32) -> std::io::Result<bool> {
         // SAFETY: getpgid only queries the process identified by this PID.
         let group = unsafe { libc::getpgid(pid) };
         if group == -1 {
-            let error = std::io::Error::last_os_error();
-            if error.raw_os_error() != Some(libc::ESRCH) {
-                return Err(error);
-            }
+            // /proc also lists unrelated processes we may not inspect.
+            linux_group_lookup_error(std::io::Error::last_os_error())?;
+            continue;
         }
         if group != pgid {
             continue;
@@ -327,10 +379,10 @@ fn only_zombies_in_group(pgid: i32) -> std::io::Result<bool> {
             }
             Err(error) => return Err(error),
         };
-        let (state, _, group) = linux_process_stat(&stat)
+        let stat = linux_process_stat(&stat)
             .ok_or_else(|| std::io::Error::other("invalid /proc process stat"))?;
-        if group == pgid as u32 {
-            if !matches!(state, "Z" | "X") {
+        if stat.pgrp == pgid as u32 {
+            if !stat.dead {
                 return Ok(false);
             }
             found = true;
@@ -397,6 +449,39 @@ pub(crate) struct GroupChild {
 }
 
 impl GroupChild {
+    #[cfg(all(test, unix))]
+    pub(crate) fn exited_with_helper(helper: &mut Command) -> (Self, Child) {
+        use std::os::unix::process::CommandExt;
+        use std::process::Stdio;
+
+        let mut leader = Self::spawn(
+            Command::new("sh")
+                .args(["-c", "echo startup-error >&2; exec cat"])
+                .stdin(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
+        .unwrap();
+        let helper = helper.process_group(leader.group.unwrap()).spawn().unwrap();
+        drop(leader.child.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !leader_exited(leader.id()).unwrap() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        (leader, helper)
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn exited_with_zombie() -> (Self, Child) {
+        let (leader, helper) = Self::exited_with_helper(&mut Command::new("true"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !leader_exited(helper.id()).unwrap() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        (leader, helper)
+    }
+
     pub(crate) fn spawn(command: &mut Command) -> std::io::Result<Self> {
         #[cfg(unix)]
         {
@@ -422,6 +507,16 @@ impl GroupChild {
         return try_wait_group(&mut self.child, &mut self.group);
         #[cfg(not(unix))]
         self.child.try_wait()
+    }
+
+    /// Appium sessions can outlive the server. Observe the group draining
+    /// without stopping those sessions when the server exits on its own.
+    pub(crate) fn observe_group(&mut self) -> ProcessState {
+        #[cfg(unix)]
+        let result = poll_group(&mut self.child, &mut self.group, |_| Ok(()));
+        #[cfg(not(unix))]
+        let result = self.child.try_wait();
+        ProcessState::from_wait(result)
     }
 
     /// Appium only observes the server. Its existing sessions can outlive
@@ -452,6 +547,16 @@ impl GroupChild {
                 .map(|_| ())
                 .map_err(|error| format!("could not reap the browser process: {error}"))
         }
+    }
+
+    /// Final teardown when no caller can take the process back. Keep the
+    /// reservation throughout this attempt, then leave only the direct child
+    /// for Drop to reap if group cleanup failed.
+    pub(crate) fn finish_tree(&mut self) -> Result<(), String> {
+        #[cfg(unix)]
+        return kill_group_and_wait(&mut self.child, &mut self.group.take());
+        #[cfg(not(unix))]
+        self.kill_tree()
     }
 }
 
@@ -672,7 +777,7 @@ fn linux_pid_in_tree(pid: u32, root_pid: u32) -> bool {
     let Ok(stat) = std::fs::read(format!("/proc/{pid}/stat")) else {
         return false;
     };
-    linux_process_stat(&stat).is_some_and(|(_, ppid, pgrp)| ppid == root_pid || pgrp == root_pid)
+    linux_process_stat(&stat).is_some_and(|stat| stat.ppid == root_pid || stat.pgrp == root_pid)
 }
 
 #[cfg(target_os = "macos")]
@@ -717,34 +822,53 @@ mod tests {
     #[test]
     fn linux_stat_reads_state_and_group_after_the_last_parenthesis() {
         assert_eq!(
-            linux_process_stat(b"88 (a ) S 1 2 (b)) Z 12 73 40"),
-            Some(("Z", 12, 73))
+            linux_process_stat(b"88 (a ) S 1 2 (b)) Z 12 73 40 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0"),
+            Some(LinuxProcessStat {
+                ppid: 12,
+                pgrp: 73,
+                dead: true
+            })
         );
-        assert_eq!(
-            linux_process_stat(b"99 (a\xff b) X 3 4 5"),
-            Some(("X", 3, 4))
-        );
+        for (state, threads, dead) in [
+            ("X", 1, true),
+            ("Z", 2, false),
+            ("X", 3, false),
+            ("S", 1, false),
+        ] {
+            let mut stat = b"99 (a\xff b) ".to_vec();
+            stat.extend(format!("{state} 3 4 5 0 0 0 0 0 0 0 0 0 0 0 20 0 {threads} 0").bytes());
+            assert_eq!(
+                linux_process_stat(&stat),
+                Some(LinuxProcessStat {
+                    ppid: 3,
+                    pgrp: 4,
+                    dead
+                })
+            );
+        }
+        assert_eq!(linux_process_stat(b"99 (short) Z 3 4"), None);
         assert_eq!(linux_process_stat(b"99 (short) S 3"), None);
     }
 
     #[cfg(unix)]
     #[test]
-    fn polling_an_exited_leader_stops_helpers_before_retiring_the_group() {
-        use std::os::unix::process::{CommandExt, ExitStatusExt};
-
-        let mut leader = GroupChild::spawn(Command::new("cat").stdin(Stdio::piped())).unwrap();
-        let pgid = process_group_id(leader.id()).unwrap();
-        let mut helper = Command::new("sleep")
-            .arg("30")
-            .process_group(pgid)
-            .spawn()
-            .unwrap();
-        drop(leader.child.stdin.take());
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !leader_exited(leader.id()).unwrap() {
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(5));
+    fn linux_group_scan_skips_private_and_vanished_pids_only() {
+        for code in [libc::ESRCH, libc::EACCES, libc::EPERM] {
+            linux_group_lookup_error(std::io::Error::from_raw_os_error(code)).unwrap();
         }
+        let error =
+            linux_group_lookup_error(std::io::Error::from_raw_os_error(libc::EIO)).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EIO));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn polling_an_exited_leader_stops_helpers_before_retiring_the_group() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let (mut leader, mut helper) =
+            GroupChild::exited_with_helper(Command::new("sleep").arg("30"));
+        let pgid = process_group_id(leader.id()).unwrap();
         #[cfg(target_os = "macos")]
         assert!(
             !only_zombie_leader(pgid),
