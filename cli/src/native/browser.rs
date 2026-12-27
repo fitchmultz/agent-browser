@@ -1071,6 +1071,7 @@ impl BrowserManager {
         options: LaunchOptions,
         engine: Option<&str>,
         background: bool,
+        defer_teardown: impl FnOnce(BrowserProcess),
     ) -> Result<Self, String> {
         let engine = engine.unwrap_or("chrome");
         let deadline = Instant::now() + CHROME_STARTUP_BUDGET;
@@ -1158,8 +1159,14 @@ impl BrowserManager {
         } else if engine == "obscura" {
             initialize_obscura_manager(ws_url, process, background).await?
         } else {
-            let client =
-                Arc::new(within_launch_deadline(deadline, CdpClient::connect(&ws_url)).await?);
+            let client = match within_launch_deadline(deadline, CdpClient::connect(&ws_url)).await {
+                Ok(client) => Arc::new(client),
+                Err(error) => {
+                    let (leftover, cleanup) =
+                        kill_shared_process(process, BrowserProcess::kill_and_wait).await;
+                    return Err(Self::launch_error(error, cleanup, leftover, defer_teardown));
+                }
+            };
             let mut manager = Self {
                 client,
                 browser_process: Some(process),
@@ -1184,70 +1191,54 @@ impl BrowserManager {
             if let Err(error) =
                 within_launch_deadline(deadline, manager.discover_and_attach_targets()).await
             {
-                return Err(manager.failed_initialization(error).await);
+                return Err(manager.failed_initialization(error, defer_teardown).await);
             }
             manager
         };
 
-        let session_id = match manager.active_session_id() {
-            Ok(session_id) => session_id.to_string(),
-            Err(error) => {
-                return Err(manager.failed_initialization(error).await);
-            }
-        };
-
-        if ignore_https_errors {
-            within_launch_deadline(deadline, async {
+        let configured = within_launch_deadline(deadline, async {
+            let session_id = manager.active_session_id()?;
+            if ignore_https_errors {
                 let _ = manager
                     .client
                     .send_command(
                         "Security.setIgnoreCertificateErrors",
                         Some(json!({ "ignore": true })),
-                        Some(&session_id),
+                        Some(session_id),
                     )
                     .await;
-                Ok(())
-            })
-            .await?;
-        }
+            }
 
-        if let Some(ref ua) = user_agent {
-            within_launch_deadline(deadline, async {
+            if let Some(ref ua) = user_agent {
                 let _ = manager
                     .client
                     .send_command(
                         "Emulation.setUserAgentOverride",
                         Some(json!({ "userAgent": ua })),
-                        Some(&session_id),
+                        Some(session_id),
                     )
                     .await;
-                Ok(())
-            })
-            .await?;
-        }
+            }
 
-        if let Some(ref scheme) = color_scheme {
-            within_launch_deadline(deadline, async {
+            if let Some(ref scheme) = color_scheme {
                 let _ = manager
                     .client
                     .send_command(
                         "Emulation.setEmulatedMedia",
                         Some(json!({ "features": [{ "name": "prefers-color-scheme", "value": scheme }] })),
-                        Some(&session_id),
+                        Some(session_id),
                     )
                     .await;
-                Ok(())
-            })
-            .await?;
-        }
+            }
 
-        within_launch_deadline(deadline, async {
             manager.enable_download_events().await;
             Ok(())
         })
-        .await?;
-
-        Ok(manager)
+        .await;
+        match configured {
+            Ok(()) => Ok(manager),
+            Err(error) => Err(manager.failed_initialization(error, defer_teardown).await),
+        }
     }
 
     #[cfg(test)]
@@ -1504,7 +1495,9 @@ impl BrowserManager {
             manager.discover_and_attach_targets().await
         };
         if let Err(error) = initialization {
-            return Err(manager.failed_initialization(error).await);
+            // This was an attachment; only our transport needs cleanup.
+            manager.close().await?;
+            return Err(error);
         }
         Ok(manager)
     }
@@ -2516,20 +2509,29 @@ impl BrowserManager {
         self.close_with_timeout(None).await
     }
 
-    async fn failed_initialization(mut self, error: String) -> String {
-        match self
+    async fn failed_initialization(
+        mut self,
+        error: String,
+        defer_teardown: impl FnOnce(BrowserProcess),
+    ) -> String {
+        let cleanup = self
             .close_with_timeout(Some(FAILED_INITIALIZATION_CLOSE_TIMEOUT))
-            .await
-        {
+            .await;
+        Self::launch_error(error, cleanup, self.browser_process.take(), defer_teardown)
+    }
+
+    fn launch_error(
+        error: String,
+        cleanup: Result<(), String>,
+        leftover: Option<BrowserProcess>,
+        defer_teardown: impl FnOnce(BrowserProcess),
+    ) -> String {
+        if let Some(process) = leftover {
+            defer_teardown(process);
+        }
+        match cleanup {
             Ok(()) => error,
-            Err(cleanup) => {
-                // No daemon owns this failed launch. Keep the final attempt,
-                // including profile removal, off the async worker.
-                if let Some(process) = self.browser_process.take() {
-                    let _ = tokio::task::spawn_blocking(move || drop(process)).await;
-                }
-                format!("{error} (also failed to close browser: {cleanup})")
-            }
+            Err(cleanup) => format!("{error} (also failed to close browser: {cleanup})"),
         }
     }
 
@@ -5621,7 +5623,7 @@ mod tests {
         ];
         for (mut options, expected) in cases {
             options.executable_path = Some("/nonexistent/obscura".into());
-            let error = BrowserManager::launch(options, Some("obscura"), false)
+            let error = BrowserManager::launch(options, Some("obscura"), false, drop)
                 .await
                 .err()
                 .expect("unsupported option must fail before spawn");
@@ -6577,10 +6579,12 @@ mod tests {
         ] {
             let (url, server) = initialization_server(method, false, 1, ignore_close).await;
             let (dir, options) = initialization_process(&url);
-            let error = BrowserManager::launch(options, None, false)
-                .await
-                .err()
-                .expect("launch should fail");
+            let error = BrowserManager::launch(options, None, false, |_| {
+                panic!("unexpected pending teardown")
+            })
+            .await
+            .err()
+            .expect("launch should fail");
             assert!(error.contains("injected initialization failure"), "{error}");
             let observed = server.await.unwrap();
             assert!(observed[0].iter().any(|method| method == "Browser.close"));
@@ -6590,12 +6594,15 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn failed_initialization_reports_unconfirmed_group_and_reaps_the_leader() {
+    async fn failed_initialization_reserves_the_leader_until_maintenance_succeeds() {
         use crate::native::{
-            actions::tests::mock_cdp, browser_process::leader_exited,
+            actions::{retry_pending_teardowns, tests::mock_cdp, DaemonState},
+            browser_process::leader_exited,
             cdp::chrome::tests::exited_chrome_with_unreaped_helper,
         };
+        use crate::session_settings::{MemStore, Running};
 
+        let mut state = DaemonState::with_store(Running::defaults(), Arc::new(MemStore::default()));
         let (process, mut helper) = exited_chrome_with_unreaped_helper();
         let id = process.id();
         let (client, _) = mock_cdp(|_| Ok(Value::Null)).await;
@@ -6605,11 +6612,21 @@ mod tests {
             BrowserProcess::Chrome(process),
         );
         let error = manager
-            .failed_initialization("initialization failed".into())
+            .failed_initialization("initialization failed".into(), |process| {
+                state.defer_browser_teardown(process)
+            })
             .await;
+        let reserved = leader_exited(id);
         helper.wait().unwrap();
         assert!(error.contains("initialization failed"), "{error}");
         assert!(error.contains("browser process group"), "{error}");
+        assert!(reserved.unwrap());
+        assert_eq!(state.pending_teardown.len(), 1);
+        assert!(state.browser.is_none());
+        retry_pending_teardowns(&mut state.pending_teardown)
+            .await
+            .unwrap();
+        assert!(state.pending_teardown.is_empty());
         assert_eq!(
             leader_exited(id).unwrap_err().raw_os_error(),
             Some(libc::ECHILD)

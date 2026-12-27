@@ -337,6 +337,22 @@ fn linux_process_stat(stat: &[u8]) -> Option<LinuxProcessStat> {
     })
 }
 
+#[cfg(all(test, unix))]
+pub(crate) fn process_exited_or_zombie(pid: u32) -> bool {
+    if !crate::connection::is_pid_alive(pid) {
+        return true;
+    }
+    // In a container without an init, signal zero can find an adopted
+    // helper indefinitely after its last thread exits.
+    #[cfg(target_os = "linux")]
+    return std::fs::read(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| linux_process_stat(&stat))
+        .is_some_and(|stat| stat.dead);
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
 #[cfg(any(target_os = "linux", all(test, unix)))]
 fn linux_group_lookup_error(error: std::io::Error) -> std::io::Result<()> {
     match error.raw_os_error() {

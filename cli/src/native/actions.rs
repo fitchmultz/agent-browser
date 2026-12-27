@@ -1064,6 +1064,12 @@ pub(crate) fn engine_has_chrome_extensions(engine: &str) -> bool {
 }
 
 impl DaemonState {
+    pub(super) fn defer_browser_teardown(&mut self, process: super::browser::BrowserProcess) {
+        self.pending_teardown
+            .push(PendingTeardown::Browser(process));
+        self.maintenance_wake.notify_one();
+    }
+
     pub fn protocol(&self) -> Option<Protocol> {
         if self.bidi.is_some() {
             Some(Protocol::Bidi)
@@ -4391,10 +4397,7 @@ pub(crate) async fn close_current_browser(state: &mut DaemonState) -> Result<(),
     let close_error = if let Some(mut mgr) = browser {
         let error = mgr.close().await.err();
         if let Some(process) = mgr.take_browser_process() {
-            state
-                .pending_teardown
-                .push(PendingTeardown::Browser(process));
-            state.maintenance_wake.notify_one();
+            state.defer_browser_teardown(process);
         }
         error
     } else {
@@ -8164,8 +8167,13 @@ async fn launch_browser_from_settings(
         options.prepared_nss_home = Some(prepare_nss_home(&ca.bundle)?);
     }
     let launch_setup = SessionSetup::from_launch_options(&options);
-    let mgr =
-        BrowserManager::launch(options, engine.as_deref(), state.settings.background()).await?;
+    let mgr = BrowserManager::launch(
+        options,
+        engine.as_deref(),
+        state.settings.background(),
+        |process| state.defer_browser_teardown(process),
+    )
+    .await?;
     let rollback_setup = state.session_setup.clone();
     let previous_setup = std::mem::take(&mut state.session_setup);
     state.session_setup = previous_setup.carried_into_relaunch(launch_setup);
@@ -23584,7 +23592,7 @@ pub(crate) mod tests {
     #[ignore = "requires Chrome"]
     async fn e2e_attached_download_fails_before_browser_or_filesystem_changes() {
         let mut producer =
-            super::BrowserManager::launch(super::LaunchOptions::default(), None, false)
+            super::BrowserManager::launch(super::LaunchOptions::default(), None, false, drop)
                 .await
                 .unwrap();
         let mut state = super::DaemonState::new();
@@ -33694,7 +33702,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
     #[tokio::test]
     #[ignore = "requires Chrome"]
     async fn e2e_browser_use_owned_connection_preserves_plain_command_state() {
-        let mut producer = BrowserManager::launch(LaunchOptions::default(), None, false)
+        let mut producer = BrowserManager::launch(LaunchOptions::default(), None, false, drop)
             .await
             .unwrap();
         let mut state = DaemonState::new();

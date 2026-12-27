@@ -424,7 +424,7 @@ mod tests {
         // The background sleep stands in for the Appium server a wrapper
         // process starts: killing only the wrapper would orphan it.
         let mut manager = stub_manager("sleep 30 & echo $!; wait");
-        let grandchild: i32 = first_output_line(&manager)
+        let grandchild: u32 = first_output_line(&manager)
             .await
             .parse()
             .expect("the stub server prints its child pid");
@@ -432,7 +432,7 @@ mod tests {
         manager.kill_process().unwrap();
 
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while unsafe { libc::kill(grandchild, 0) } == 0 {
+        while !crate::native::browser_process::process_exited_or_zombie(grandchild) {
             assert!(
                 std::time::Instant::now() < deadline,
                 "kill_process orphaned process {grandchild}"
@@ -448,7 +448,7 @@ mod tests {
     #[tokio::test]
     async fn teardown_stops_the_helpers_of_an_exited_server() {
         let mut manager = stub_manager("sleep 30 & echo $!");
-        let helper: i32 = first_output_line(&manager).await.parse().unwrap();
+        let helper: u32 = first_output_line(&manager).await.parse().unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !manager.server_exited() {
             assert!(
@@ -460,8 +460,7 @@ mod tests {
 
         assert_eq!(manager.process_state(), ProcessState::Draining);
         manager.kill_process().unwrap();
-        // SAFETY: signal zero only checks whether the helper still exists.
-        while unsafe { libc::kill(helper, 0) } == 0 {
+        while !crate::native::browser_process::process_exited_or_zombie(helper) {
             assert!(
                 std::time::Instant::now() < deadline,
                 "orphaned helper {helper}"
