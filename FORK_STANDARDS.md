@@ -14,7 +14,7 @@ The single Rust 2021 package in `cli/Cargo.toml` builds the `agent-browser` bina
 
 - Native CI executes tests on `x86_64-unknown-linux-gnu` and `aarch64-apple-darwin`. Run the native commands below on each supported host. Build Linux artifacts for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, and `aarch64-unknown-linux-musl`. Cross-compilation alone does not verify runtime behavior.
 - CI tracks stable Rust. The adoption check on Apple Silicon resolved rustc, rustdoc, and Cargo 1.101.0, Clippy 0.1.101, rustfmt 1.12.0-stable, and locked Tokio 1.49.0. The Linux cross-build image uses Rust 1.88.
-- Workflow checks use actionlint 1.7.12 and ShellCheck 0.12.0. The repository pins Node.js 24.22.3 and pnpm 11.1.3. The local Node.js version was 26.15.1.
+- Workflow checks use actionlint 1.7.12 and ShellCheck 0.12.0. CI runs Node.js 26.15.1 (pinned in `.node-version`) and pnpm 11.1.3 on Ubuntu and macOS. Node.js 26.13.1+ is the supported minimum; the `package.json` engines entry for Node.js 24.22.3+ (24.x) is best-effort only, with no support guarantee.
 
 ## Verification
 

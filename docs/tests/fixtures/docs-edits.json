@@ -671,7 +671,7 @@
       },
       {
         "from": "node:22-bookworm-slim",
-        "to": "node:24.22.3-bookworm-slim"
+        "to": "node:26.15.1-bookworm-slim"
       },
       {
         "from": "On Windows, the headed session must run in a logged-in desktop session — launching from an ssh/service context is not enough (schedule the launch on the interactive desktop with `schtasks /IT`, then drive the session from anywhere).",
@@ -715,7 +715,7 @@
       },
       {
         "from": "Requires Node.js 24+,",
-        "to": "Requires Node.js 24.22.3+ (24.x) or 26.13.1+,"
+        "to": "Requires Node.js 26.13.1+ (the supported minimum),"
       },
       {
         "from": "Headless Chrome runs on a private Windows desktop. This prevents hidden browser windows from leaving visible rectangles on your desktop, including with affected Chrome 150 builds. It applies to bundled and custom Chrome executables and to windows created later in the session. Automation, screenshots, and GPU rendering continue through CDP.",

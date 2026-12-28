@@ -52,7 +52,7 @@ cargo install agent-browser
 agent-browser install  # Download Chrome (first time)
 ```
 
-Compiles from source (~2-3 min). Requires Node.js 24.22.3+ (24.x) or 26.13.1+, pnpm 11+, and the Rust toolchain ([rustup.rs](https://rustup.rs)).
+Compiles from source (~2-3 min). Requires Node.js 26.13.1+ (the supported minimum), pnpm 11+, and the Rust toolchain ([rustup.rs](https://rustup.rs)). CI runs Node.js 26.15.1 on Ubuntu and macOS. Node.js 24.22.3+ (24.x) is best-effort only, with no support guarantee.
 
 ## From source
 
@@ -69,7 +69,7 @@ agent-browser install
 
 Android ARM64 requires a native source build and Termux's Chromium. There is no prebuilt Android release. Do not use the Linux-musl executable as a replacement: its system resolver cannot resolve HTTP hostnames on Termux, even when browser navigation works.
 
-Use Node.js 24.22.3+ (24.x) or 26.13.1+, a native pnpm 11+ installation, and Termux's build tools:
+Use Node.js 26.13.1+, a native pnpm 11+ installation, and Termux's build tools. Node.js 24.22.3+ (24.x) is best-effort only, with no support guarantee.
 
 ```bash
 pkg install x11-repo
