@@ -109,7 +109,7 @@ This fork supports Apple Silicon macOS and Linux (ARM64 and x64, glibc and musl)
 
 ## Development
 
-Building from source requires Node.js 24.22.3+ (24.x) or 26.13.1+, pnpm 11 or later, and Rust:
+Building from source requires Node.js 26.13.1+ (the supported minimum), pnpm 11 or later, and Rust. CI runs Node.js 26.15.1 on Ubuntu and macOS. Node.js 24.22.3+ (24.x) is best-effort only, with no support guarantee.
 
 ```bash
 pnpm install
