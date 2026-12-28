@@ -777,9 +777,16 @@ struct PendingProcesses {
     wake: Arc<Notify>,
 }
 
+// A panic while holding a teardown lock must not strand the other children.
+// The Vec and JoinSet still own their remaining entries after unwinding.
+fn teardown_lock<T>(lock: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    lock.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 impl PendingProcesses {
     fn push(&self, process: PendingTeardown) {
-        self.handles.lock().unwrap().push(process);
+        teardown_lock(&self.handles).push(process);
         self.wake.notify_one();
     }
 }
@@ -796,16 +803,16 @@ impl TeardownQueue {
     }
 
     pub(super) fn take(&self) -> Vec<PendingTeardown> {
-        std::mem::take(&mut *self.pending.handles.lock().unwrap())
+        std::mem::take(&mut *teardown_lock(&self.pending.handles))
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.pending.handles.lock().unwrap().is_empty()
+        teardown_lock(&self.pending.handles).is_empty()
     }
 
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
-        self.pending.handles.lock().unwrap().len()
+        teardown_lock(&self.pending.handles).len()
     }
 
     pub(super) fn defer_chrome(
@@ -813,7 +820,7 @@ impl TeardownQueue {
         launch: tokio::task::JoinHandle<Result<super::cdp::chrome::ChromeProcess, String>>,
     ) {
         let pending = self.pending.clone();
-        self.workers.lock().unwrap().spawn(async move {
+        teardown_lock(&self.workers).spawn(async move {
             if let Ok(Ok(chrome)) = launch.await {
                 pending.push(PendingTeardown::Browser(
                     super::browser::BrowserProcess::Chrome(chrome),
@@ -831,13 +838,13 @@ impl TeardownQueue {
     ) -> impl std::future::Future<Output = Result<(), String>> + 'static {
         let pending = self.pending.clone();
         let (tx, rx) = oneshot::channel();
-        let mut workers = self.workers.lock().unwrap();
+        let mut workers = teardown_lock(&self.workers);
         while workers.try_join_next().is_some() {}
         workers.spawn_blocking(move || {
             let mut result = Ok(());
             for mut process in batch {
                 if let Err(error) = process.kill() {
-                    pending.handles.lock().unwrap().push(process);
+                    teardown_lock(&pending.handles).push(process);
                     result = result.and(Err(error));
                 }
             }
@@ -867,7 +874,11 @@ impl TeardownQueue {
     }
 
     pub(super) async fn join_workers(&mut self) {
-        while self.workers.get_mut().unwrap().join_next().await.is_some() {}
+        let workers = self
+            .workers
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while workers.join_next().await.is_some() {}
     }
 
     pub(super) async fn retry(&mut self) -> Result<(), String> {
@@ -887,6 +898,8 @@ pub(super) enum SessionProcess {
 
 /// Keep process ownership with the daemon across cancellable protocol operations.
 pub(super) struct ProcessGuard<'a, T: Into<PendingTeardown>> {
+    // Only ready(self) and Drop can take this value. Both consume the guard,
+    // so get and ready always see the Some installed by new.
     process: Option<T>,
     pending: Option<&'a TeardownQueue>,
 }
@@ -907,14 +920,14 @@ impl<'a, T: Into<PendingTeardown>> ProcessGuard<'a, T> {
         self.process.take().expect("guard owns the process")
     }
 
-    pub(super) async fn failed(mut self, message: String) -> String {
-        let process = self.process.take().expect("guard owns the process");
-        match self
-            .pending
-            .expect("startup has a retry owner")
-            .stop(process.into())
-            .await
-        {
+    pub(super) async fn failed(self, message: String) -> String {
+        let pending = self.pending;
+        let process = self.ready().into();
+        let cleanup = match pending {
+            Some(queue) => queue.stop(process).await,
+            None => process.finish().await,
+        };
+        match cleanup {
             Ok(()) => message,
             Err(cleanup) => format!("{message}; {cleanup}"),
         }
@@ -924,13 +937,11 @@ impl<'a, T: Into<PendingTeardown>> ProcessGuard<'a, T> {
 impl<T: Into<PendingTeardown>> Drop for ProcessGuard<'_, T> {
     fn drop(&mut self) {
         if let Some(process) = self.process.take() {
-            let process = process.into();
             match self.pending {
-                Some(pending) => pending.push(process),
-                None => {
-                    // Standalone close was cancelled. No daemon can retry.
-                    tokio::task::spawn_blocking(move || drop(process));
-                }
+                Some(pending) => pending.push(process.into()),
+                // Standalone cancellation has no retry owner. Reap here even
+                // inside a LocalSet or after the runtime has shut down.
+                None => drop(process),
             }
         }
     }
@@ -969,11 +980,22 @@ impl PendingTeardown {
             Self::Startup(child) => child.kill_tree(),
         }
     }
+
+    /// A standalone operation has no retry queue. Report cleanup failures to
+    /// the caller and leave Drop only the resources that are still owned.
+    async fn finish(self) -> Result<(), String> {
+        tokio::task::spawn_blocking(move || match self {
+            Self::Browser(mut process) => process.kill_and_wait(),
+            Self::Session(SessionProcess::Driver(driver)) => driver.finish_process(),
+            Self::Session(SessionProcess::Firefox(mut firefox)) => firefox.finish_process(),
+            Self::Startup(mut child) => child.finish_tree(),
+        })
+        .await
+        .unwrap_or_else(|error| Err(format!("could not join the browser kill task: {error}")))
+    }
 }
 
 impl SessionProcess {
-    /// A standalone close has no retry owner. Finish the group once, leaving
-    /// only the direct child for Drop if that attempt fails.
     pub(super) async fn finish(
         result: Result<(), String>,
         process: Option<Self>,
@@ -981,12 +1003,7 @@ impl SessionProcess {
         let Some(process) = process else {
             return result;
         };
-        let cleanup = tokio::task::spawn_blocking(move || match process {
-            Self::Driver(driver) => driver.finish_process(),
-            Self::Firefox(mut firefox) => firefox.finish_process(),
-        })
-        .await
-        .unwrap_or_else(|error| Err(format!("could not join the browser kill task: {error}")));
+        let cleanup = PendingTeardown::Session(process).finish().await;
         combine_close_results(result, cleanup)
     }
 }

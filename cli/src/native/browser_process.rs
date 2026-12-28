@@ -601,13 +601,15 @@ impl GroupChild {
     }
 
     /// Final teardown when no caller can take the process back. Keep the
-    /// reservation throughout this attempt and reap the direct child before
-    /// its owner can remove its profile, even if group cleanup failed.
+    /// group reserved until just before reaping the leader, including when
+    /// group cleanup fails and only the direct child can be stopped.
     pub(crate) fn finish_tree(&mut self) -> Result<(), String> {
         #[cfg(unix)]
         {
-            let result = kill_group_and_wait(&mut self.child, &mut self.group.take());
+            let result = kill_group_and_wait(&mut self.child, &mut self.group);
             if result.is_err() && self.child.kill().is_ok() {
+                // Drop must never signal a group whose ID could be reused.
+                self.group = None;
                 let _ = self.child.wait();
             }
             result
@@ -1127,6 +1129,46 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn cancelled_standalone_close_reaps_before_returning() {
+        fn check() {
+            let child = GroupChild::spawn(Command::new("sleep").arg("30")).unwrap();
+            let id = child.id();
+            drop(ProcessGuard::new(child, None));
+            assert_eq!(
+                leader_exited(id).unwrap_err().raw_os_error(),
+                Some(libc::ECHILD)
+            );
+        }
+
+        check();
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async { check() });
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async { tokio::spawn(async { check() }).await.unwrap() });
+        tokio::task::LocalSet::new().block_on(&runtime, async { check() });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn final_teardown_retires_the_group_before_reaping_on_error() {
+        let (mut child, mut helper) = GroupChild::exited_with_zombie();
+        let result = child.finish_tree();
+        helper.wait().unwrap();
+        assert!(result.unwrap_err().contains("browser process group"));
+        assert!(child.group.is_none());
+        assert_eq!(
+            leader_exited(child.id()).unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn startup_cleanup_waits_for_the_blocking_pool() {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1154,6 +1196,23 @@ mod tests {
                 failure.await;
                 assert!(!crate::connection::is_pid_alive(id));
             });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn standalone_startup_failure_reports_cleanup_error() {
+        let (child, mut helper) = GroupChild::exited_with_zombie();
+        let id = child.id();
+        let failure = ProcessGuard::new(child, None)
+            .failed("startup".into())
+            .await;
+        helper.wait().unwrap();
+        assert!(failure.starts_with("startup; "), "{failure}");
+        assert!(failure.contains("browser process group"), "{failure}");
+        assert_eq!(
+            leader_exited(id).unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
     }
 
     #[cfg(target_os = "macos")]

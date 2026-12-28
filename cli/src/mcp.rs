@@ -5222,19 +5222,22 @@ fn spawn_reader<R: io::Read + Send + 'static>(
 
 #[cfg(unix)]
 fn wait_for_child_exit_nowait(pid: libc::pid_t) -> io::Result<()> {
+    if pid <= 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "child PID must be positive",
+        ));
+    }
+    let id = libc::id_t::try_from(pid)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid child PID"))?;
+    // SAFETY: siginfo_t is a C record of integers and raw pointers, all of
+    // which admit zero. waitid writes the exit information before use.
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     loop {
         // SAFETY: `info` is valid writable storage for `siginfo_t`; `P_PID`
         // targets the caller's live, un-reaped child process and `WNOWAIT`
         // leaves reaping to the caller after the waiter thread joins.
-        let rc = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                pid as libc::id_t,
-                &mut info,
-                libc::WEXITED | libc::WNOWAIT,
-            )
-        };
+        let rc = unsafe { libc::waitid(libc::P_PID, id, &mut info, libc::WEXITED | libc::WNOWAIT) };
         if rc == 0 {
             return Ok(());
         }
@@ -5252,7 +5255,8 @@ fn wait_for_child_with_timeout(
 ) -> Result<(Option<std::process::ExitStatus>, bool), String> {
     #[cfg(unix)]
     {
-        let pid = child.id() as libc::pid_t;
+        let pid = crate::connection::positive_pid(child.id())
+            .ok_or_else(|| format!("invalid child PID: {}", child.id()))?;
         let (exit_tx, exit_rx) = std::sync::mpsc::channel();
         let waiter = thread::spawn(move || {
             let _ = exit_tx.send(wait_for_child_exit_nowait(pid));
@@ -7000,6 +7004,17 @@ mod tests {
         let run = run_command(command, None, 25_000).expect("run_command should succeed");
         assert!(run.stdout.contains("ready"), "stdout: {:?}", run.stdout);
         assert!(started.elapsed() < Duration::from_secs(15));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_rejects_nonpositive_wait_ids() {
+        for pid in [-1, 0] {
+            assert_eq!(
+                wait_for_child_exit_nowait(pid).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
     }
 
     #[cfg(unix)]

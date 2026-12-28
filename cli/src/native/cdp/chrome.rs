@@ -1093,6 +1093,8 @@ fn install_lifetime_pipe(cmd: &mut Command) -> std::io::Result<OwnedFd> {
         if fd == -1 {
             return Err(std::io::Error::last_os_error());
         }
+        // SAFETY: The successful F_DUPFD_CLOEXEC above created a distinct,
+        // open descriptor. This is its first and only transfer to an owner.
         chrome_end = unsafe { OwnedFd::from_raw_fd(fd) };
     }
     // SAFETY: the closure owns its source fd through spawn and calls only
