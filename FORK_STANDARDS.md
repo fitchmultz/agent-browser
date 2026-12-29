@@ -4,13 +4,13 @@ This fork applies [Agentic Engineering Baseline v1.5](https://fitchhub.com/stand
 
 ## Ownership
 
-- Tier 1: Keep upstream files, including `AGENTS.md`, `cli/Cargo.toml`, `cli/Cargo.lock`, and `cli/tests/cli_integration/session_limit_cli.rs`, on their native checks. Do not reformat them or include them in new fork lint configurations.
+- Tier 1: Keep upstream files, including `AGENTS.md` and `cli/tests/cli_integration/session_limit_cli.rs`, on their native checks. Do not reformat them or include them in new fork lint configurations.
 - Tier 2: The fork owns `AGENTS.override.md` and `FORK_STANDARDS.md`. Apply the full baseline to these files and to new files and crates, including substantial new subsystems extracted from patches. There are no fork-owned crates.
 - Tier 3: Keep the upstream lint and format profiles on the [mixed targets](#mixed-targets). Enforce machine-verifiable invariants, zero undefined behavior, deterministic lifetimes, and minimal surface area on every fork hunk and its interfaces. This ownership rule requires no waiver.
 
 ## Rust targets and tools
 
-The single Rust 2021 package in `cli/Cargo.toml` builds the `agent-browser` binary, including its Tokio daemon and Unix FFI. Apply the CLI, async, and systems profiles at changed interfaces. Keep upstream's edition, Cargo lint settings, dependencies, and rustfmt defaults. The package declares no feature combinations, library target, or minimum Rust version. Test the default configuration, including binary unit tests and the `cli_integration` and `poppy_join_cli` integration targets. The build script and unmodified tests remain upstream-owned.
+The single Rust 2021 package in `cli/Cargo.toml` builds the `agent-browser` binary, including its Tokio daemon and Unix FFI. Apply the CLI, async, and systems profiles at changed interfaces. Keep upstream's edition, Cargo lint settings, and rustfmt defaults. Keep the default features of `image` so existing screenshot baselines still decode. The package declares no feature combinations, library target, or minimum Rust version. Test the default configuration, including binary unit tests and the `cli_integration` and `poppy_join_cli` integration targets. The build script and unmodified tests remain upstream-owned.
 
 - Native CI executes tests on `x86_64-unknown-linux-gnu` and `aarch64-apple-darwin`. Run the native commands below on each supported host. Build Linux artifacts for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, and `aarch64-unknown-linux-musl`. Cross-compilation alone does not verify runtime behavior.
 - CI tracks stable Rust. The adoption check on Apple Silicon resolved rustc, rustdoc, and Cargo 1.101.0, Clippy 0.1.101, rustfmt 1.12.0-stable, and locked Tokio 1.49.0. The Linux cross-build image uses Rust 1.88.
@@ -58,14 +58,14 @@ Recheck on every upstream sync or toolchain change. When the probe passes on the
 
 ## Mixed targets
 
-Compare the fork to the common ancestor with `git diff --name-status upstream/main...HEAD`. At adoption the fork point was `879d395ebe80cb7f81d4725341d76e478bbc7844`. A direct `git diff upstream/main` also shows upstream-only changes. For example, [upstream's screenshot diff update](https://github.com/vercel-labs/agent-browser/commit/9e068c8645f512f8854337d19bb93e831ac10979) changed `cli/Cargo.toml` and `cli/Cargo.lock` after the fork point. Both files remain byte-identical to the common ancestor. Refresh this inventory when the patch changes.
+Compare the fork to the common ancestor with `git diff --name-status upstream/main...HEAD`. This inventory uses upstream commit `e461e8e92fc8b90d1952259f52b0351045ee6594`. Refresh it when the patch changes.
 
 ```bash
-git diff --exit-code upstream/main...HEAD -- AGENTS.md cli/Cargo.toml cli/Cargo.lock cli/tests/cli_integration/session_limit_cli.rs
+git diff --exit-code upstream/main...HEAD -- AGENTS.md cli/tests/cli_integration/session_limit_cli.rs
 tail -c "$(wc -c < AGENTS.md)" AGENTS.override.md | cmp - AGENTS.md
 ```
 
-### Modified Rust files (50)
+### Modified Rust files (53)
 
 - `cli/src/admission.rs`
 - `cli/src/commands.rs`
@@ -91,10 +91,11 @@ tail -c "$(wc -c < AGENTS.md)" AGENTS.override.md | cmp - AGENTS.md
 - `cli/src/native/cdp/obscura.rs`
 - `cli/src/native/cdp/types.rs`
 - `cli/src/native/daemon.rs`
+- `cli/src/native/diff.rs`
 - `cli/src/native/e2e_tests.rs`
+- `cli/src/native/interaction.rs`
 - `cli/src/native/parity_tests.rs`
 - `cli/src/native/poppy.rs`
-- `cli/src/native/recording.rs`
 - `cli/src/native/snapshot.rs`
 - `cli/src/native/state.rs`
 - `cli/src/native/stream/cdp_loop.rs`
@@ -109,16 +110,18 @@ tail -c "$(wc -c < AGENTS.md)" AGENTS.override.md | cmp - AGENTS.md
 - `cli/src/native/webdriver/backend.rs`
 - `cli/src/native/webdriver/driver.rs`
 - `cli/src/output.rs`
+- `cli/src/pip.rs`
 - `cli/src/session_settings/attach.rs`
 - `cli/src/session_settings/plan.rs`
 - `cli/src/session_settings/running.rs`
 - `cli/src/session_settings/seed.rs`
 - `cli/src/session_settings/spec.rs`
 - `cli/src/session_settings/tests.rs`
+- `cli/tests/cli_integration/dashboard_cli.rs`
 - `cli/tests/cli_integration/pin_tab_cli.rs`
 - `cli/tests/cli_integration/session_files_cli.rs`
 
-### Other modified files (40)
+### Other modified files (44)
 
 - `.github/workflows/ci.yml`
 - `.github/workflows/release.yml`
@@ -126,11 +129,14 @@ tail -c "$(wc -c < AGENTS.md)" AGENTS.override.md | cmp - AGENTS.md
 - `README.md`
 - `agent-browser.schema.json`
 - `bin/agent-browser.js`
+- `cli/Cargo.lock`
+- `cli/Cargo.toml`
 - `docker/Dockerfile.build`
 - `docker/docker-compose.yml`
 - `docs/content/docs/cdp-mode.mdx`
 - `docs/content/docs/commands.mdx`
 - `docs/content/docs/configuration.mdx`
+- `docs/content/docs/diffing.mdx`
 - `docs/content/docs/engines/chrome.mdx`
 - `docs/content/docs/index.mdx`
 - `docs/content/docs/installation.mdx`
@@ -146,6 +152,7 @@ tail -c "$(wc -c < AGENTS.md)" AGENTS.override.md | cmp - AGENTS.md
 - `packages/@agent-browser/sandbox/mcp-tools.json`
 - `pnpm-lock.yaml`
 - `scripts/build-all-platforms.sh`
+- `scripts/build-pip.sh`
 - `scripts/copy-native.js`
 - `scripts/link-native.js`
 - `scripts/native.js`

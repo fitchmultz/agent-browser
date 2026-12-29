@@ -213,6 +213,18 @@ jobs:
           path: artifacts/${{ matrix.binary }}
           retention-days: 7
 
+      - name: Build PiP helper
+        if: matrix.binary == 'agent-browser-darwin-arm64'
+        run: bash scripts/build-pip.sh
+
+      - name: Upload PiP helper
+        if: matrix.binary == 'agent-browser-darwin-arm64'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: agent-browser-pip-darwin
+          path: bin/agent-browser-pip-darwin
+          retention-days: 7
+
   publish-packages:
     name: Publish packages to npm
     needs: [check-release, build-binaries]
@@ -355,7 +367,12 @@ jobs:
       - name: Verify binaries exist
         run: |
           shopt -s nullglob
-          binaries=(bin/agent-browser-*)
+          helper=bin/agent-browser-pip-darwin
+          if [[ ! -s "$helper" || ! -x "$helper" ]]; then
+            echo "Error: Missing or unusable macOS PiP helper: $helper"
+            exit 1
+          fi
+          binaries=(bin/agent-browser-{darwin,linux}-*)
           packages=(packages/@agent-browser/cli-*)
           if (( ${#binaries[@]} != ${#packages[@]} )); then
             echo "Error: Expected ${#packages[@]} binaries, found ${#binaries[@]}"

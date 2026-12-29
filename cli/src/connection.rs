@@ -212,6 +212,15 @@ pub fn is_agent_browser_process(pid: u32) -> bool {
 }
 
 fn check_agent_browser_process(pid: u32) -> std::io::Result<bool> {
+    process_image_matches(pid, |name| {
+        name.to_ascii_lowercase().starts_with("agent-browser")
+    })
+}
+
+pub(crate) fn process_image_matches(
+    pid: u32,
+    matches: impl FnOnce(&str) -> bool,
+) -> std::io::Result<bool> {
     let path: Option<String>;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
@@ -266,10 +275,7 @@ fn check_agent_browser_process(pid: u32) -> std::io::Result<bool> {
         path = None;
     }
     let path = path.ok_or(std::io::ErrorKind::Unsupported)?;
-    Ok(path
-        .rsplit(['/', '\\'])
-        .next()
-        .is_some_and(|n| n.to_ascii_lowercase().starts_with("agent-browser")))
+    Ok(path.rsplit(['/', '\\']).next().is_some_and(matches))
 }
 
 /// A currently-running daemon session discovered by [`walk_daemons`].
@@ -1079,12 +1085,12 @@ pub(crate) fn prevent_stdio_handle_inheritance() {
 /// Exclusive hold on a session's `.lock` file, released when dropped or when
 /// the process exits. The file is opened close-on-exec, so a spawned daemon
 /// does not keep the lock. On Unix the file is owner-only (0600).
-struct SpawnLock {
+pub(crate) struct SpawnLock {
     _file: fs::File,
 }
 
 impl SpawnLock {
-    fn acquire(session: &str) -> Result<Self, String> {
+    pub(crate) fn acquire(session: &str) -> Result<Self, String> {
         let socket_dir = get_socket_dir();
         fs::create_dir_all(&socket_dir)
             .map_err(|e| format!("Failed to create socket directory: {}", e))?;

@@ -6,6 +6,7 @@ import { useSetAtom } from "jotai/react";
 import type {
   ActivityEvent,
   ConsoleEntry,
+  PointerMessage,
   StreamMessage,
   TabInfo,
 } from "@/types";
@@ -20,6 +21,8 @@ const MAX_EVENTS = 500;
 // ---------------------------------------------------------------------------
 
 export interface StreamFrame {
+  port: number;
+  source: WebSocket;
   data: string;
   deviceWidth: number;
   deviceHeight: number;
@@ -39,6 +42,7 @@ export const consoleLogsAtom = atom<ConsoleEntry[]>([]);
 export const streamTabsAtom = atom<TabInfo[]>([]);
 export const streamEngineAtom = atom("");
 export const wsRefAtom = atom<WebSocket | null>(null);
+export const pointerAtom = atom<PointerMessage | null>(null);
 
 // ---------------------------------------------------------------------------
 // Derived atoms
@@ -95,6 +99,7 @@ export function useStreamSync(port: number) {
   const setTabs = useSetAtom(streamTabsAtom);
   const setEngine = useSetAtom(streamEngineAtom);
   const setWsRef = useSetAtom(wsRefAtom);
+  const setPointer = useSetAtom(pointerAtom);
   const setTabCache = useSetAtom(tabCacheAtom);
   const setEngineCache = useSetAtom(engineCacheAtom);
 
@@ -134,10 +139,12 @@ export function useStreamSync(port: number) {
     setWsRef(ws);
 
     ws.onopen = () => {
+      if (wsRef.current !== ws) return;
       retryCountRef.current = 0;
       setConnected(true);
     };
 
+    // A socket replaced by a port change must not reconnect or write state.
     ws.onclose = () => {
       if (wsRef.current !== ws) return;
       setConnected(false);
@@ -152,6 +159,7 @@ export function useStreamSync(port: number) {
     };
 
     ws.onmessage = (event) => {
+      if (wsRef.current !== ws) return;
       let msg: StreamMessage;
       try {
         msg = JSON.parse(event.data);
@@ -162,6 +170,8 @@ export function useStreamSync(port: number) {
       switch (msg.type) {
         case "frame":
           setFrame({
+            port,
+            source: ws,
             data: msg.data,
             deviceWidth: msg.metadata?.deviceWidth ?? 0,
             deviceHeight: msg.metadata?.deviceHeight ?? 0,
@@ -235,6 +245,10 @@ export function useStreamSync(port: number) {
           );
           break;
 
+        case "pointer":
+          setPointer(msg);
+          break;
+
         case "clipboard":
           if (shouldWriteClipboardText(msg.text)) {
             navigator.clipboard?.writeText(msg.text).catch(() => {});
@@ -245,7 +259,7 @@ export function useStreamSync(port: number) {
           break;
       }
     };
-  }, [port, setWsRef, setConnected, setBrowserConnected, setScreencasting, setRecording, setVpWidth, setVpHeight, setFrame, setEvents, setConsoleLogs, setTabs, setEngine, setTabCache, setEngineCache]);
+  }, [port, setWsRef, setConnected, setBrowserConnected, setScreencasting, setRecording, setVpWidth, setVpHeight, setFrame, setEvents, setConsoleLogs, setTabs, setEngine, setTabCache, setEngineCache, setPointer]);
 
   useEffect(() => {
     connect();
