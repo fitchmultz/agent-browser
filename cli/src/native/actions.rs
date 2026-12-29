@@ -27107,10 +27107,12 @@ pub(crate) mod tests {
             "AGENT_BROWSER_SOCKET_DIR",
             "XDG_RUNTIME_DIR",
             "AGENT_BROWSER_SESSION",
+            "AGENT_BROWSER_PIN_TAB",
         ]);
         let dir = tempfile::tempdir().unwrap();
         guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
         guard.remove("XDG_RUNTIME_DIR");
+        guard.remove("AGENT_BROWSER_PIN_TAB");
         // Tests that do not take the env lock write `default.target` into whatever
         // socket dir is current, so this binding lives under its own session name.
         guard.set("AGENT_BROWSER_SESSION", "pin-false-read-from-disk");
@@ -27891,9 +27893,13 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn ordinary_commands_keep_the_active_webdriver_session() {
-        let guard = EnvGuard::new(&["AGENT_BROWSER_EXECUTABLE_PATH", "AGENT_BROWSER_PROVIDER"]);
+        let guard = EnvGuard::clear_prefix(
+            "AGENT_BROWSER_",
+            &["AGENT_BROWSER_SOCKET_DIR", "AGENT_BROWSER_EXECUTABLE_PATH"],
+        );
+        let _dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", _dir.path().to_str().unwrap());
         guard.set("AGENT_BROWSER_EXECUTABLE_PATH", "/missing/chrome-for-test");
-        guard.remove("AGENT_BROWSER_PROVIDER");
         let (port, server) = start_webdriver_response_server(vec![
             (
                 "/session/test-session/url",
@@ -34316,12 +34322,12 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn test_read_without_url_blocks_disallowed_active_tab_before_content() {
+        let (_env, mut state) = isolated_state();
         let (port, server) = start_webdriver_response_server(vec![(
             "/session/test-session/url",
             json!({ "value": "https://evil.example/private" }),
         )])
         .await;
-        let mut state = DaemonState::new();
         state.webdriver = Some(WebDriverSession::new(
             crate::native::webdriver::client::WebDriverClient::new_stub_with_session(
                 port,
@@ -34345,12 +34351,12 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn test_read_without_url_uses_session_domain_filter_before_content() {
+        let (_env, mut state) = isolated_state();
         let (port, server) = start_webdriver_response_server(vec![(
             "/session/test-session/url",
             json!({ "value": "https://evil.example/private" }),
         )])
         .await;
-        let mut state = DaemonState::new();
         {
             let mut df = state.domain_filter.write().await;
             *df = Some(DomainFilter::new("example.com"));
@@ -34377,6 +34383,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn test_read_without_url_allows_matching_active_tab() {
+        let (_env, mut state) = isolated_state();
         let (port, server) = start_webdriver_response_server(vec![
             (
                 "/session/test-session/url",
@@ -34388,7 +34395,6 @@ pub(crate) mod tests {
             ),
         ])
         .await;
-        let mut state = DaemonState::new();
         state.webdriver = Some(WebDriverSession::new(
             crate::native::webdriver::client::WebDriverClient::new_stub_with_session(
                 port,
@@ -39892,7 +39898,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
 
     #[tokio::test]
     async fn a_browserless_command_stores_capture_without_failing_on_a_fresh_daemon() {
-        let mut state = DaemonState::new();
+        let (_env, mut state) = isolated_state();
         let response = execute_command(
             &json!({
                 "id": "list",
@@ -40111,7 +40117,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
 
     #[tokio::test]
     async fn in_place_capture_refuses_a_non_cdp_backend_and_keeps_it_alive() {
-        let mut state = DaemonState::new();
+        let (_env, mut state) = isolated_state();
         state.webdriver = Some(WebDriverSession::stub());
         let patch = Patch::from_entries([(Key::Capture, Requested::Set(json!(["flow"])))]);
 
@@ -40134,7 +40140,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
 
     #[tokio::test]
     async fn firefox_rejects_flow_capture_before_launch() {
-        let mut state = DaemonState::new();
+        let (_env, mut state) = isolated_state();
 
         let response = execute_command(
             &json!({
@@ -42114,18 +42120,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
     /// A daemon state built from defaults, holding the env lock with every
     /// AGENT_BROWSER_* variable cleared so no other test's settings leak in.
     fn isolated_state() -> (IsolatedEnv, DaemonState) {
-        let mut names: Vec<String> = std::env::vars()
-            .map(|(name, _)| name)
-            .filter(|name| name.starts_with("AGENT_BROWSER_"))
-            .collect();
-        if !names.iter().any(|name| name == "AGENT_BROWSER_SOCKET_DIR") {
-            names.push("AGENT_BROWSER_SOCKET_DIR".to_string());
-        }
-        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        let guard = EnvGuard::new(&refs);
-        for name in &refs {
-            guard.remove(name);
-        }
+        let guard = EnvGuard::clear_prefix("AGENT_BROWSER_", &["AGENT_BROWSER_SOCKET_DIR"]);
         // Session files go to a scratch directory, never the user's.
         let dir = tempfile::tempdir().unwrap();
         guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());

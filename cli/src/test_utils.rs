@@ -22,6 +22,31 @@ impl<'a> EnvGuard<'a> {
         Self { _lock: lock, vars }
     }
 
+    /// Locks [`ENV_MUTEX`], snapshots every variable starting with `prefix`
+    /// plus any names in `extra`, and removes all of them until drop.
+    pub fn clear_prefix(prefix: &str, extra: &[&str]) -> Self {
+        let lock = ENV_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut names: Vec<String> = std::env::vars()
+            .map(|(name, _)| name)
+            .filter(|name| name.starts_with(prefix))
+            .collect();
+        for &name in extra {
+            if !names.iter().any(|existing| existing == name) {
+                names.push(name.to_string());
+            }
+        }
+        let vars: Vec<(String, Option<String>)> = names
+            .iter()
+            .map(|name| (name.clone(), std::env::var(name).ok()))
+            .collect();
+        for (name, _) in &vars {
+            std::env::remove_var(name);
+        }
+        Self { _lock: lock, vars }
+    }
+
     pub fn set(&self, name: &str, value: &str) {
         debug_assert!(
             self.vars.iter().any(|(n, _)| n == name),

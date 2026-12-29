@@ -7575,6 +7575,8 @@ async fn e2e_relaunch_keeps_session_setup() {
 #[tokio::test]
 #[ignore]
 async fn e2e_attach_starts_without_the_local_session_setup() {
+    let (guard, _sock_dir) = binding_test_env();
+    guard.set("AGENT_BROWSER_SESSION", "attach-setup-host");
     let mut external = DaemonState::new();
     let resp = execute_command(
         &json!({ "id": "1", "action": "launch", "headless": true }),
@@ -7593,6 +7595,7 @@ async fn e2e_attach_starts_without_the_local_session_setup() {
         .parse()
         .unwrap();
 
+    guard.set("AGENT_BROWSER_SESSION", "attach-setup-client");
     let mut state = DaemonState::new();
     let resp = execute_command(
         &json!({ "id": "2", "action": "launch", "headless": true }),
@@ -9268,6 +9271,8 @@ async fn e2e_save_state_includes_attached_session_origin() {
     let s1 = spawn_page(l1, "host");
     let s2 = spawn_page(l2, "attached");
 
+    let (guard, _sock_dir) = binding_test_env();
+    guard.set("AGENT_BROWSER_SESSION", "save-state-host");
     let mut host = DaemonState::new();
     assert_success(
         &execute_command(
@@ -9295,6 +9300,7 @@ async fn e2e_save_state_includes_attached_session_origin() {
     let ws_url = get_data(&cdp_resp)["cdpUrl"].as_str().unwrap().to_string();
 
     // Attached session opens origin p2 in a separate tab and stores a token there.
+    guard.set("AGENT_BROWSER_SESSION", "save-state-attached");
     let mut attached = DaemonState::new();
     assert_success(
         &execute_command(
@@ -38178,6 +38184,8 @@ async fn e2e_poppy_join_refuses_external_cdp_browser() {
     });
 
     // Launch a separate Chrome instance to simulate an external --cdp browser.
+    let (guard, _sock_dir) = binding_test_env();
+    guard.set("AGENT_BROWSER_SESSION", "poppy-external-host");
     let mut external = DaemonState::new();
     let ext_launch = execute_command(
         &json!({
@@ -38199,6 +38207,7 @@ async fn e2e_poppy_join_refuses_external_cdp_browser() {
         .parse()
         .unwrap();
 
+    guard.set("AGENT_BROWSER_SESSION", "poppy-external-client");
     let mut state = DaemonState::new();
     let attach = execute_command(
         &json!({ "id": "2", "action": "launch", "cdpPort": port }),
