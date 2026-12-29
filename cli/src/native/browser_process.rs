@@ -319,7 +319,7 @@ const GROUP_EXIT_TIMEOUT: Duration = Duration::from_millis(1500);
 #[cfg(unix)]
 const GROUP_EXIT_POLL: Duration = Duration::from_millis(25);
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 #[derive(Debug, PartialEq)]
 struct LinuxProcessStat {
     ppid: u32,
@@ -329,7 +329,7 @@ struct LinuxProcessStat {
 
 /// /proc/pid/stat fields 3-5 and 20. The parenthesized command can contain spaces,
 /// closing parentheses and non-UTF-8 bytes. Only the suffix is ASCII.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 fn linux_process_stat(stat: &[u8]) -> Option<LinuxProcessStat> {
     let end = stat.iter().rposition(|&byte| byte == b')')?;
     let mut fields = std::str::from_utf8(&stat[end + 1..])
@@ -355,16 +355,16 @@ pub(crate) fn process_exited_or_zombie(pid: u32) -> bool {
     }
     // In a container without an init, signal zero can find an adopted
     // helper indefinitely after its last thread exits.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     return std::fs::read(format!("/proc/{pid}/stat"))
         .ok()
         .and_then(|stat| linux_process_stat(&stat))
         .is_some_and(|stat| stat.dead);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     false
 }
 
-#[cfg(any(target_os = "linux", all(test, unix)))]
+#[cfg(any(target_os = "linux", target_os = "android", all(test, unix)))]
 fn linux_can_skip_pid(
     error: std::io::Error,
     unrelated_uid: impl FnOnce() -> std::io::Result<bool>,
@@ -388,7 +388,7 @@ fn linux_can_skip_pid(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn only_zombies_in_group(pgid: i32) -> std::io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
     // A container's PID 1 may never reap adopted helpers. Signal zero still
@@ -448,13 +448,13 @@ fn group_exited(pgid: i32) -> std::io::Result<bool> {
     }
     // SAFETY: Signal zero only checks for remaining members of this group.
     if unsafe { libc::kill(-pgid, 0) } == 0 {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         return only_zombies_in_group(pgid);
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         return Ok(false);
     }
     let error = std::io::Error::last_os_error();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     if error.raw_os_error() == Some(libc::EPERM) {
         return Ok(false);
     }
@@ -933,7 +933,7 @@ mod tests {
             !only_zombie_leader(pgid),
             "a helper still belongs to the group"
         );
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         assert!(!group_exited(pgid).unwrap(), "the helper is still alive");
         assert!(helper.try_wait().unwrap().is_none());
         if matches!(leader.try_wait(), Ok(Some(_))) {
@@ -1004,7 +1004,7 @@ mod tests {
         }
 
         let result = leader.kill_tree();
-        if cfg!(target_os = "linux") {
+        if cfg!(any(target_os = "linux", target_os = "android")) {
             result.expect("an unreaped zombie must not block teardown");
             assert!(leader.group.is_none());
         } else {
