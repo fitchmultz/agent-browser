@@ -367,7 +367,12 @@ jobs:
       - name: Verify binaries exist
         run: |
           shopt -s nullglob
-          binaries=(bin/agent-browser-*)
+          helper=bin/agent-browser-pip-darwin
+          if [[ ! -s "$helper" || ! -x "$helper" ]]; then
+            echo "Error: Missing or unusable macOS PiP helper: $helper"
+            exit 1
+          fi
+          binaries=(bin/agent-browser-{darwin,linux}-*)
           packages=(packages/@agent-browser/cli-*)
           if (( ${#binaries[@]} != ${#packages[@]} )); then
             echo "Error: Expected ${#packages[@]} binaries, found ${#binaries[@]}"

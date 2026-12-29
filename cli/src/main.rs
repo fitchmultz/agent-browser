@@ -2147,17 +2147,14 @@ fn main() {
 
     // Handle pip subcommand
     if clean.first().map(|s| s.as_str()) == Some("pip") {
-        match pip::parse_pip_command(&clean[1..]) {
-            Ok(pip::PipCommand::Stop) => run_pip_stop(flags.json),
-            Ok(pip::PipCommand::Open { port }) => run_pip_open(port, flags.json),
-            Err(error) => {
-                if flags.json {
-                    print_json_error(error);
-                } else {
-                    eprintln!("{} {}", color::error_indicator(), error);
-                }
-                exit(1);
-            }
+        let command = pip::parse_pip_command(&clean[1..])
+            .unwrap_or_else(|error| exit_with_error(error, flags.json));
+        // Opening PiP can start the dashboard, so its singleton needs a separate lock.
+        let _lock = connection::SpawnLock::acquire("pip.window")
+            .unwrap_or_else(|error| exit_with_error(error, flags.json));
+        match command {
+            pip::PipCommand::Stop => run_pip_stop(flags.json),
+            pip::PipCommand::Open { port } => run_pip_open(port, flags.json),
         }
         return;
     }
