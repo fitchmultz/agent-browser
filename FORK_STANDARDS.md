@@ -58,7 +58,7 @@ Recheck on every upstream sync or toolchain change. When the probe passes on the
 
 ## Mixed targets
 
-Compare the fork to the common ancestor with `git diff --name-status upstream/main...HEAD`. At adoption the fork point was `879d395ebe80cb7f81d4725341d76e478bbc7844`. A direct `git diff upstream/main` also shows upstream-only changes. For example, [upstream's screenshot diff update](https://github.com/vercel-labs/agent-browser/commit/9e068c8645f512f8854337d19bb93e831ac10979) changed `cli/Cargo.toml` and `cli/Cargo.lock` after the fork point. Both files remain byte-identical to the common ancestor. Refresh this inventory when the patch changes.
+Compare the fork to the common ancestor with `git diff --name-status upstream/main...HEAD`. This inventory uses upstream commit `e461e8e92fc8b90d1952259f52b0351045ee6594`. Refresh it when the patch changes.
 
 ```bash
 git diff --exit-code upstream/main...HEAD -- AGENTS.md cli/Cargo.toml cli/Cargo.lock cli/tests/cli_integration/session_limit_cli.rs
@@ -94,7 +94,6 @@ tail -c "$(wc -c < AGENTS.md)" AGENTS.override.md | cmp - AGENTS.md
 - `cli/src/native/e2e_tests.rs`
 - `cli/src/native/parity_tests.rs`
 - `cli/src/native/poppy.rs`
-- `cli/src/native/recording.rs`
 - `cli/src/native/snapshot.rs`
 - `cli/src/native/state.rs`
 - `cli/src/native/stream/cdp_loop.rs`
@@ -109,6 +108,7 @@ tail -c "$(wc -c < AGENTS.md)" AGENTS.override.md | cmp - AGENTS.md
 - `cli/src/native/webdriver/backend.rs`
 - `cli/src/native/webdriver/driver.rs`
 - `cli/src/output.rs`
+- `cli/src/pip.rs`
 - `cli/src/session_settings/attach.rs`
 - `cli/src/session_settings/plan.rs`
 - `cli/src/session_settings/running.rs`
@@ -118,7 +118,7 @@ tail -c "$(wc -c < AGENTS.md)" AGENTS.override.md | cmp - AGENTS.md
 - `cli/tests/cli_integration/pin_tab_cli.rs`
 - `cli/tests/cli_integration/session_files_cli.rs`
 
-### Other modified files (40)
+### Other modified files (41)
 
 - `.github/workflows/ci.yml`
 - `.github/workflows/release.yml`
@@ -146,6 +146,7 @@ tail -c "$(wc -c < AGENTS.md)" AGENTS.override.md | cmp - AGENTS.md
 - `packages/@agent-browser/sandbox/mcp-tools.json`
 - `pnpm-lock.yaml`
 - `scripts/build-all-platforms.sh`
+- `scripts/build-pip.sh`
 - `scripts/copy-native.js`
 - `scripts/link-native.js`
 - `scripts/native.js`
