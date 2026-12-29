@@ -167,11 +167,8 @@ export default function PipPage() {
   const connected = streamConnected && browserConnected;
 
   const mainRef = useRef<HTMLElement>(null);
-  const frameAreaRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const [size, setSize] = useState({ width: 0, height: 0 });
-  const [bitmapSize, setBitmapSize] = useState({ width: 0, height: 0, cssWidth: 0 });
-  const drawnFrame = useRef<(typeof bitmapSize & { source: WebSocket }) | null>(null);
+  const drawnFrame = useRef<{ source: WebSocket; width: number; height: number; cssWidth: number } | null>(null);
   const [action, setAction] = useState<string | null>(null);
   const [pillVisible, setPillVisible] = useState(false);
   const [chromeVisible, setChromeVisible] = useState(true);
@@ -227,16 +224,6 @@ export default function PipPage() {
   }, [session, showChrome]);
 
   useEffect(() => {
-    const el = frameAreaRef.current;
-    if (!el) return;
-    const observer = new ResizeObserver(([entry]) => {
-      setSize({ width: entry.contentRect.width, height: entry.contentRect.height });
-    });
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, []);
-
-  useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     if (!frame || frame.port !== port) {
@@ -255,13 +242,11 @@ export default function PipPage() {
         canvas.width = width;
         canvas.height = height;
         ctx.drawImage(bmp, 0, 0);
-        const cssWidth = frame.deviceWidth;
-        drawnFrame.current = { source: frame.source, width, height, cssWidth };
-        setBitmapSize((prev) =>
-          prev.width === width && prev.height === height && prev.cssWidth === cssWidth
-            ? prev
-            : { width, height, cssWidth },
-        );
+        const previous = drawnFrame.current;
+        drawnFrame.current = { source: frame.source, width, height, cssWidth: frame.deviceWidth };
+        if (previous?.width !== width || previous.height !== height) {
+          postToHost({ type: "aspect", value: width / height });
+        }
       }
       bmp.close();
     });
@@ -270,27 +255,23 @@ export default function PipPage() {
     };
   }, [frame, port, store]);
 
-  useEffect(() => {
-    if (bitmapSize.width > 0 && bitmapSize.height > 0) {
-      postToHost({ type: "aspect", value: bitmapSize.width / bitmapSize.height });
-    }
-  }, [bitmapSize]);
-
-  /** Displayed image rect and the CSS-pixel to display-pixel factor. */
-  const layout = useMemo(() => {
-    const { width: bw, height: bh, cssWidth } = bitmapSize;
-    if (bw <= 0 || bh <= 0 || cssWidth <= 0 || size.width <= 0) return null;
-    const scale = Math.min(size.width / bw, size.height / bh);
+  // Read the object-contain rect at event time. Both the frame and the
+  // animated toolbar can resize the displayed image between React renders.
+  const readLayout = useCallback(() => {
+    const rect = canvasRef.current?.getBoundingClientRect();
+    const drawn = drawnFrame.current;
+    if (!rect || !drawn || rect.width <= 0 || rect.height <= 0 || drawn.cssWidth <= 0) return null;
+    const { width: bw, height: bh, cssWidth } = drawn;
+    const scale = Math.min(rect.width / bw, rect.height / bh);
     return {
-      left: (size.width - bw * scale) / 2,
-      top: (size.height - bh * scale) / 2,
+      rect,
+      left: (rect.width - bw * scale) / 2,
+      top: (rect.height - bh * scale) / 2,
       width: bw * scale,
       height: bh * scale,
       toDisplay: (bw / cssWidth) * scale,
     };
-  }, [bitmapSize, size.width, size.height]);
-  const layoutRef = useRef(layout);
-  layoutRef.current = layout;
+  }, []);
 
   // A command's event is replaced by its result in the store, so react to new
   // command ids only and let the timers run out on their own.
@@ -311,7 +292,7 @@ export default function PipPage() {
 
   // Only a new pointer event places the marker; later layout changes do not move it.
   useEffect(() => {
-    const current = layoutRef.current;
+    const current = readLayout();
     if (!pointer || !current) return;
     setLastActivityAt(Date.now());
     setMarker({
@@ -321,7 +302,7 @@ export default function PipPage() {
       amber: drivingRef.current,
     });
     later("marker", DOT_MS, () => setMarker(null));
-  }, [pointer, later]);
+  }, [pointer, later, readLayout]);
 
   // Idle clock: coarse enough for "idle · 2m" and the 60 s fade.
   useEffect(() => {
@@ -354,20 +335,15 @@ export default function PipPage() {
   // time, including delayed Option takeovers and keyboard listeners.
   const canDrive = useCallback(() => {
     const current = store.get(currentFrameAtom);
-    const drawn = drawnFrame.current;
-    // A resize can paint before React commits the new coordinate transform.
     return (
       current !== null &&
       current.port === store.get(activePortAtom) &&
-      current.source === drawn?.source &&
-      drawn.width === bitmapSize.width &&
-      drawn.height === bitmapSize.height &&
-      drawn.cssWidth === bitmapSize.cssWidth &&
+      current.source === drawnFrame.current?.source &&
       current.source === store.get(wsRefAtom) &&
       store.get(streamConnectedAtom) &&
       store.get(browserConnectedAtom)
     );
-  }, [store, bitmapSize]);
+  }, [store]);
 
   const sendInput = useCallback(
     (message: Record<string, unknown>) => {
@@ -411,14 +387,15 @@ export default function PipPage() {
 
   const toCss = useCallback(
     (clientX: number, clientY: number) => {
-      const rect = frameAreaRef.current?.getBoundingClientRect();
-      if (!rect || !layout) return null;
+      const layout = readLayout();
+      if (!layout) return null;
+      const { rect } = layout;
       const x = clientX - rect.left - layout.left;
       const y = clientY - rect.top - layout.top;
       if (x < 0 || y < 0 || x > layout.width || y > layout.height) return null;
       return { x: Math.round(x / layout.toDisplay), y: Math.round(y / layout.toDisplay) };
     },
-    [layout],
+    [readLayout],
   );
 
   const forwardMouse = useCallback(
@@ -545,7 +522,6 @@ export default function PipPage() {
       </header>
 
       <div
-        ref={frameAreaRef}
         className="absolute inset-x-0 bottom-0 transition-[top] duration-200 ease-out"
         style={{ top: barVisible ? BAR_HEIGHT : 0 }}
       >
