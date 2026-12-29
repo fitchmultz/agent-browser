@@ -6,7 +6,6 @@ import { useSetAtom } from "jotai/react";
 import type {
   ActivityEvent,
   ConsoleEntry,
-  FrameMessage,
   PointerMessage,
   StreamMessage,
   TabInfo,
@@ -22,6 +21,8 @@ const MAX_EVENTS = 500;
 // ---------------------------------------------------------------------------
 
 export interface StreamFrame {
+  port: number;
+  source: WebSocket;
   data: string;
   deviceWidth: number;
   deviceHeight: number;
@@ -42,7 +43,6 @@ export const streamTabsAtom = atom<TabInfo[]>([]);
 export const streamEngineAtom = atom("");
 export const wsRefAtom = atom<WebSocket | null>(null);
 export const pointerAtom = atom<PointerMessage | null>(null);
-export const frameMetadataAtom = atom<FrameMessage["metadata"] | null>(null);
 
 // ---------------------------------------------------------------------------
 // Derived atoms
@@ -100,7 +100,6 @@ export function useStreamSync(port: number) {
   const setEngine = useSetAtom(streamEngineAtom);
   const setWsRef = useSetAtom(wsRefAtom);
   const setPointer = useSetAtom(pointerAtom);
-  const setFrameMetadata = useSetAtom(frameMetadataAtom);
   const setTabCache = useSetAtom(tabCacheAtom);
   const setEngineCache = useSetAtom(engineCacheAtom);
 
@@ -171,18 +170,18 @@ export function useStreamSync(port: number) {
       switch (msg.type) {
         case "frame":
           setFrame({
+            port,
+            source: ws,
             data: msg.data,
             deviceWidth: msg.metadata?.deviceWidth ?? 0,
             deviceHeight: msg.metadata?.deviceHeight ?? 0,
             offsetTop: msg.metadata?.offsetTop ?? 0,
             pageScaleFactor: msg.metadata?.pageScaleFactor ?? 1,
           });
-          setFrameMetadata(msg.metadata);
           break;
 
         case "frame_clear":
           setFrame(null);
-          setFrameMetadata(null);
           break;
 
         case "status":
@@ -260,7 +259,7 @@ export function useStreamSync(port: number) {
           break;
       }
     };
-  }, [port, setWsRef, setConnected, setBrowserConnected, setScreencasting, setRecording, setVpWidth, setVpHeight, setFrame, setEvents, setConsoleLogs, setTabs, setEngine, setTabCache, setEngineCache, setPointer, setFrameMetadata]);
+  }, [port, setWsRef, setConnected, setBrowserConnected, setScreencasting, setRecording, setVpWidth, setVpHeight, setFrame, setEvents, setConsoleLogs, setTabs, setEngine, setTabCache, setEngineCache, setPointer]);
 
   useEffect(() => {
     connect();

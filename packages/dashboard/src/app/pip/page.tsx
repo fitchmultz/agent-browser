@@ -1,17 +1,17 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useAtom, useAtomValue, useSetAtom } from "jotai/react";
+import { useAtom, useAtomValue, useStore } from "jotai/react";
 import { activePortAtom, activeSessionNameAtom, sessionsAtom, useSessionsSync } from "@/store/sessions";
 import {
   browserConnectedAtom,
   currentFrameAtom,
-  frameMetadataAtom,
   pointerAtom,
   sendInputAtom,
   streamConnectedAtom,
   streamEventsAtom,
   useStreamSync,
+  wsRefAtom,
 } from "@/store/stream";
 import { getSessionStreamUrl, initializeDashboardAccessToken } from "@/lib/dashboard-routes";
 import { buildMouseInputMessage, cdpModifiers } from "@/lib/input";
@@ -163,16 +163,15 @@ export default function PipPage() {
   const session = useAtomValue(activeSessionNameAtom);
   const events = useAtomValue(streamEventsAtom);
   const pointer = useAtomValue(pointerAtom);
-  const frameMetadata = useAtomValue(frameMetadataAtom);
-  const sendInput = useSetAtom(sendInputAtom);
-  const cssWidth = frameMetadata?.deviceWidth ?? 0;
+  const store = useStore();
   const connected = streamConnected && browserConnected;
 
   const mainRef = useRef<HTMLElement>(null);
   const frameAreaRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
-  const [bitmapSize, setBitmapSize] = useState({ width: 0, height: 0 });
+  const [bitmapSize, setBitmapSize] = useState({ width: 0, height: 0, cssWidth: 0 });
+  const drawnStream = useRef<WebSocket | null>(null);
   const [action, setAction] = useState<string | null>(null);
   const [pillVisible, setPillVisible] = useState(false);
   const [chromeVisible, setChromeVisible] = useState(true);
@@ -240,25 +239,37 @@ export default function PipPage() {
 
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!frame || !canvas) return;
+    if (!canvas) return;
+    if (!frame || frame.port !== port) {
+      drawnStream.current = null;
+      canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
+      return;
+    }
     const bin = atob(frame.data);
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
     let cancelled = false;
     createImageBitmap(new Blob([bytes], { type: "image/jpeg" })).then((bmp) => {
-      if (!cancelled) {
+      const ctx = canvas.getContext("2d");
+      if (!cancelled && ctx && canvasRef.current === canvas && frame.source === store.get(wsRefAtom)) {
         const { width, height } = bmp;
         canvas.width = width;
         canvas.height = height;
-        canvas.getContext("2d")?.drawImage(bmp, 0, 0);
-        setBitmapSize((prev) => (prev.width === width && prev.height === height ? prev : { width, height }));
+        ctx.drawImage(bmp, 0, 0);
+        drawnStream.current = frame.source;
+        const cssWidth = frame.deviceWidth;
+        setBitmapSize((prev) =>
+          prev.width === width && prev.height === height && prev.cssWidth === cssWidth
+            ? prev
+            : { width, height, cssWidth },
+        );
       }
       bmp.close();
     });
     return () => {
       cancelled = true;
     };
-  }, [frame]);
+  }, [frame, port, store]);
 
   useEffect(() => {
     if (bitmapSize.width > 0 && bitmapSize.height > 0) {
@@ -268,7 +279,7 @@ export default function PipPage() {
 
   /** Displayed image rect and the CSS-pixel to display-pixel factor. */
   const layout = useMemo(() => {
-    const { width: bw, height: bh } = bitmapSize;
+    const { width: bw, height: bh, cssWidth } = bitmapSize;
     if (bw <= 0 || bh <= 0 || cssWidth <= 0 || size.width <= 0) return null;
     const scale = Math.min(size.width / bw, size.height / bh);
     return {
@@ -278,7 +289,7 @@ export default function PipPage() {
       height: bh * scale,
       toDisplay: (bw / cssWidth) * scale,
     };
-  }, [bitmapSize, cssWidth, size.width, size.height]);
+  }, [bitmapSize, size.width, size.height]);
   const layoutRef = useRef(layout);
   layoutRef.current = layout;
 
@@ -340,6 +351,27 @@ export default function PipPage() {
   // Take over
   // ---------------------------------------------------------------------------
 
+  // Status can arrive before the first image. Check the live socket at input
+  // time, including delayed Option takeovers and keyboard listeners.
+  const canDrive = useCallback(() => {
+    const current = store.get(currentFrameAtom);
+    return (
+      current !== null &&
+      current.port === store.get(activePortAtom) &&
+      current.source === drawnStream.current &&
+      current.source === store.get(wsRefAtom) &&
+      store.get(streamConnectedAtom) &&
+      store.get(browserConnectedAtom)
+    );
+  }, [store]);
+
+  const sendInput = useCallback(
+    (message: Record<string, unknown>) => {
+      if (canDrive()) store.set(sendInputAtom, message);
+    },
+    [canDrive, store],
+  );
+
   const stopDriving = useCallback(() => {
     if (!drivingRef.current) return;
     drivingRef.current = false;
@@ -351,13 +383,18 @@ export default function PipPage() {
   }, [cancel, showChrome]);
 
   const startDriving = useCallback(() => {
-    if (drivingRef.current || !connected) return;
+    if (drivingRef.current || !canDrive()) return;
     drivingRef.current = true;
     setDriving(true);
     setTooltip(false);
     postToHost({ type: "interact", on: true });
     later("drive-timeout", DRIVE_TIMEOUT_MS, stopDriving);
-  }, [connected, later, stopDriving]);
+  }, [canDrive, later, stopDriving]);
+
+  useEffect(() => {
+    cancel("option");
+    stopDriving();
+  }, [port, cancel, stopDriving]);
 
   const noteHumanInput = useCallback(() => {
     later("drive-timeout", DRIVE_TIMEOUT_MS, stopDriving);
@@ -509,6 +546,7 @@ export default function PipPage() {
         style={{ top: barVisible ? BAR_HEIGHT : 0 }}
       >
         <canvas
+          key={port}
           ref={canvasRef}
           className="absolute inset-0 size-full object-contain transition-[filter] duration-300"
           style={port > 0 && !connected ? { filter: "grayscale(1) opacity(0.6)" } : undefined}
