@@ -2110,6 +2110,10 @@ fn main() {
             }
         };
 
+        // Serialize the check, bind, and publication of the dashboard sidecars.
+        // Otherwise a failed concurrent start can erase the winner's ready file.
+        let _lock = connection::SpawnLock::acquire("dashboard")
+            .unwrap_or_else(|error| exit_with_error(error, flags.json));
         match command {
             DashboardCommand::Stop => {
                 run_dashboard_stop(flags.json);

@@ -50,10 +50,6 @@ fn dimension_mismatch_screenshot(expected: (u32, u32), actual: (u32, u32)) -> Sc
     }
 }
 
-/// The image formats this build decodes, named in the error for any capture in
-/// another format.
-const SUPPORTED_IMAGE_FORMATS: &str = "png, jpeg, gif and bmp";
-
 #[cfg(test)]
 thread_local! {
     /// Image decodes and pixel loops run on this test thread, so a test can
@@ -63,16 +59,14 @@ thread_local! {
     static PIXEL_LOOPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Decodes one capture. A format without a compiled in decoder, such as a WebP
-/// or TIFF baseline saved by an older build, is rejected with an error that
-/// names the formats that do work.
+/// Decodes one capture, identifying which input failed.
 fn decode_image(bytes: &[u8], which: &str) -> Result<image::DynamicImage, String> {
     #[cfg(test)]
     DECODES.with(|decodes| decodes.set(decodes.get() + 1));
 
     image::load_from_memory(bytes).map_err(|err| match err {
         image::ImageError::Unsupported(_) => format!(
-            "Failed to decode {which} image: {err} (this build reads {SUPPORTED_IMAGE_FORMATS})"
+            "Failed to decode {which} image: {err}. Try a PNG, JPEG, WebP, TIFF, or ICO image."
         ),
         err => format!("Failed to decode {which} image: {err}"),
     })
@@ -418,43 +412,20 @@ mod tests {
     }
 
     #[test]
-    fn test_diff_screenshot_rejects_unsupported_formats_by_name() {
-        // This build compiles in the bmp, gif, jpeg and png decoders only, so a
-        // webp, tiff or ico baseline saved by an older build has its magic bytes
-        // recognized and is rejected instead of decoded. The magic bytes alone
-        // reach that error, so the sample needs no pixel data.
-        let unsupported: [(&str, &[u8]); 3] = [
-            ("WebP", b"RIFF\x1a\x00\x00\x00WEBPVP8L"),
-            ("Tiff", b"II*\x00\x08\x00\x00\x00"),
-            ("Ico", b"\x00\x00\x01\x00\x01\x00"),
-        ];
-
-        for (format, sample) in unsupported {
-            let Err(err) = diff_screenshot(sample, &solid_png(2, 2, [0, 0, 0]), 0.1) else {
-                panic!("a {format} baseline must be rejected");
-            };
-            assert!(
-                err.contains("Failed to decode baseline image"),
-                "{format} baseline error: {err}"
-            );
-            assert!(
-                err.to_lowercase().contains(&format.to_lowercase()),
-                "{format} baseline error should name the format: {err}"
-            );
-            assert!(
-                err.contains("png, jpeg, gif and bmp"),
-                "{format} baseline error should list the supported formats: {err}"
-            );
-
-            // The identical byte fast path decodes once and reports the same
-            // error rather than matching an image it cannot read.
-            let Err(err) = diff_screenshot(sample, sample, 0.1) else {
-                panic!("identical {format} captures must be rejected");
-            };
-            assert!(
-                err.contains("png, jpeg, gif and bmp"),
-                "identical {format} baseline error: {err}"
-            );
+    fn test_diff_screenshot_reads_existing_baseline_formats() {
+        let png = solid_png(8, 8, [10, 20, 30]);
+        let pixels = image::load_from_memory(&png).unwrap().to_rgba8();
+        for format in [
+            image::ImageFormat::WebP,
+            image::ImageFormat::Tiff,
+            image::ImageFormat::Ico,
+        ] {
+            let mut baseline = std::io::Cursor::new(Vec::new());
+            pixels.write_to(&mut baseline, format).unwrap();
+            let bytes = baseline.into_inner();
+            assert_eq!(image::guess_format(&bytes).unwrap(), format);
+            assert!(diff_screenshot(&bytes, &png, 0.0).unwrap().matched);
+            assert!(diff_screenshot(&bytes, &bytes, 0.0).unwrap().matched);
         }
     }
 

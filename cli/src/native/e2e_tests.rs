@@ -7965,10 +7965,12 @@ async fn e2e_type_into_focused_canvas_dispatches_key_events() {
     // A text control keeps the insert path: the text lands, and no key events
     // are sent for it.
     let input = concat!(
-        "data:text/html,<html><body><input id=i><script>",
+        "data:text/html,<html><body><input id=i><canvas id=c tabindex=0></canvas><script>",
         "window.__keys=[];",
         "const i=document.getElementById('i');",
         "for(const t of ['keydown','keyup']) i.addEventListener(t,e=>__keys.push(t));",
+        "document.getElementById('c').onkeydown=e=>{",
+        "if(e.key==='Enter') i.focus(); else window.canvasKey=e.key; };",
         "</script></body></html>"
     );
     let resp = execute_command(
@@ -7988,6 +7990,21 @@ async fn e2e_type_into_focused_canvas_dispatches_key_events() {
         "10",
         "({ keys: __keys, value: document.getElementById('i').value })",
         json!({ "keys": [], "value": "hi" }),
+    )
+    .await;
+
+    // A single call can move from the input to the canvas and back.
+    let resp = execute_command(
+        &json!({ "id": "mixed", "action": "keyboard", "subaction": "type", "text": "x\ty\nz" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_evaluate(
+        &mut state,
+        "mixed-result",
+        "[window.canvasKey, i.value, __keys.length]",
+        json!(["y", "hixz", 2]),
     )
     .await;
 

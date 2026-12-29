@@ -12597,9 +12597,9 @@ async fn close_session(state: &mut DaemonState, session_ended: bool) -> Result<V
         Some(mgr) => mgr.thaw_frozen_tabs().await.err(),
         None => None,
     };
-    // A passive recording is distilled before the browser closes: it needs the
-    // JSON bodies still in flight and the page's login-wall probe.
-    let auto_saved = if state.flow_passive {
+    // Only an interaction can become a flow. Skip the final network drain
+    // and login-wall probe for sessions that only opened or read a page.
+    let auto_saved = if state.flow_passive && state.flow.has_interactive_step() {
         let _ = state.drain_cdp_events_background().await;
         auto_compile_flow(state).await
     } else {
@@ -31202,6 +31202,16 @@ pub(crate) mod tests {
 
             assert_eq!(state.session_setup.viewport.is_some(), restored);
         }
+    }
+
+    #[tokio::test]
+    async fn passive_close_without_interactions_skips_the_login_probe() {
+        let (_env, _) = isolated_state();
+        let (mut state, seen) = recording_state(&[], &["S-A"]).await;
+        enable_passive_flow(&mut state);
+        close_session(&mut state, false).await.unwrap();
+        assert!(sent(&seen, "Runtime.evaluate").is_empty());
+        assert!(!state.flow_passive);
     }
 
     #[tokio::test]

@@ -203,6 +203,26 @@ fn dashboard_start_publishes_a_ready_record() {
 }
 
 #[test]
+fn concurrent_dashboard_starts_share_the_ready_server() {
+    let tmp = TempDir::new().unwrap();
+    let _cleanup = DashboardCleanup(&tmp);
+    let port = unused_loopback_port().to_string();
+    let start = || run_dashboard(&tmp, &["dashboard", "start", "--port", &port, "--json"]);
+    let (first, second) = std::thread::scope(|scope| {
+        let other = scope.spawn(start);
+        (start(), other.join().unwrap())
+    });
+    let ready: Value =
+        serde_json::from_slice(&std::fs::read(socket_dir(&tmp).join("dashboard.ready")).unwrap())
+            .unwrap();
+    for result in [first, second] {
+        let payload = json_output(&result);
+        assert!(result.status.success(), "{payload}");
+        assert_eq!(payload["data"]["pid"], ready["pid"]);
+    }
+}
+
+#[test]
 fn dashboard_start_fails_when_another_process_holds_the_port() {
     let tmp = TempDir::new().unwrap();
     let _cleanup = DashboardCleanup(&tmp);

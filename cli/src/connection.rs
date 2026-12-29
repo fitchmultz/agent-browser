@@ -1079,12 +1079,12 @@ pub(crate) fn prevent_stdio_handle_inheritance() {
 /// Exclusive hold on a session's `.lock` file, released when dropped or when
 /// the process exits. The file is opened close-on-exec, so a spawned daemon
 /// does not keep the lock. On Unix the file is owner-only (0600).
-struct SpawnLock {
+pub(crate) struct SpawnLock {
     _file: fs::File,
 }
 
 impl SpawnLock {
-    fn acquire(session: &str) -> Result<Self, String> {
+    pub(crate) fn acquire(session: &str) -> Result<Self, String> {
         let socket_dir = get_socket_dir();
         fs::create_dir_all(&socket_dir)
             .map_err(|e| format!("Failed to create socket directory: {}", e))?;

@@ -493,55 +493,17 @@ pub async fn type_text_into_active_context(
     delay_ms: Option<u64>,
 ) -> Result<(), String> {
     let delay = delay_ms.unwrap_or(0);
-    // Asked once per call, and only when a printable character is typed: a
-    // page that only listens for key events gets them, and a text control keeps
-    // the one insert that also feeds React inputs.
-    let takes_text = if text.chars().any(|ch| !matches!(ch, '\n' | '\r' | '\t')) {
-        focus_takes_text(client, session_id).await
-    } else {
-        true
-    };
+    let mut takes_text = None;
 
     for ch in text.chars() {
+        // Tab and Enter can move focus. Probe once per run of printable text,
+        // after any preceding control keys have reached the page.
         if matches!(ch, '\n' | '\r' | '\t') {
-            let (key, code, key_code) = char_to_key_info(ch);
-            let text_str = key_text(&key);
-            client
-                .send_command_typed::<_, Value>(
-                    "Input.dispatchKeyEvent",
-                    &DispatchKeyEventParams {
-                        event_type: "keyDown".to_string(),
-                        key: Some(key.clone()),
-                        code: Some(code.clone()),
-                        text: text_str.clone(),
-                        unmodified_text: text_str,
-                        windows_virtual_key_code: Some(key_code),
-                        modifiers: None,
-                        location: None,
-                        commands: None,
-                    },
-                    Some(session_id),
-                )
-                .await?;
-
-            client
-                .send_command_typed::<_, Value>(
-                    "Input.dispatchKeyEvent",
-                    &DispatchKeyEventParams {
-                        event_type: "keyUp".to_string(),
-                        key: Some(key),
-                        code: Some(code),
-                        text: None,
-                        unmodified_text: None,
-                        windows_virtual_key_code: Some(key_code),
-                        modifiers: None,
-                        location: None,
-                        commands: None,
-                    },
-                    Some(session_id),
-                )
-                .await?;
-        } else if takes_text {
+            takes_text = None;
+        } else if takes_text.is_none() {
+            takes_text = Some(focus_takes_text(client, session_id).await);
+        }
+        if takes_text == Some(true) {
             // VS Code/Electron webviews reject repeated dispatchKeyEvent calls
             // carrying printable `text`. Insert printable characters directly
             // and reserve key events for controls like Enter and Tab.
@@ -555,8 +517,7 @@ pub async fn type_text_into_active_context(
                 )
                 .await?;
         } else {
-            // Nothing here takes inserted text, so the page reads the
-            // character as a key press the way it would from a keyboard.
+            // Control keys and non-editable targets need key events.
             type_char_as_key_event(client, session_id, ch).await?;
         }
 
