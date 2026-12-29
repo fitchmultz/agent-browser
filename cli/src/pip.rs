@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::connection::{get_socket_dir, is_agent_browser_process, is_pid_alive};
+use crate::connection::{get_socket_dir, is_pid_alive, process_image_matches};
 
 /// Helper binary name inside the npm package `bin/` directory.
 pub const HELPER_PACKAGED_NAME: &str = "agent-browser-pip-darwin";
@@ -52,8 +52,9 @@ pub fn parse_pip_command(args: &[String]) -> Result<PipCommand, String> {
     }
 }
 
-pub fn pid_path() -> PathBuf {
-    get_socket_dir().join("pip.pid")
+fn pid_path() -> PathBuf {
+    // Every <name>.pid belongs to a browser session, including `--session pip`.
+    get_socket_dir().join("pip.window-pid")
 }
 
 /// URL of the dashboard the CLI verified. The server binds 127.0.0.1, so the
@@ -83,7 +84,12 @@ pub fn running_pid() -> Option<u32> {
         .trim()
         .parse::<u32>()
         .ok()?;
-    if is_pid_alive(pid) && is_agent_browser_process(pid) {
+    if is_pid_alive(pid)
+        && process_image_matches(pid, |name| {
+            matches!(name, HELPER_PACKAGED_NAME | HELPER_DEV_NAME)
+        })
+        .unwrap_or(false)
+    {
         Some(pid)
     } else {
         let _ = fs::remove_file(pid_path());

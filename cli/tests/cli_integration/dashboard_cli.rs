@@ -203,6 +203,21 @@ fn dashboard_start_publishes_a_ready_record() {
 }
 
 #[test]
+fn pip_stop_leaves_a_reused_dashboard_pid_and_a_session_named_pip_alone() {
+    let tmp = TempDir::new().unwrap();
+    let mut dashboard = seed_running_dashboard(&tmp, 4848, &[]);
+    let pid = dashboard.0.id().to_string();
+    let dir = socket_dir(&tmp);
+    std::fs::write(dir.join("pip.window-pid"), &pid).unwrap();
+    std::fs::write(dir.join("pip.pid"), &pid).unwrap();
+    let output = run_dashboard(&tmp, &["pip", "stop", "--json"]);
+    assert_eq!(json_output(&output)["data"]["stopped"], false);
+    assert!(!dir.join("pip.window-pid").exists());
+    assert_eq!(std::fs::read_to_string(dir.join("pip.pid")).unwrap(), pid);
+    assert!(dashboard.0.try_wait().unwrap().is_none());
+}
+
+#[test]
 fn concurrent_dashboard_starts_share_the_ready_server() {
     let tmp = TempDir::new().unwrap();
     let _cleanup = DashboardCleanup(&tmp);
