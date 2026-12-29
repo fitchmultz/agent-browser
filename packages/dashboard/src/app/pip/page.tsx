@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { useAtom, useAtomValue, useStore } from "jotai/react";
 import { activePortAtom, activeSessionNameAtom, sessionsAtom, useSessionsSync } from "@/store/sessions";
 import {
@@ -100,7 +100,7 @@ function formatIdle(ms: number): string {
  * Follows the session whose agent acted most recently, and holds the followed
  * session while `pinned` is set so a takeover cannot switch browsers mid-input.
  */
-function useFollowMostActiveSession(pinned: boolean) {
+function useFollowMostActiveSession(pinned: RefObject<boolean>) {
   const sessions = useAtomValue(sessionsAtom);
   const [activePort, setActivePort] = useAtom(activePortAtom);
   const lastCommandAt = useRef(new Map<number, number>());
@@ -141,7 +141,7 @@ function useFollowMostActiveSession(pinned: boolean) {
         activePort,
         ahead: ahead.current,
         now: Date.now(),
-        pinned,
+        pinned: pinned.current,
         hysteresisMs: FOLLOW_HYSTERESIS_MS,
       });
       ahead.current = decision.ahead;
@@ -171,7 +171,7 @@ export default function PipPage() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
   const [bitmapSize, setBitmapSize] = useState({ width: 0, height: 0, cssWidth: 0 });
-  const drawnStream = useRef<WebSocket | null>(null);
+  const drawnFrame = useRef<(typeof bitmapSize & { source: WebSocket }) | null>(null);
   const [action, setAction] = useState<string | null>(null);
   const [pillVisible, setPillVisible] = useState(false);
   const [chromeVisible, setChromeVisible] = useState(true);
@@ -185,10 +185,9 @@ export default function PipPage() {
 
   const lastCommandIdRef = useRef<string | null>(null);
   const drivingRef = useRef(false);
-  drivingRef.current = driving;
   // A takeover pins the followed session: leaving it mid-drag would send the
   // rest of the human's input, which goes to the active stream, to another browser.
-  useFollowMostActiveSession(driving);
+  useFollowMostActiveSession(drivingRef);
   const tooltipShown = useRef(false);
   const timers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
 
@@ -241,7 +240,7 @@ export default function PipPage() {
     const canvas = canvasRef.current;
     if (!canvas) return;
     if (!frame || frame.port !== port) {
-      drawnStream.current = null;
+      drawnFrame.current = null;
       canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
       return;
     }
@@ -256,8 +255,8 @@ export default function PipPage() {
         canvas.width = width;
         canvas.height = height;
         ctx.drawImage(bmp, 0, 0);
-        drawnStream.current = frame.source;
         const cssWidth = frame.deviceWidth;
+        drawnFrame.current = { source: frame.source, width, height, cssWidth };
         setBitmapSize((prev) =>
           prev.width === width && prev.height === height && prev.cssWidth === cssWidth
             ? prev
@@ -355,15 +354,20 @@ export default function PipPage() {
   // time, including delayed Option takeovers and keyboard listeners.
   const canDrive = useCallback(() => {
     const current = store.get(currentFrameAtom);
+    const drawn = drawnFrame.current;
+    // A resize can paint before React commits the new coordinate transform.
     return (
       current !== null &&
       current.port === store.get(activePortAtom) &&
-      current.source === drawnStream.current &&
+      current.source === drawn?.source &&
+      drawn.width === bitmapSize.width &&
+      drawn.height === bitmapSize.height &&
+      drawn.cssWidth === bitmapSize.cssWidth &&
       current.source === store.get(wsRefAtom) &&
       store.get(streamConnectedAtom) &&
       store.get(browserConnectedAtom)
     );
-  }, [store]);
+  }, [store, bitmapSize]);
 
   const sendInput = useCallback(
     (message: Record<string, unknown>) => {
