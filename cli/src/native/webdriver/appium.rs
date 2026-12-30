@@ -3,6 +3,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use super::backend::whole;
+use crate::native::actions::{ProcessGuard, TeardownQueue};
 use crate::native::browser_process::{ChildOutput, GroupChild as Child, ProcessState};
 use crate::native::connect::Endpoint;
 use crate::native::webdriver::client::WebDriverClient;
@@ -21,7 +22,8 @@ pub struct AppiumManager {
 }
 
 impl AppiumManager {
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
+    #[cfg(unix)]
     pub(crate) fn draining_for_test() -> (Self, std::process::Child) {
         let (child, helper) = Child::exited_with_helper(Command::new("sleep").arg("30"));
         let manager = Self {
@@ -33,8 +35,19 @@ impl AppiumManager {
     }
 
     /// Connects to a running Appium server or starts one, returning the server
-    /// endpoint so the caller can open the WebDriver session.
-    pub async fn connect_or_launch(device_udid: Option<&str>) -> Result<(Self, Endpoint), String> {
+    /// endpoint so the caller can open the WebDriver session and routing
+    /// startup cancellation and failure teardown through `pending`.
+    pub(crate) async fn connect_or_launch(
+        device_udid: Option<&str>,
+        pending: &TeardownQueue,
+    ) -> Result<(Self, Endpoint), String> {
+        Self::connect_or_launch_inner(device_udid, Some(pending)).await
+    }
+
+    async fn connect_or_launch_inner(
+        device_udid: Option<&str>,
+        pending: Option<&TeardownQueue>,
+    ) -> Result<(Self, Endpoint), String> {
         let port = APPIUM_DEFAULT_PORT;
         let endpoint = Endpoint::parse(&port.to_string(), Vec::new(), TrustOptions::default())?;
 
@@ -56,32 +69,39 @@ impl AppiumManager {
         }
 
         let (child, output) = launch_appium(port)?;
-        let mut manager = Self {
-            appium_process: Some(child),
-            output: Some(output),
-            device_udid: device_udid.map(String::from),
-        };
+        let guard = ProcessGuard::new(child, pending);
         if let Err(error) = WebDriverClient::wait_until_ready(&endpoint, startup_timeout).await {
-            return Err(manager.failed_start(error).await);
+            return Err(failed_guarded_start(guard, Some(&output), error).await);
         }
 
-        Ok((manager, endpoint))
+        Ok((
+            Self {
+                appium_process: Some(guard.ready()),
+                output: Some(output),
+                device_udid: device_udid.map(String::from),
+            },
+            endpoint,
+        ))
     }
 
+    #[cfg(test)]
+    #[cfg(target_os = "macos")]
     async fn failed_start(&mut self, error: String) -> String {
-        let mut message = format!("driver_failed_to_start: Appium failed to become ready: {error}");
-        if let Some(mut child) = self.appium_process.take() {
-            match tokio::task::spawn_blocking(move || child.finish_tree()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(cleanup)) => message.push_str(&format!("; {cleanup}")),
-                Err(error) => message.push_str(&format!("; Appium cleanup task failed: {error}")),
+        match self.appium_process.take() {
+            Some(child) => {
+                failed_guarded_start(ProcessGuard::new(child, None), self.output.as_ref(), error)
+                    .await
+            }
+            None => {
+                let mut message =
+                    format!("driver_failed_to_start: Appium failed to become ready: {error}");
+                if let Some(output) = &self.output {
+                    output.wait_for_eof().await;
+                    message.push_str(&output.detail());
+                }
+                message
             }
         }
-        if let Some(output) = &self.output {
-            output.wait_for_eof().await;
-            message.push_str(&output.detail());
-        }
-        message
     }
 
     pub fn build_ios_capabilities(
@@ -159,8 +179,8 @@ impl AppiumManager {
 
     pub(super) fn finish_process(mut self) -> Result<(), String> {
         self.appium_process
-            .as_mut()
-            .map_or(Ok(()), Child::finish_tree)
+            .take()
+            .map_or(Ok(()), |mut child| child.finish_tree())
     }
 
     /// Stops the server this manager started and every process it spawned, so
@@ -198,6 +218,23 @@ impl AppiumManager {
             .as_mut()
             .is_some_and(Child::leader_has_exited)
     }
+}
+
+async fn failed_guarded_start(
+    guard: ProcessGuard<'_, Child>,
+    output: Option<&ChildOutput>,
+    error: String,
+) -> String {
+    let mut message = guard
+        .failed(format!(
+            "driver_failed_to_start: Appium failed to become ready: {error}"
+        ))
+        .await;
+    if let Some(output) = output {
+        output.wait_for_eof().await;
+        message.push_str(&output.detail());
+    }
+    message
 }
 
 /// Builds a server command that streams both pipes into the manager.

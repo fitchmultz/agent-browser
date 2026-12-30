@@ -14,7 +14,7 @@ import { spawn } from 'child_process';
 import { accessSync, chmodSync, constants } from 'fs';
 import { dirname } from 'path';
 import { fileURLToPath } from 'url';
-import { platform, arch } from 'os';
+import { platform, arch, constants as osConstants } from 'os';
 import { emptyNativeBinaries, findNativeBinary, nativeTarget } from '../scripts/native.js';
 
 const packageRoot = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -37,7 +37,7 @@ async function main() {
       console.error('The install is incomplete.');
     }
     if (!target.packageName) {
-      console.error('Build from source in Termux. See docs/content/docs/installation.mdx in fitchmultz/agent-browser.');
+      console.error('Build from source in Termux. See https://github.com/fitchmultz/agent-browser/blob/main/docs/content/docs/installation.mdx');
       process.exit(1);
     }
     if (empty.length === 0) {
@@ -87,8 +87,12 @@ async function main() {
     process.exit(1);
   });
 
-  child.on('close', (code) => {
-    process.exit(code ?? 0);
+  child.on('close', (code, signal) => {
+    if (code !== null) {
+      process.exit(code);
+    }
+    const signalNumber = signal ? osConstants.signals[signal] : undefined;
+    process.exit(typeof signalNumber === 'number' ? 128 + signalNumber : 1);
   });
 }
 

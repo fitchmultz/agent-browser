@@ -1,71 +1,65 @@
 # Standards Adoption Record
 
-This fork applies [Agentic Engineering Baseline v1.5](https://fitchhub.com/standards/agent-baseline/v1.5.md), Section 1, and [Rust Engineering Standard v2.2](https://fitchhub.com/standards/rust/v2.2.md) at the ownership boundaries below. [Oxlint and Oxfmt v6.2](https://fitchhub.com/standards/oxlint-oxfmt/v6.2.md) is not applicable: the fork owns no new JavaScript or TypeScript files. [Python v1.4](https://fitchhub.com/standards/python/v1.4.md) is not applicable: the fork adds or modifies no Python files.
+This fork applies [Agentic Engineering Baseline v1.8](https://fitchhub.com/standards/agent-baseline/v1.8.md), Section 1, and [Rust Engineering Standard v2.4](https://fitchhub.com/standards/rust/v2.4.md) at the ownership boundaries below. Machine-readable versions, standing waivers, and Tier 3 size ceilings live in [.fitchhub/standards-record.json](.fitchhub/standards-record.json). [Oxlint and Oxfmt v6.4](https://fitchhub.com/standards/oxlint-oxfmt/v6.4.md) is not applicable because the fork owns no new JavaScript or TypeScript source packages (the vendored `tools/check-waivers.mjs` script is pinned verbatim from Baseline v1.8). [Python v1.4](https://fitchhub.com/standards/python/v1.4.md) is not applicable because the fork adds or modifies no Python files.
 
 ## Ownership
 
-- Tier 1: Keep upstream files, including `AGENTS.md` and `cli/tests/cli_integration/session_limit_cli.rs`, on their native checks. Do not reformat them or include them in new fork lint configurations.
-- Tier 2: The fork owns `AGENTS.override.md` and `FORK_STANDARDS.md`. Apply the full baseline to these files and to new files and crates, including substantial new subsystems extracted from patches. There are no fork-owned crates.
-- Tier 3: Keep the upstream lint and format profiles on the [mixed targets](#mixed-targets). Enforce machine-verifiable invariants, zero undefined behavior, deterministic lifetimes, and minimal surface area on every fork hunk and its interfaces. This ownership rule requires no waiver.
+- Tier 1: Keep untouched upstream files pristine on their native checks, including `AGENTS.md`, `cli/tests/cli_integration/session_limit_cli.rs`, `pip/macos/main.swift`, and the 32 oversized upstream files marked `size-exempt` in [.gitattributes](.gitattributes). `tools/check-tier1.sh` verifies in CI that none of these paths diverge from upstream commit `e461e8e92fc8b90d1952259f52b0351045ee6594`. Third-party vendored browser assets (`cli/src/native/a11y/axe.min.js`, `cli/src/native/react/installHook.js`) are marked `linguist-vendored`.
+- Tier 2: Apply the full baseline, including Baseline Section 2.2 size limits with zero `sizeOverrides`, to fork-added files (`.fitchhub/standards-record.json`, `.ignore`, `AGENTS.override.md`, `FORK_STANDARDS.md`, `cli/deny.toml`, `rust-toolchain.toml`, `tools/check-pins.sh`, `tools/check-size.sh`, `tools/check-tier1.sh`, `tools/check-waivers.mjs`, `cli/src/native/browser_process/tests.rs`, `cli/src/native/daemon/connection.rs`, `cli/src/native/daemon/tests.rs`) and graduated >50% fork-origin files (`.node-version`, `cli/src/native/browser_process.rs`, `cli/src/native/daemon.rs`). There are no fork-owned crates.
+- Tier 3: Keep upstream lint and format profiles on the [mixed targets](#mixed-targets). Enforce machine-verifiable invariants, zero undefined behavior, deterministic lifetimes, and minimal surface area on every fork hunk and its interfaces. Tight finite `sizeOverrides` in [.fitchhub/standards-record.json](.fitchhub/standards-record.json) bound the 28 oversized Tier 3 files without restructuring upstream module layout.
 
 ## Rust targets and tools
 
-The single Rust 2021 package in `cli/Cargo.toml` builds the `agent-browser` binary, including its Tokio daemon and Unix FFI. Apply the CLI, async, and systems profiles at changed interfaces. Keep upstream's edition, Cargo lint settings, and rustfmt defaults. Keep the default features of `image` so existing screenshot baselines still decode. The package declares no feature combinations, library target, or minimum Rust version. Test the default configuration, including binary unit tests and the `cli_integration` and `poppy_join_cli` integration targets. The build script and unmodified tests remain upstream-owned.
+The single Rust 2021 package in `cli/Cargo.toml` builds the `agent-browser` binary, including its Tokio daemon and Unix FFI. Apply the CLI, async, and systems profiles at changed interfaces. Keep upstream's edition, Cargo lint settings, and rustfmt defaults under Baseline Section 1.1. `image` enables only the explicit features used by screenshots and visual diffs (`png`, `jpeg`, `webp`, `tiff`, `ico`), dropping unused codec and fuzzer dependencies. `zip` is updated to `9.10` and `scopeguard` is added for panic-free process teardown guards. `cli/deny.toml` enforces `cargo deny --locked check` in CI with zero CVEs, zero unsound advisories, and zero yanked crates; only the two upstream-only unmaintained direct dependencies (`chrono` `RUSTSEC-2026-0543` and `rustls-pemfile` `RUSTSEC-2025-0134`) are ignored under standing waiver `cargo-deny-upstream-unmaintained`.
 
-- Native CI executes tests on `x86_64-unknown-linux-gnu` and `aarch64-apple-darwin`. Run the native commands below on each supported host. Build Linux artifacts for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, and `aarch64-unknown-linux-musl`. Cross-compilation alone does not verify runtime behavior.
-- CI tracks stable Rust. The adoption check on Apple Silicon resolved rustc, rustdoc, and Cargo 1.101.0, Clippy 0.1.101, rustfmt 1.12.0-stable, and locked Tokio 1.49.0. The Linux cross-build image uses Rust 1.88.
-- Workflow checks use actionlint 1.7.12 and ShellCheck 0.12.0. CI runs Node.js 26.15.1 (pinned in `.node-version`) and pnpm 11.1.3 on Ubuntu and macOS. Node.js 26.13.1+ is the supported minimum; the `package.json` engines entry for Node.js 24.22.3+ (24.x) is best-effort only, with no support guarantee.
+- Native CI executes unit, integration, `native-e2e`, and `global-install` tests on `x86_64-unknown-linux-gnu` and `aarch64-apple-darwin` on both pull requests and pushes. Release cross-builds target `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, and `aarch64-unknown-linux-musl` in `vercel-labs/agent-browser` only. Cross-compilation alone does not verify runtime behavior.
+- Rust `1.101.0` is pinned across `rust-toolchain.toml`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`, and `docker/Dockerfile.build` (`rust:1.101.0-bookworm` by digest, with SHA-256-verified Zig `0.13.0` and `cargo-zigbuild 0.23.2`). Locked Tokio is `1.55.1`.
+- Workflow checks use actionlint `1.7.12` and ShellCheck `0.12.0`. CI runs Node.js `26.15.1` (pinned in `.node-version`) and pnpm `11.1.3` with `--ignore-scripts` on Ubuntu and macOS. Node.js `26.13.1+` is the supported minimum; `package.json` keeps Node.js 24.x installable on a best-effort basis with no support guarantee.
 
 ## Verification
 
-On Apple Silicon, the unoptimized test binary exceeds the [Apple linker's 16 MiB compact unwind limit](https://github.com/rust-lang/rust/issues/159105). With Rust 1.101.0 and `CARGO_BUILD_WARNINGS=deny`, both the default test profile and `ci-test` fail at link time. The macOS job optimizes only the `agent-browser` package at level 1, retaining debug assertions, overflow checks, and fatal warnings. Omit the `--config` argument on Linux to match Linux CI. Remove the override when the unmodified profile passes with warnings denied.
+Disabling unused `image` default features shrinks the debug unwind tables below Apple ld64's 16 MiB compact unwind limit, so both Linux and Apple Silicon macOS run the unmodified `ci-test` profile with `CARGO_BUILD_WARNINGS=deny` and no package-level `opt-level` override.
 
 Run these checks from the repository root. Set `target` to the supported Rust triple for each build. Use [CI](.github/workflows/ci.yml) for native test runs and the [release workflow](.github/workflows/release.yml) for the upstream-only build matrix. For documentation, launcher, and browser-specific checks, follow [the fork instructions](AGENTS.override.md).
 
 ```bash
 cargo fmt --manifest-path cli/Cargo.toml -- --check
 CARGO_BUILD_WARNINGS=deny cargo clippy --manifest-path cli/Cargo.toml --bins --locked -- -D warnings
-CARGO_BUILD_WARNINGS=deny RUST_MIN_STACK=8388608 cargo test --profile ci-test --config 'profile.ci-test.package.agent-browser.opt-level=1' --manifest-path cli/Cargo.toml --locked
+cargo deny --manifest-path cli/Cargo.toml --locked check
+CARGO_BUILD_WARNINGS=deny RUST_MIN_STACK=8388608 cargo test --profile ci-test --manifest-path cli/Cargo.toml --locked
 CARGO_BUILD_WARNINGS=deny cargo build --release --manifest-path cli/Cargo.toml --locked --target "$target"
+./tools/check-size.sh
+node tools/check-waivers.mjs --probe
+./tools/check-tier1.sh
+./tools/check-pins.sh
 shellcheck_bin="$(command -v shellcheck)" || { echo "ShellCheck is required" >&2; exit 1; }
-"$shellcheck_bin" scripts/*.sh skill-data/core/templates/*.sh
+"$shellcheck_bin" scripts/*.sh tools/*.sh skill-data/core/templates/*.sh
 actionlint -shellcheck "$shellcheck_bin" .github/workflows/*.yml
 ```
 
 Use the corresponding cross-linker and sysroot for Linux cross-builds. To exercise cancellation, child reaping, and descriptor lifetimes without end-to-end tests, run:
 
 ```bash
-CARGO_BUILD_WARNINGS=deny RUST_MIN_STACK=8388608 cargo test --profile ci-test --config 'profile.ci-test.package.agent-browser.opt-level=1' --manifest-path cli/Cargo.toml --locked --bin agent-browser -- \
-  mcp::tests::run_command native::browser_process::tests:: native::cdp::chrome::tests::lifetime_pipe \
-  native::cdp::chrome::tests::kill_and_wait native::cdp::chrome::tests::forced_chrome_close \
-  native::actions::tests::close_current_browser native::actions::tests::test_close_current_browser \
-  native::actions::tests::test_execute_close_without_browser native::snapshot::perf_regressions:: \
-  cancelled_teardown shutdown_joins_late_chrome pending_teardown cancelled_bidi_rollback \
-  close_checked_reports_unconfirmed_firefox_shutdown
+CARGO_BUILD_WARNINGS=deny RUST_MIN_STACK=8388608 cargo test --profile ci-test --manifest-path cli/Cargo.toml --locked --bin agent-browser -- \
+  mcp::tests::run_command native::browser_process::tests:: native::daemon::tests:: \
+  native::cdp::chrome::tests::lifetime_pipe native::cdp::chrome::tests::kill_and_wait \
+  native::cdp::chrome::tests::forced_chrome_close native::actions::tests::close_current_browser \
+  native::actions::tests::test_close_current_browser native::actions::tests::test_execute_close_without_browser \
+  native::snapshot::perf_regressions:: cancelled_teardown shutdown_joins_late_chrome \
+  pending_teardown cancelled_bidi_rollback close_checked_reports_unconfirmed_firefox_shutdown
 ```
 
 ### Clippy scope
 
-The existing `rust-lint` job in [ci.yml](.github/workflows/ci.yml) checks production binaries with `--bins --locked -- -D warnings`. This retains upstream's production lint scope under Baseline Section 1. It is a temporary exception to the Rust Section 10.1 all-target command, not permission to suppress warnings on changed lines.
+The `rust-lint` job in [ci.yml](.github/workflows/ci.yml) checks production binaries with `--bins --locked -- -D warnings`. This is tracked as standing waiver `rust-clippy-bins-only` in [.fitchhub/standards-record.json](.fitchhub/standards-record.json) and probed by `node tools/check-waivers.mjs --probe` on every CI run.
 
-At adoption on Apple Silicon with Clippy 0.1.101, the probe below reported 48 errors in the binary test target. All 48 primary locations fell outside fork hunks. For example, untouched `cli/src/native/bidi/network.rs:2554`, `:2555`, and `:2557` trigger `clippy::inconsistent_digit_grouping` on the timestamp literals. Fixing those diagnostics locally would edit upstream-only tests. Keep warnings fatal for the binary, run tests on both native CI platforms, and compare test diagnostics against `git diff -U0 upstream/main...HEAD -- '*.rs'`. Do not add crate-wide allowances.
-
-```bash
-cargo clippy --manifest-path cli/Cargo.toml --all-targets --locked -- -D warnings
-```
-
-Recheck on every upstream sync or toolchain change. When the probe passes on the supported lint runners, replace `--bins` with `--all-targets` in CI and the fork instructions, and remove this exception in the same change.
+With Clippy `0.1.101`, `cargo clippy --manifest-path cli/Cargo.toml --all-targets --locked -- -D warnings` reports 48 errors exclusively in untouched upstream test targets (for example, `cli/src/native/bidi/network.rs:2554`). Keep warnings fatal for the binary, run full test targets on both native CI platforms, and compare any test diagnostics against `git diff -U0 upstream/main...HEAD -- '*.rs'`. Do not add crate-wide allowances. When the probe exits 0, replace `--bins` with `--all-targets` in CI and the fork instructions and remove the waiver.
 
 ## Mixed targets
 
-Compare the fork to the common ancestor with `git diff --name-status upstream/main...HEAD`. This inventory uses upstream commit `e461e8e92fc8b90d1952259f52b0351045ee6594`. Refresh it when the patch changes.
+Compare the fork to the common ancestor with `git diff --name-status e461e8e92fc8b90d1952259f52b0351045ee6594 --`. This inventory uses upstream commit `e461e8e92fc8b90d1952259f52b0351045ee6594`. Refresh it when the patch changes.
 
-```bash
-git diff --exit-code upstream/main...HEAD -- AGENTS.md cli/tests/cli_integration/session_limit_cli.rs
-tail -c "$(wc -c < AGENTS.md)" AGENTS.override.md | cmp - AGENTS.md
-```
-
-### Modified Rust files (53)
+### Modified Tier 3 Rust files (52)
 
 - `cli/src/admission.rs`
 - `cli/src/commands.rs`
@@ -83,14 +77,12 @@ tail -c "$(wc -c < AGENTS.md)" AGENTS.override.md | cmp - AGENTS.md
 - `cli/src/native/bidi/session.rs`
 - `cli/src/native/bidi/stream.rs`
 - `cli/src/native/browser.rs`
-- `cli/src/native/browser_process.rs`
 - `cli/src/native/cdp/chrome.rs`
 - `cli/src/native/cdp/client.rs`
 - `cli/src/native/cdp/discovery.rs`
 - `cli/src/native/cdp/lightpanda.rs`
 - `cli/src/native/cdp/obscura.rs`
 - `cli/src/native/cdp/types.rs`
-- `cli/src/native/daemon.rs`
 - `cli/src/native/diff.rs`
 - `cli/src/native/e2e_tests.rs`
 - `cli/src/native/interaction.rs`
@@ -117,15 +109,16 @@ tail -c "$(wc -c < AGENTS.md)" AGENTS.override.md | cmp - AGENTS.md
 - `cli/src/session_settings/seed.rs`
 - `cli/src/session_settings/spec.rs`
 - `cli/src/session_settings/tests.rs`
+- `cli/src/test_utils.rs`
 - `cli/tests/cli_integration/dashboard_cli.rs`
 - `cli/tests/cli_integration/pin_tab_cli.rs`
 - `cli/tests/cli_integration/session_files_cli.rs`
 
-### Other modified files (44)
+### Other modified Tier 3 files (46)
 
+- `.gitattributes`
 - `.github/workflows/ci.yml`
 - `.github/workflows/release.yml`
-- `.node-version`
 - `README.md`
 - `agent-browser.schema.json`
 - `bin/agent-browser.js`
@@ -150,6 +143,8 @@ tail -c "$(wc -c < AGENTS.md)" AGENTS.override.md | cmp - AGENTS.md
 - `package.json`
 - `packages/@agent-browser/eve/package.json`
 - `packages/@agent-browser/sandbox/mcp-tools.json`
+- `packages/dashboard/src/app/pip/page.tsx`
+- `packages/dashboard/src/store/stream.ts`
 - `pnpm-lock.yaml`
 - `scripts/build-all-platforms.sh`
 - `scripts/build-pip.sh`

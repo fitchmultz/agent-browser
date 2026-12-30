@@ -110,7 +110,8 @@ impl ChromeProcess {
 
     /// Test handle that also owns a process group, so a test can check the whole
     /// tree dies.
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
+    #[cfg(unix)]
     fn for_test_in_group(child: Child, pgid: Option<i32>) -> Self {
         if pgid.is_some() {
             assert_eq!(pgid, process_group_id(child.id()));
@@ -202,9 +203,19 @@ impl Drop for ChromeProcess {
     fn drop(&mut self) {
         if let Err(error) = self.kill_and_wait() {
             let _ = writeln!(std::io::stderr(), "Failed to stop Chrome: {error}");
-            // No caller remains to retry. At least reap our own child.
+            // No caller remains to retry. Clear the group reservation before
+            // reaping so the released PID can never be signalled as a PGID.
             if self.child.kill().is_ok() {
-                let _ = self.child.wait();
+                #[cfg(unix)]
+                {
+                    self.group = None;
+                }
+                if let Err(wait_error) = self.child.wait() {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "Failed to reap Chrome child after kill fallback: {wait_error}"
+                    );
+                }
             }
         }
         if let Some(ref dir) = self.temp_user_data_dir {
@@ -1096,44 +1107,78 @@ pub fn launch_chrome(
     Err(error_code::ensure_code(last_err, "driver_failed_to_start"))
 }
 
+/// Keeps whichever of fds 3 and 4 were free occupied across `Command::spawn`
+/// so `std`'s internal spawn-error pipe is allocated at `>= 5` and cannot be
+/// clobbered when `pre_exec` duplicates Chrome's lifetime pipe onto fds 3 and 4.
+#[cfg(unix)]
+struct ReservedPipeFds {
+    _fds: Vec<std::fs::File>,
+}
+
+#[cfg(unix)]
+fn reserve_pipe_fds() -> std::io::Result<ReservedPipeFds> {
+    let mut skipped_stdio = Vec::new();
+    let mut reserved = Vec::new();
+    loop {
+        // `File::open` sets `O_CLOEXEC` on Unix, so these placeholders never
+        // leak past `exec` and are released when `ReservedPipeFds` drops.
+        let file = std::fs::File::open("/dev/null")?;
+        match file.as_raw_fd() {
+            0..=2 => skipped_stdio.push(file),
+            3 | 4 => reserved.push(file),
+            _ => break,
+        }
+    }
+    Ok(ReservedPipeFds { _fds: reserved })
+}
+
 /// Chrome watches fd 3 for commands and writes replies on fd 4. Keep this
 /// channel idle: the client still speaks CDP over the debugging port.
 #[cfg(unix)]
-fn install_lifetime_pipe(cmd: &mut Command) -> std::io::Result<OwnedFd> {
+fn install_lifetime_pipe(cmd: &mut Command) -> std::io::Result<(OwnedFd, ReservedPipeFds)> {
+    let reserved = reserve_pipe_fds()?;
     let (daemon_end, chrome_end) = UnixStream::pair()?;
     let mut chrome_end = OwnedFd::from(chrome_end);
-    // Command sets up stdio before pre_exec, possibly overwriting low fds.
-    if chrome_end.as_raw_fd() <= libc::STDERR_FILENO {
-        // SAFETY: F_DUPFD_CLOEXEC returns a fresh, independently owned fd.
-        let fd = unsafe { libc::fcntl(chrome_end.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+    // Keep `chrome_end` at `>= 5` so stdio setup and `dup2` onto 3 and 4 never
+    // collide with the source descriptor even if another thread closed a low fd.
+    if chrome_end.as_raw_fd() <= 4 {
+        // SAFETY: `chrome_end` is a valid owned fd; `F_DUPFD_CLOEXEC` with a
+        // non-negative minimum fd returns `-1` on error or a fresh owned fd.
+        let fd = unsafe { libc::fcntl(chrome_end.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 5) };
         if fd == -1 {
             return Err(std::io::Error::last_os_error());
         }
-        // SAFETY: The successful F_DUPFD_CLOEXEC above created a distinct,
+        // SAFETY: The successful `F_DUPFD_CLOEXEC` above created a distinct,
         // open descriptor. This is its first and only transfer to an owner.
         chrome_end = unsafe { OwnedFd::from_raw_fd(fd) };
     }
-    // SAFETY: the closure owns its source fd through spawn and calls only
-    // async-signal-safe operations between fork and exec. UnixStream::pair
-    // marks the daemon end close-on-exec, so Chrome cannot keep itself alive.
-    unsafe {
-        cmd.pre_exec(move || {
-            for target in [3, 4] {
-                while libc::dup2(chrome_end.as_raw_fd(), target) == -1 {
-                    let err = std::io::Error::last_os_error();
-                    if err.kind() != std::io::ErrorKind::Interrupted {
-                        return Err(err);
-                    }
+    let setup_pipe = move || {
+        for target in [3, 4] {
+            loop {
+                // SAFETY: `chrome_end` is a valid open fd owned by this closure
+                // and `target` is 3 or 4 (Chrome's debugging pipe); `dup2` is
+                // async-signal-safe.
+                let rc = unsafe { libc::dup2(chrome_end.as_raw_fd(), target) };
+                if rc != -1 {
+                    break;
                 }
-                // dup2(n, n) leaves FD_CLOEXEC set.
-                if libc::fcntl(target, libc::F_SETFD, 0) == -1 {
-                    return Err(std::io::Error::last_os_error());
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(err);
                 }
             }
-            Ok(())
-        });
+        }
+        Ok(())
+    };
+    // SAFETY: `setup_pipe` owns `chrome_end` through spawn and calls only
+    // async-signal-safe operations between fork and exec. `UnixStream::pair`
+    // marks `daemon_end` close-on-exec, so Chrome cannot keep itself alive,
+    // and `reserved` keeps fds 3 and 4 occupied across `spawn` so `std`'s
+    // internal spawn-error pipe is allocated at `>= 5`.
+    unsafe {
+        cmd.pre_exec(setup_pipe);
     }
-    Ok(daemon_end.into())
+    Ok((daemon_end.into(), reserved))
 }
 
 fn try_launch_chrome(
@@ -1255,18 +1300,23 @@ fn launch_attempt(
     #[cfg(unix)]
     cmd.process_group(0);
     #[cfg(unix)]
-    let lifetime_pipe = use_lifetime_pipe
-        .then(|| install_lifetime_pipe(&mut cmd))
-        .transpose()
-        .map_err(|error| {
+    let (lifetime_pipe, reserved_pipe_fds) = if use_lifetime_pipe {
+        let (pipe, reserved) = install_lifetime_pipe(&mut cmd).map_err(|error| {
             cleanup_temp_dir(&temp_user_data_dir);
             format!("Failed to create Chrome lifetime pipe: {error}")
         })?;
+        (Some(pipe), Some(reserved))
+    } else {
+        (None, None)
+    };
 
     #[cfg(not(windows))]
     let spawned = cmd.spawn();
     #[cfg(unix)]
-    drop(cmd); // Release the parent's copy of the Chrome end immediately.
+    {
+        drop(reserved_pipe_fds);
+        drop(cmd); // Release the parent's copy of the Chrome end immediately.
+    }
     #[cfg(windows)]
     let spawned = Child::spawn(chrome_path, &args, options.effectively_headless());
     let mut child = spawned.map_err(|e| {
@@ -1404,15 +1454,24 @@ fn wait_for_devtools_endpoint(
             return Ok(format!("ws://127.0.0.1:{}{}", port, ws_path));
         }
 
-        if let Ok(Some(status)) = process.try_wait() {
-            let code = status
-                .code()
-                .map(|c| format!("{}", c))
-                .unwrap_or_else(|| "unknown".to_string());
-            return Err(format!(
-                "Chrome exited early (exit code: {}) without a DevTools endpoint",
-                code
-            ));
+        match process.try_wait() {
+            Ok(Some(status)) => {
+                let code = status
+                    .code()
+                    .map(|c| format!("{}", c))
+                    .unwrap_or_else(|| "unknown".to_string());
+                return Err(format!(
+                    "Chrome exited early (exit code: {}) without a DevTools endpoint",
+                    code
+                ));
+            }
+            Ok(None) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                return Err("Chrome exited early without a DevTools endpoint".to_string());
+            }
+            Err(error) => {
+                return Err(format!("Failed to check Chrome process status: {error}"));
+            }
         }
 
         if stderr_closed {
@@ -2710,21 +2769,21 @@ pub(crate) mod tests {
             .unwrap();
         let pgid = process_group_id(child.id()).unwrap();
         let mut process = ChromeProcess::for_test_in_group(child, Some(pgid));
-        // SAFETY: Both calls target this test's child. waitid writes to the
-        // supplied buffer and leaves the stopped status pending.
-        unsafe {
-            assert_eq!(libc::kill(pgid, libc::SIGSTOP), 0);
-            let mut info = std::mem::MaybeUninit::uninit();
-            assert_eq!(
-                libc::waitid(
-                    libc::P_PID,
-                    process.id(),
-                    info.as_mut_ptr(),
-                    libc::WSTOPPED | libc::WNOWAIT
-                ),
-                0
-            );
-        }
+        // SAFETY: `pgid` is this test child's own process group leader PID (> 0).
+        let kill_rc = unsafe { libc::kill(pgid, libc::SIGSTOP) };
+        assert_eq!(kill_rc, 0);
+        let mut info = std::mem::MaybeUninit::uninit();
+        // SAFETY: `process.id()` is this test's unreaped child and `info` is a
+        // valid writable `siginfo_t` buffer; `WNOWAIT` leaves the status pending.
+        let wait_rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                process.id(),
+                info.as_mut_ptr(),
+                libc::WSTOPPED | libc::WNOWAIT,
+            )
+        };
+        assert_eq!(wait_rc, 0);
         assert!(!process.has_exited());
         assert_eq!(process.group, Some(pgid));
         process.kill_and_wait().unwrap();
@@ -2873,8 +2932,9 @@ pub(crate) mod tests {
     fn lifetime_pipe_survives_exec_and_closes_with_its_owner() {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "printf ready >&4 && ! read -r line <&3"]);
-        let daemon_end = install_lifetime_pipe(&mut cmd).unwrap();
+        let (daemon_end, reserved_pipe_fds) = install_lifetime_pipe(&mut cmd).unwrap();
         let mut child = cmd.spawn().unwrap();
+        drop(reserved_pipe_fds);
         drop(cmd);
         let mut socket = UnixStream::from(daemon_end);
         socket

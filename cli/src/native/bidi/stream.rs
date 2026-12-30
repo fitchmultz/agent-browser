@@ -97,6 +97,15 @@ fn viewer_interval(period: Duration) -> tokio::time::Interval {
     interval
 }
 
+async fn next_tick(tick: &mut Option<tokio::time::Interval>) {
+    match tick {
+        Some(interval) => {
+            interval.tick().await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
 /// Publishes frames, viewport, tabs and dialog state for the dashboard: frames only while one is
 /// connected, tabs also whenever `/api/tabs` asks for them.
 async fn poll(
@@ -120,6 +129,12 @@ async fn poll(
     loop {
         tokio::select! {
             _ = bidi.disconnected() => {
+                if let Some(task) = frame.take() {
+                    task.abort();
+                }
+                if let Some(task) = listing.take() {
+                    task.abort();
+                }
                 let (width, height) = server.viewport().await;
                 server.broadcast_status(false, false, width, height, "firefox").await;
                 break;
@@ -202,7 +217,7 @@ async fn poll(
                     server.broadcast_tabs(&tabs).await;
                 }
             }
-            _ = async { frame_tick.as_mut().unwrap().tick().await }, if frame_tick.is_some() => {
+            _ = next_tick(&mut frame_tick) => {
                 if frame.is_none()
                     && !live.context.is_empty()
                     && !prompts.contains(&live.context)
@@ -218,7 +233,7 @@ async fn poll(
                     ));
                 }
             }
-            _ = async { tab_tick.as_mut().unwrap().tick().await }, if tab_tick.is_some() => {
+            _ = next_tick(&mut tab_tick) => {
                 if listing.is_none() && *viewers.borrow() > 0 {
                     listing = Some(list_tabs(&live));
                 }

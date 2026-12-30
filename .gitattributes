@@ -1,2 +1,41 @@
 packages/@agent-browser/sandbox/mcp-tools.json text eol=lf
 cli/src/native/test_fixtures/*.report.md text eol=lf
+
+# Vendored third-party upstream browser scripts
+cli/src/native/a11y/axe.min.js linguist-vendored
+cli/src/native/react/installHook.js linguist-vendored
+
+# Untouched Tier 1 upstream-verbatim files exceeding Baseline 2.2 size caps.
+# tools/check-tier1.sh verifies every size-exempt path matches upstream commit e461e8e9.
+cli/src/install.rs size-exempt
+cli/src/native/a11y/mod.rs size-exempt
+cli/src/native/bidi/emulation.rs size-exempt
+cli/src/native/bidi/forms.rs size-exempt
+cli/src/native/bidi/network.rs size-exempt
+cli/src/native/bidi/storage.rs size-exempt
+cli/src/native/bidi/tabs.rs size-exempt
+cli/src/native/cdp/proxy.rs size-exempt
+cli/src/native/connect.rs size-exempt
+cli/src/native/element.rs size-exempt
+cli/src/native/flow/auto.rs size-exempt
+cli/src/native/flow/jar.rs size-exempt
+cli/src/native/flow/mod.rs size-exempt
+cli/src/native/flow/net.rs size-exempt
+cli/src/native/flow/outcome.rs size-exempt
+cli/src/native/flow/recorder.rs size-exempt
+cli/src/native/flow/replay.rs size-exempt
+cli/src/native/forms.rs size-exempt
+cli/src/native/network.rs size-exempt
+cli/src/native/observe.rs size-exempt
+cli/src/native/poppy_proxy.rs size-exempt
+cli/src/native/providers.rs size-exempt
+cli/src/native/recording.rs size-exempt
+cli/src/native/screenshot.rs size-exempt
+cli/src/native/scroll_settle.rs size-exempt
+cli/src/native/webdriver/actions.rs size-exempt
+cli/src/native/webdriver/client.rs size-exempt
+cli/src/native/webmcp.rs size-exempt
+cli/src/plugins.rs size-exempt
+cli/src/poppy.rs size-exempt
+cli/src/read.rs size-exempt
+examples/eve/components/ai-elements/prompt-input.tsx size-exempt

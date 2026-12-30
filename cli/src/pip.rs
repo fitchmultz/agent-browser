@@ -77,23 +77,43 @@ pub fn find_helper(exe: &Path) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-/// PID of a PiP window that is still open, if any.
-pub fn running_pid() -> Option<u32> {
-    let pid = fs::read_to_string(pid_path())
-        .ok()?
-        .trim()
-        .parse::<u32>()
-        .ok()?;
-    if is_pid_alive(pid)
-        && process_image_matches(pid, |name| {
+enum HelperPidStatus {
+    Running(u32),
+    Unverified(u32, String),
+    Stopped,
+}
+
+fn helper_pid_status() -> HelperPidStatus {
+    let path = pid_path();
+    let Some(pid) = fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| text.trim().parse::<u32>().ok())
+    else {
+        return HelperPidStatus::Stopped;
+    };
+    if is_pid_alive(pid) {
+        match process_image_matches(pid, |name| {
             matches!(name, HELPER_PACKAGED_NAME | HELPER_DEV_NAME)
-        })
-        .unwrap_or(false)
-    {
-        Some(pid)
-    } else {
-        let _ = fs::remove_file(pid_path());
-        None
+        }) {
+            Ok(true) => return HelperPidStatus::Running(pid),
+            Err(error) if error.kind() != std::io::ErrorKind::PermissionDenied => {
+                return HelperPidStatus::Unverified(pid, error.to_string());
+            }
+            Ok(false) | Err(_) => {}
+        }
+    }
+    let _ = fs::remove_file(path);
+    HelperPidStatus::Stopped
+}
+
+/// PID of a verified PiP helper, or an error if the live process is unverified.
+pub fn running_pid() -> Result<Option<u32>, String> {
+    match helper_pid_status() {
+        HelperPidStatus::Running(pid) => Ok(Some(pid)),
+        HelperPidStatus::Unverified(pid, error) => Err(format!(
+            "Could not verify PiP window process (pid {pid}): {error}"
+        )),
+        HelperPidStatus::Stopped => Ok(None),
     }
 }
 
@@ -116,10 +136,13 @@ pub fn spawn_helper(helper: &Path, url: &str) -> Result<u32, String> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        // SAFETY: The child only calls async-signal-safe setsid before exec.
+        // SAFETY: The child only calls async-signal-safe `setsid` and reads
+        // `errno` via `last_os_error` before exec.
         unsafe {
             cmd.pre_exec(|| {
-                libc::setsid();
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
                 Ok(())
             });
         }
@@ -135,27 +158,47 @@ pub fn spawn_helper(helper: &Path, url: &str) -> Result<u32, String> {
     let socket_dir = get_socket_dir();
     let _ = fs::create_dir_all(&socket_dir);
     if let Err(error) = fs::write(pid_path(), pid.to_string()) {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(format!("Failed to save PiP state: {error}"));
+        let mut cleanup_errors = Vec::new();
+        if let Err(kill_err) = child.kill() {
+            if kill_err.kind() != std::io::ErrorKind::InvalidInput {
+                cleanup_errors.push(format!("kill failed: {kill_err}"));
+            }
+        }
+        if let Err(wait_err) = child.wait() {
+            cleanup_errors.push(format!("wait failed: {wait_err}"));
+        }
+        if cleanup_errors.is_empty() {
+            return Err(format!("Failed to save PiP state: {error}"));
+        }
+        return Err(format!(
+            "Failed to save PiP state: {error} (cleanup: {})",
+            cleanup_errors.join("; ")
+        ));
     }
     Ok(pid)
 }
 
 /// Close the PiP window. Returns whether a window was open.
-pub fn stop() -> bool {
-    let Some(pid) = running_pid() else {
-        return false;
+pub fn stop() -> Result<bool, String> {
+    let Some(pid) = running_pid()? else {
+        return Ok(false);
     };
     #[cfg(unix)]
     if let Some(pid) = crate::connection::positive_pid(pid) {
-        // SAFETY: A positive PID targets a single process, never a group.
-        unsafe { libc::kill(pid, libc::SIGTERM) };
+        // SAFETY: The positive PID was verified to name the PiP helper.
+        if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                let _ = fs::remove_file(pid_path());
+                return Ok(false);
+            }
+            return Err(format!("Failed to stop PiP window (pid {pid}): {error}"));
+        }
     }
     #[cfg(not(unix))]
     let _ = pid;
     let _ = fs::remove_file(pid_path());
-    true
+    Ok(true)
 }
 
 #[cfg(test)]

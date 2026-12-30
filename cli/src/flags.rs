@@ -26,6 +26,8 @@ pub(crate) const PROJECT_CONFIG_ALLOWED_KEYS: &[&str] = &[
 const MISSING_ALLOWED_DOMAINS_VALUE: &str = "--allowed-domains needs a value";
 
 const INVALID_OBSERVE_VALUE: &str = "Invalid --observe value: use --observe or --observe=false";
+const INVALID_BACKGROUND_VALUE: &str =
+    "Invalid --background value: use --background or --background=false";
 
 /// Config keys that carry containment. A file that sets one must load whole or
 /// fail; dropping the file would run the session without it.
@@ -1723,8 +1725,14 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
                     i += 1;
                 }
             }
-            "--background=true" => flags.background = Some(true),
-            "--background=false" => flags.background = Some(false),
+            s if s.starts_with("--background=") => {
+                flags.background =
+                    Some(match s.strip_prefix("--background=").unwrap_or_default() {
+                        "true" => true,
+                        "false" => false,
+                        _ => return Err(INVALID_BACKGROUND_VALUE.to_string()),
+                    });
+            }
             "--background" => {
                 let (val, consumed) = parse_bool_arg(args, i);
                 flags.background = Some(val);
@@ -1922,9 +1930,7 @@ pub fn clean_args(args: &[String]) -> Vec<String> {
             continue;
         }
         // The `=` form of a global boolean names the same flag, not an operand.
-        if arg.starts_with("--observe=")
-            || matches!(arg.as_str(), "--background=true" | "--background=false")
-        {
+        if arg.starts_with("--observe=") || arg.starts_with("--background=") {
             i += 1;
             continue;
         }
@@ -3633,6 +3639,18 @@ mod tests {
             assert_eq!(try_parse_flags(&input).unwrap().background, Some(expected));
             assert_eq!(clean_args(&input), args("tab new"));
         }
+    }
+
+    #[test]
+    fn test_background_rejects_a_non_boolean_value() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_BACKGROUND"]);
+        guard.remove("AGENT_BROWSER_BACKGROUND");
+        let error = try_parse_flags(&args("tab new --background=maybe")).unwrap_err();
+        assert!(error.contains("--background"), "{error}");
+        assert_eq!(
+            clean_args(&args("tab new --background=maybe")),
+            args("tab new")
+        );
     }
 
     #[test]

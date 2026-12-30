@@ -895,6 +895,35 @@ async fn exec_cli(body: &str) -> Result<String, String> {
     .to_string())
 }
 
+#[cfg(unix)]
+async fn session_still_owned(
+    dir: std::path::PathBuf,
+    session: String,
+    pid: u32,
+) -> Result<bool, String> {
+    let session_for_check = session.clone();
+    tokio::task::spawn_blocking(move || {
+        owns_session(&dir, &session_for_check, pid)
+            && crate::connection::is_agent_browser_process(pid)
+    })
+    .await
+    .map_err(|error| format!("Failed to verify session '{session}' ownership: {error}"))
+}
+
+#[cfg(unix)]
+fn check_kill_result(rc: libc::c_int, session: &str, pid: u32) -> Result<bool, String> {
+    if rc == 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        return Ok(false);
+    }
+    Err(format!(
+        "Failed to signal session '{session}' (PID {pid}): {error}"
+    ))
+}
+
 async fn kill_session(body: &str) -> Result<String, String> {
     let parsed: Value = serde_json::from_str(body).map_err(|e| format!("Invalid JSON: {}", e))?;
     let session = parsed
@@ -918,21 +947,25 @@ async fn kill_session(body: &str) -> Result<String, String> {
     {
         let target = crate::connection::positive_pid(pid)
             .ok_or_else(|| format!("Invalid PID in file: {}", pid_str.trim()))?;
-        let still_owned =
-            || owns_session(&dir, session, pid) && crate::connection::is_agent_browser_process(pid);
-        if !still_owned() {
+        if !session_still_owned(dir.clone(), session.to_string(), pid).await? {
             return Err(format!("Session '{session}' is not running"));
         }
-        // SAFETY: The target is a single validated process, never a group.
-        unsafe {
-            libc::kill(target, libc::SIGTERM);
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        // A graceful shutdown may have released both the PID and the session.
-        if still_owned() {
-            // SAFETY: The positive PID still names this session's daemon.
-            unsafe {
-                libc::kill(target, libc::SIGKILL);
+        // SAFETY: `target` is a validated positive `pid_t`, so `kill(2)` targets
+        // a single process rather than a process group. Session ownership and
+        // process image name were verified immediately above as a best-effort
+        // guard (POSIX `kill` cannot eliminate PID-reuse TOCTOU races).
+        let sigterm_rc = unsafe { libc::kill(target, libc::SIGTERM) };
+        if check_kill_result(sigterm_rc, session, pid)? {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            // A graceful shutdown may have released both the PID and the session.
+            if session_still_owned(dir.clone(), session.to_string(), pid).await? {
+                // SAFETY: `target` is a validated positive `pid_t`, so `kill(2)`
+                // targets a single process. Session ownership and process image
+                // name were rechecked immediately above as a best-effort guard
+                // against PID reuse, though POSIX `kill` remains subject to
+                // TOCTOU races.
+                let sigkill_rc = unsafe { libc::kill(target, libc::SIGKILL) };
+                check_kill_result(sigkill_rc, session, pid)?;
             }
         }
     }

@@ -68,7 +68,10 @@ fn dir_access(path: &Path) -> bool {
         target_os = "rtems",
         target_os = "vita"
     ))]
-    return unsafe { libc::access(c_path.as_ptr(), libc::W_OK | libc::X_OK) == 0 };
+    {
+        // SAFETY: `c_path` is a live NUL-terminated `CString` for the duration of the call.
+        return unsafe { libc::access(c_path.as_ptr(), libc::W_OK | libc::X_OK) == 0 };
+    }
 
     #[cfg(not(any(
         target_os = "android",
@@ -78,13 +81,16 @@ fn dir_access(path: &Path) -> bool {
         target_os = "rtems",
         target_os = "vita"
     )))]
-    unsafe {
-        libc::faccessat(
-            libc::AT_FDCWD,
-            c_path.as_ptr(),
-            libc::W_OK | libc::X_OK,
-            libc::AT_EACCESS,
-        ) == 0
+    {
+        // SAFETY: `c_path` is a live NUL-terminated `CString` for the duration of the call.
+        unsafe {
+            libc::faccessat(
+                libc::AT_FDCWD,
+                c_path.as_ptr(),
+                libc::W_OK | libc::X_OK,
+                libc::AT_EACCESS,
+            ) == 0
+        }
     }
 }
 

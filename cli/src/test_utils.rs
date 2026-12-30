@@ -1,23 +1,26 @@
+use std::ffi::OsString;
 use std::sync::{Mutex, MutexGuard};
 
 /// Global mutex shared across all test modules to prevent parallel tests from
 /// interfering with each other when mutating environment variables.
+/// Recovering from poisoning is safe: `EnvGuard::drop` restores the saved
+/// environment variables during unwinding before releasing this unit mutex.
 pub static ENV_MUTEX: Mutex<()> = Mutex::new(());
 
 /// RAII guard that locks [`ENV_MUTEX`] and restores environment variables on drop.
 pub struct EnvGuard<'a> {
     _lock: MutexGuard<'a, ()>,
-    vars: Vec<(String, Option<String>)>,
+    vars: Vec<(OsString, Option<OsString>)>,
 }
 
 impl<'a> EnvGuard<'a> {
     pub fn new(var_names: &[&str]) -> Self {
         let lock = ENV_MUTEX
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let vars = var_names
             .iter()
-            .map(|&name| (name.to_string(), std::env::var(name).ok()))
+            .map(|&name| (OsString::from(name), std::env::var_os(name)))
             .collect();
         Self { _lock: lock, vars }
     }
@@ -27,19 +30,20 @@ impl<'a> EnvGuard<'a> {
     pub fn clear_prefix(prefix: &str, extra: &[&str]) -> Self {
         let lock = ENV_MUTEX
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut names: Vec<String> = std::env::vars()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut names: Vec<OsString> = std::env::vars_os()
             .map(|(name, _)| name)
-            .filter(|name| name.starts_with(prefix))
+            .filter(|name| name.as_encoded_bytes().starts_with(prefix.as_bytes()))
             .collect();
         for &name in extra {
-            if !names.iter().any(|existing| existing == name) {
-                names.push(name.to_string());
+            let os_name = OsString::from(name);
+            if !names.iter().any(|existing| existing == &os_name) {
+                names.push(os_name);
             }
         }
-        let vars: Vec<(String, Option<String>)> = names
+        let vars: Vec<(OsString, Option<OsString>)> = names
             .iter()
-            .map(|name| (name.clone(), std::env::var(name).ok()))
+            .map(|name| (name.clone(), std::env::var_os(name)))
             .collect();
         for (name, _) in &vars {
             std::env::remove_var(name);

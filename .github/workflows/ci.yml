@@ -17,16 +17,28 @@ jobs:
   workflow-lint:
     name: Workflow and Shell Lint
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
 
       - name: Verify and run actionlint and ShellCheck
         run: |
           set -euo pipefail
           tools=$(mktemp -d "$RUNNER_TEMP/lint.XXXXXXXX")
-          trap 'rm -rf "$tools"' EXIT
-          trap 'exit 130' INT
-          trap 'exit 143' TERM
+          cleanup() {
+            rm -rf -- "$tools"
+            trap - EXIT INT TERM
+          }
+          trap cleanup EXIT
+          trap 'cleanup; exit 130' INT
+          trap 'cleanup; exit 143' TERM
           (
             cd "$tools"
             curl -fsSL --retry 3 -o actionlint.tar.gz https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
@@ -40,11 +52,24 @@ jobs:
           )
           shellcheck="$tools/shellcheck-v0.12.0/shellcheck"
           "$tools/actionlint" -shellcheck "$shellcheck" .github/workflows/*.yml
-          "$shellcheck" scripts/*.sh skill-data/core/templates/*.sh
+          "$shellcheck" scripts/*.sh skill-data/core/templates/*.sh tools/*.sh
+
+      - name: Verify workflow and container digest pins
+        run: sh tools/check-pins.sh
+
+      - name: Verify Tier 1 upstream-verbatim files
+        run: sh tools/check-tier1.sh
+
+      - name: Check source file size limits
+        run: sh tools/check-size.sh
+
+      - name: Validate standards record and waivers
+        run: node tools/check-waivers.mjs
 
   version-sync:
     name: Version Sync Check
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -60,6 +85,7 @@ jobs:
   launcher:
     name: Launcher
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -78,6 +104,7 @@ jobs:
   docs:
     name: Docs (${{ matrix.environment }})
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       matrix:
         environment: [production, preview]
@@ -97,7 +124,7 @@ jobs:
           cache: pnpm
 
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+        run: pnpm install --frozen-lockfile --ignore-scripts
 
       - name: Test original documentation contract
         run: pnpm --filter docs test
@@ -118,15 +145,28 @@ jobs:
   rust-lint:
     name: Rust Lint
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          toolchain: stable
+          toolchain: "1.101.0"
           components: rustfmt, clippy
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
+        with:
+          tool: cargo-deny@0.22.3
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -141,11 +181,18 @@ jobs:
       - name: Clippy check
         env:
           CARGO_BUILD_WARNINGS: deny
-        run: cargo clippy --manifest-path cli/Cargo.toml --bins --locked -- -D warnings
+        run: cargo clippy --manifest-path cli/Cargo.toml --bins --locked --message-format=short -- -D warnings
+
+      - name: Cargo deny check
+        run: (cd cli && cargo deny --locked check)
+
+      - name: Probe waiver removal commands
+        run: node tools/check-waivers.mjs --probe
 
   rust:
     name: Rust
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -153,7 +200,7 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          toolchain: stable
+          toolchain: "1.101.0"
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -171,6 +218,7 @@ jobs:
   dashboard:
     name: Dashboard
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -185,7 +233,7 @@ jobs:
           cache: pnpm
 
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile --filter dashboard
+        run: pnpm install --frozen-lockfile --ignore-scripts --filter dashboard
         working-directory: packages/dashboard
 
       - name: Build dashboard
@@ -195,6 +243,7 @@ jobs:
   sandbox-package:
     name: Sandbox Package
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -209,7 +258,7 @@ jobs:
           cache: pnpm
 
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+        run: pnpm install --frozen-lockfile --ignore-scripts
 
       - name: Test sandbox package
         run: pnpm --filter @agent-browser/sandbox test
@@ -217,6 +266,7 @@ jobs:
   eve-package:
     name: Eve Package
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -231,7 +281,10 @@ jobs:
           cache: pnpm
 
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Build sandbox package
+        run: pnpm --filter @agent-browser/sandbox build
 
       - name: Typecheck Eve package
         run: pnpm --filter @agent-browser/eve typecheck
@@ -246,6 +299,7 @@ jobs:
   rust-cross:
     name: Rust (${{ matrix.os }} - ${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       matrix:
         include:
@@ -259,7 +313,7 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          toolchain: stable
+          toolchain: "1.101.0"
           targets: ${{ matrix.target }}
 
       - name: Cache Rust build artifacts
@@ -273,12 +327,12 @@ jobs:
         env:
           CARGO_BUILD_WARNINGS: deny
           RUST_MIN_STACK: 8388608
-        # Keep the macOS test binary below the compact unwind limit. See FORK_STANDARDS.md.
-        run: cargo test --profile ci-test --config 'profile.ci-test.package.agent-browser.opt-level=1' --manifest-path cli/Cargo.toml --locked --target ${{ matrix.target }}
+        run: cargo test --profile ci-test --manifest-path cli/Cargo.toml --locked --target ${{ matrix.target }}
 
   native-e2e:
     name: Native E2E Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -286,12 +340,12 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          toolchain: stable
+          toolchain: "1.101.0"
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
-          tool: cargo-nextest
+          tool: cargo-nextest@0.9.155
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -301,33 +355,55 @@ jobs:
           cache-on-failure: true
 
       - name: Install Chrome
-        if: github.event_name != 'pull_request'
         env:
           CARGO_BUILD_WARNINGS: deny
         run: |
           cargo run --profile ci-test --manifest-path cli/Cargo.toml --locked -- install --with-deps
 
       - name: Install ffmpeg
-        if: github.event_name != 'pull_request'
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
 
       - name: Install Obscura
-        if: github.event_name != 'pull_request'
         run: |
+          set -euo pipefail
+          tmp=$(mktemp -d "$RUNNER_TEMP/obscura-dl.XXXXXXXX")
+          cleanup() {
+            rm -rf -- "$tmp"
+            trap - EXIT INT TERM
+          }
+          trap cleanup EXIT
+          trap 'cleanup; exit 130' INT
+          trap 'cleanup; exit 143' TERM
+          curl -fsSL --retry 3 -o "$tmp/obscura-x86_64-linux.tar.gz" \
+            https://github.com/h4ckf0r0day/obscura/releases/download/v0.2.4/obscura-x86_64-linux.tar.gz
+          printf '%s  %s\n' \
+            '757e7b597ba5cdd53af9fc701e0a9b80f0a8d788f545d4f82ec9ad32db77f000' \
+            "$tmp/obscura-x86_64-linux.tar.gz" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/obscura"
-          curl -fsSL https://github.com/h4ckf0r0day/obscura/releases/download/v0.2.4/obscura-x86_64-linux.tar.gz \
-            | tar xz -C "$RUNNER_TEMP/obscura"
+          tar -xzf "$tmp/obscura-x86_64-linux.tar.gz" -C "$RUNNER_TEMP/obscura"
           echo "OBSCURA_BIN=$RUNNER_TEMP/obscura/obscura" >> "$GITHUB_ENV"
 
       - name: Install Firefox
         run: |
+          set -euo pipefail
+          tmp=$(mktemp -d "$RUNNER_TEMP/firefox-dl.XXXXXXXX")
+          cleanup() {
+            rm -rf -- "$tmp"
+            trap - EXIT INT TERM
+          }
+          trap cleanup EXIT
+          trap 'cleanup; exit 130' INT
+          trap 'cleanup; exit 143' TERM
+          curl -fsSL --retry 3 -o "$tmp/firefox-162.0.2.tar.xz" \
+            https://releases.mozilla.org/pub/firefox/releases/162.0.2/linux-x86_64/en-US/firefox-162.0.2.tar.xz
+          printf '%s  %s\n' \
+            '3d49013a713e8b3d17782bfc691fc1990f8a29b95c6548b6916b9c7a15106a31' \
+            "$tmp/firefox-162.0.2.tar.xz" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/firefox"
-          curl -fsSL "https://download.mozilla.org/?product=firefox-latest-ssl&os=linux64&lang=en-US" \
-            | tar xJ -C "$RUNNER_TEMP/firefox"
+          tar -xJf "$tmp/firefox-162.0.2.tar.xz" -C "$RUNNER_TEMP/firefox"
           echo "FIREFOX_BIN=$RUNNER_TEMP/firefox/firefox/firefox" >> "$GITHUB_ENV"
 
       - name: Run e2e tests
-        if: github.event_name != 'pull_request'
         env:
           CARGO_BUILD_WARNINGS: deny
           RUST_MIN_STACK: 8388608
@@ -343,8 +419,8 @@ jobs:
 
   global-install:
     name: Global Install (${{ matrix.os }})
-    if: github.event_name != 'pull_request'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       matrix:
         include:
@@ -373,7 +449,7 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          toolchain: stable
+          toolchain: "1.101.0"
           targets: ${{ matrix.target }}
 
       - name: Cache Rust build artifacts
@@ -399,7 +475,7 @@ jobs:
       # npm pack keeps the binary's execute bit, as the release workflow does.
       - name: Pack agent-browser and the platform package
         run: |
-          pnpm install --frozen-lockfile --filter agent-browser
+          pnpm install --frozen-lockfile --ignore-scripts --filter agent-browser
           mkdir -p packs
           pnpm pack --pack-destination packs
           (cd packages/@agent-browser/${{ matrix.package }} && npm pack --pack-destination ../../../packs)

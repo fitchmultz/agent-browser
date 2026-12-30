@@ -842,11 +842,8 @@ struct PendingProcesses {
     wake: Arc<Notify>,
 }
 
-// A panic while holding a teardown lock must not strand the other children.
-// The Vec and JoinSet still own their remaining entries after unwinding.
 fn teardown_lock<T>(lock: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    lock.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    lock.lock().expect("teardown queue mutex poisoned")
 }
 
 impl PendingProcesses {
@@ -886,10 +883,12 @@ impl TeardownQueue {
     ) {
         let pending = self.pending.clone();
         teardown_lock(&self.workers).spawn(async move {
-            if let Ok(Ok(chrome)) = launch.await {
-                pending.push(PendingTeardown::Browser(
+            match launch.await {
+                Ok(Ok(chrome)) => pending.push(PendingTeardown::Browser(
                     super::browser::BrowserProcess::Chrome(chrome),
-                ));
+                )),
+                Ok(Err(error)) => eprintln!("deferred Chrome launch failed: {error}"),
+                Err(error) => eprintln!("could not join the deferred Chrome launch: {error}"),
             }
         });
     }
@@ -904,19 +903,30 @@ impl TeardownQueue {
         let pending = self.pending.clone();
         let (tx, rx) = oneshot::channel();
         let mut workers = teardown_lock(&self.workers);
-        while workers.try_join_next().is_some() {}
+        while let Some(result) = workers.try_join_next() {
+            if let Err(error) = result {
+                eprintln!("could not join a browser teardown worker: {error}");
+            }
+        }
         workers.spawn_blocking(move || {
-            let mut result = Ok(());
+            let mut errors = Vec::new();
             for mut process in batch {
                 if let Err(error) = process.kill() {
                     teardown_lock(&pending.handles).push(process);
-                    result = result.and(Err(error));
+                    errors.push(error);
                 }
             }
+            let result = if errors.is_empty() {
+                Ok(())
+            } else {
+                Err(errors.join("; "))
+            };
             if wake_on_failure && result.is_err() {
                 pending.wake.notify_one();
             }
-            let _ = tx.send(result);
+            if let Err(Err(error)) = tx.send(result) {
+                eprintln!("browser teardown failed: {error}");
+            }
         });
         async move {
             rx.await
@@ -942,8 +952,12 @@ impl TeardownQueue {
         let workers = self
             .workers
             .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while workers.join_next().await.is_some() {}
+            .expect("teardown queue mutex poisoned");
+        while let Some(result) = workers.join_next().await {
+            if let Err(error) = result {
+                eprintln!("could not join a browser teardown worker: {error}");
+            }
+        }
     }
 
     pub(super) async fn retry(&mut self) -> Result<(), String> {
@@ -963,31 +977,34 @@ pub(super) enum SessionProcess {
 
 /// Keep process ownership with the daemon across cancellable protocol operations.
 pub(super) struct ProcessGuard<'a, T: Into<PendingTeardown>> {
-    // Only ready(self) and Drop can take this value. Both consume the guard,
-    // so get and ready always see the Some installed by new.
-    process: Option<T>,
-    pending: Option<&'a TeardownQueue>,
+    inner: scopeguard::ScopeGuard<GuardedProcess<'a, T>, fn(GuardedProcess<'a, T>)>,
 }
+
+type GuardedProcess<'a, T> = (T, Option<&'a TeardownQueue>);
 
 impl<'a, T: Into<PendingTeardown>> ProcessGuard<'a, T> {
     pub(super) fn new(process: T, pending: impl Into<Option<&'a TeardownQueue>>) -> Self {
         Self {
-            process: Some(process),
-            pending: pending.into(),
+            inner: scopeguard::guard((process, pending.into()), |(process, pending)| {
+                if let Some(queue) = pending {
+                    queue.push(process.into());
+                }
+                // With no retry owner, the process reaps itself when dropped.
+            }),
         }
     }
 
     pub(super) fn get(&mut self) -> &mut T {
-        self.process.as_mut().expect("guard owns the process")
+        &mut self.inner.0
     }
 
-    pub(super) fn ready(mut self) -> T {
-        self.process.take().expect("guard owns the process")
+    pub(super) fn ready(self) -> T {
+        scopeguard::ScopeGuard::into_inner(self.inner).0
     }
 
     pub(super) async fn failed(self, message: String) -> String {
-        let pending = self.pending;
-        let process = self.ready().into();
+        let (process, pending) = scopeguard::ScopeGuard::into_inner(self.inner);
+        let process = process.into();
         let cleanup = match pending {
             Some(queue) => queue.stop(process).await,
             None => process.finish().await,
@@ -995,19 +1012,6 @@ impl<'a, T: Into<PendingTeardown>> ProcessGuard<'a, T> {
         match cleanup {
             Ok(()) => message,
             Err(cleanup) => format!("{message}; {cleanup}"),
-        }
-    }
-}
-
-impl<T: Into<PendingTeardown>> Drop for ProcessGuard<'_, T> {
-    fn drop(&mut self) {
-        if let Some(process) = self.process.take() {
-            match self.pending {
-                Some(pending) => pending.push(process.into()),
-                // Standalone cancellation has no retry owner. Reap here even
-                // inside a LocalSet or after the runtime has shut down.
-                None => drop(process),
-            }
         }
     }
 }
@@ -6835,7 +6839,7 @@ async fn apply_tab_binding_on_attach(
         return Ok(None);
     };
     mgr.set_pin_tab(pin);
-    let tab_new = cmd["action"] == "tab_new";
+    let tab_new = cmd.get("action").and_then(Value::as_str) == Some("tab_new");
     let created = match binding {
         Some(b) => {
             let restored = mgr.restore_target_binding(&b.target_id, &b.url);
@@ -6854,21 +6858,31 @@ async fn apply_tab_binding_on_attach(
             None
         }
         None if pin => {
-            let label = if tab_new { cmd["label"].as_str() } else { None };
+            let label = if tab_new {
+                cmd.get("label").and_then(Value::as_str)
+            } else {
+                None
+            };
             Some(mgr.tab_new(None, label).await?)
         }
         None => return select_unbound_tab(state).await,
     };
     if let Some(err) = maybe_persist_tab_binding(state).filter(|_| pin) {
-        let target = created.as_ref().and_then(|tab| tab["targetId"].as_str());
-        if let (Some(mgr), Some(target)) = (&state.browser, target) {
-            mgr.rollback_new_target(target).await;
-        }
-        return Err(format!(
+        let error = format!(
             "cannot persist the pinned tab binding: {} — \
              --pin-tab requires a writable socket directory",
             err
-        ));
+        );
+        let target = created
+            .as_ref()
+            .and_then(|tab| tab.get("targetId"))
+            .and_then(Value::as_str);
+        if let (Some(mgr), Some(target)) = (&state.browser, target) {
+            if let Err(cleanup) = mgr.rollback_new_target(target).await {
+                return Err(format!("{error}; {cleanup}"));
+            }
+        }
+        return Err(error);
     }
     Ok(created.filter(|_| tab_new))
 }
@@ -6884,10 +6898,10 @@ async fn apply_tab_binding_on_attach_or_rollback(
 ) -> Result<Option<Value>, String> {
     match apply_tab_binding_on_attach(state, cmd).await {
         Ok(v) => Ok(v),
-        Err(e) => {
-            let _ = rollback_failed_launch(state).await;
-            Err(e)
-        }
+        Err(e) => match rollback_failed_launch(state).await {
+            Ok(()) => Err(e),
+            Err(cleanup) => Err(format!("{e}; {cleanup}")),
+        },
     }
 }
 
@@ -9149,7 +9163,8 @@ pub(super) fn next_autosave_deadline(state: &DaemonState, interval_ms: u64) -> O
 
     let mut deadline = Instant::now();
     if let Some(t) = state.last_command_finished {
-        deadline = deadline.max(t + std::time::Duration::from_millis(AUTOSAVE_QUIET_PERIOD_MS));
+        deadline = deadline
+            .max(t.checked_add(std::time::Duration::from_millis(AUTOSAVE_QUIET_PERIOD_MS))?);
     }
     if let Some(t) = state.last_autosave_attempt {
         deadline = deadline.max(t.checked_add(std::time::Duration::from_millis(interval_ms))?);
@@ -12138,7 +12153,8 @@ async fn launch_ios(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
     );
     let capabilities = requested_capabilities(state, cmd);
     let merged = merge_capabilities(Some(&defaults), capabilities.as_ref())?;
-    let (appium, endpoint) = AppiumManager::connect_or_launch(Some(&device.udid)).await?;
+    let (appium, endpoint) =
+        AppiumManager::connect_or_launch(Some(&device.udid), &state.pending_teardown).await?;
     let opened = open_webdriver(
         &endpoint,
         merged,
@@ -12673,11 +12689,17 @@ async fn close_session(state: &mut DaemonState, session_ended: bool) -> Result<V
         match tab_binding::release_pin(&state.session_id) {
             Ok(Some(binding)) => state.last_persisted_binding = Some(binding),
             Ok(None) => {}
-            Err(err) => reply["pinReleaseError"] = json!(err),
+            Err(err) => {
+                if let Some(obj) = reply.as_object_mut() {
+                    obj.insert("pinReleaseError".to_string(), json!(err));
+                }
+            }
         }
         attach_record::clear(&state.session_id);
         if let Err(err) = state.store.clear() {
-            reply["settingsClearError"] = json!(err.to_string());
+            if let Some(obj) = reply.as_object_mut() {
+                obj.insert("settingsClearError".to_string(), json!(err.to_string()));
+            }
         }
     }
     Ok(reply)
@@ -32352,7 +32374,7 @@ pub(crate) mod tests {
         state.last_autosave_attempt = Some(now);
         assert_eq!(next_autosave_deadline(&state, 1_000), Some(now + quiet));
         let interval = quiet + Duration::from_secs(1);
-        let interval_ms = interval.as_millis() as u64;
+        let interval_ms = u64::try_from(interval.as_millis()).expect("test interval fits in u64");
         assert_eq!(
             next_autosave_deadline(&state, interval_ms),
             Some(now + interval)
