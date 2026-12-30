@@ -1847,15 +1847,14 @@ async fn call_on_batch_or_fallback(
             .map(|value| (pos, idx, value))
     }
 
-    let fallback_calls: Vec<_> = chunk
-        .iter()
-        .map(|entry| call_entry(client, session_id, entry, function))
-        .collect();
-    futures_util::stream::iter(fallback_calls)
-        .buffer_unordered(MAX_CONCURRENT_NODE_CALLS)
-        .filter_map(std::future::ready)
-        .collect()
-        .await
+    futures_util::stream::iter((0..chunk.len()).map(|i| async move {
+        let entry = chunk.get(i)?;
+        call_entry(client, session_id, entry, function).await
+    }))
+    .buffer_unordered(MAX_CONCURRENT_NODE_CALLS)
+    .filter_map(std::future::ready)
+    .collect()
+    .await
 }
 
 struct NodeObjectGroup<'a> {

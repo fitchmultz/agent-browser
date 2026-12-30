@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { DockerfileParser } from "dockerfile-ast";
 import { isAlias, isMap, isScalar, isSeq, LineCounter, parseDocument } from "yaml";
 
@@ -246,7 +245,7 @@ export function checkRepository(rootDir) {
 }
 
 function parseArgs(argv) {
-  let rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  let rootDir = path.resolve(import.meta.dirname, "..");
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === "--root") {
       if (i + 1 >= argv.length) {
@@ -261,8 +260,7 @@ function parseArgs(argv) {
   return rootDir;
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isMain) {
+if (import.meta.main) {
   try {
     const rootDir = parseArgs(process.argv.slice(2));
     const errors = checkRepository(rootDir);
