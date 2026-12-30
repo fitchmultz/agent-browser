@@ -131,8 +131,7 @@ async function main() {
     console.log(`✓ Native binary ready: ${dirname(binary) === binDir ? binaryName : target.packageName}`);
   } else if (!target.packageName) {
     console.log('No prebuilt Android binary is published. Build from source in Termux.');
-    console.log('See docs/content/docs/installation.mdx in fitchmultz/agent-browser.');
-    return;
+    console.log('See https://github.com/fitchmultz/agent-browser/blob/main/docs/content/docs/installation.mdx');
   } else {
     // The platform package is missing, e.g. --omit=optional or a lockfile
     // created on another platform. Fall back to the GitHub release asset.
@@ -145,10 +144,6 @@ async function main() {
 
     try {
       await downloadFile(DOWNLOAD_URL, binaryPath);
-
-      chmodSync(binaryPath, 0o755);
-
-      console.log(`✓ Downloaded native binary: ${binaryName}`);
       binary = binaryPath;
     } catch (err) {
       console.log(`Could not download native binary: ${err.message}`);
@@ -156,6 +151,17 @@ async function main() {
       console.log('To build the native binary locally:');
       console.log('  1. Install Rust: https://rustup.rs');
       console.log('  2. Run: npm run build:native');
+    }
+
+    if (binary) {
+      try {
+        chmodSync(binary, 0o755);
+        console.log(`✓ Downloaded native binary: ${binaryName}`);
+      } catch (err) {
+        console.log(`Could not make the downloaded native binary executable: ${err.message}`);
+        console.log('The launcher will retry on first run.');
+        binary = null;
+      }
     }
   }
 

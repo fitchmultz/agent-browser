@@ -34,6 +34,7 @@ pub struct FirefoxProcess {
     pub profile_dir: PathBuf,
     tail: Arc<Mutex<VecDeque<String>>>,
     reader: Option<std::thread::JoinHandle<()>>,
+    finished: bool,
 }
 
 /// Rejects options a Firefox session cannot honour, for the connection it would use.
@@ -458,7 +459,8 @@ fn prepare(path: &Path, profile_dir: &Path, options: &LaunchOptions) -> Result<C
 }
 
 impl FirefoxProcess {
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(test)]
+    #[cfg(target_os = "macos")]
     pub(crate) fn draining_for_test() -> (Self, std::process::Child) {
         let (mut child, helper) = Child::exited_with_zombie();
         let mut tail = String::new();
@@ -474,6 +476,7 @@ impl FirefoxProcess {
             profile_dir: tempfile::tempdir().unwrap().keep(),
             tail: Arc::new(Mutex::new(VecDeque::from([tail]))),
             reader: None,
+            finished: false,
         };
         (process, helper)
     }
@@ -515,6 +518,7 @@ impl FirefoxProcess {
             profile_dir,
             tail,
             reader,
+            finished: false,
         };
         let deadline = Instant::now() + timeout;
         let failure = loop {
@@ -541,6 +545,10 @@ impl FirefoxProcess {
     }
 
     pub(crate) fn finish_process(&mut self) -> Result<(), String> {
+        if self.finished {
+            return Ok(());
+        }
+        self.finished = true;
         #[cfg(unix)]
         return self.child.finish_tree();
         #[cfg(not(unix))]

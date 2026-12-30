@@ -236,13 +236,29 @@ pub(crate) fn process_image_matches(
             return Ok(false);
         };
         let mut buf = vec![0u8; 4096];
-        // SAFETY: The buffer has the requested capacity and pid is positive.
-        let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr() as *mut libc::c_void, 4096) };
-        path = if n > 0 {
-            Some(String::from_utf8_lossy(&buf[..n as usize]).into_owned())
-        } else {
+        let buf_len = u32::try_from(buf.len()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "proc_pidpath buffer size exceeds u32::MAX",
+            )
+        })?;
+        // SAFETY: `buf` is a live writable buffer of `buf_len` bytes and `pid` is positive.
+        let n =
+            unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast::<libc::c_void>(), buf_len) };
+        if n <= 0 {
             return Err(std::io::Error::last_os_error());
+        }
+        let Some(bytes) = usize::try_from(n)
+            .ok()
+            .filter(|&len| len <= buf.len())
+            .and_then(|len| buf.get(..len))
+        else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "proc_pidpath returned out-of-bounds length",
+            ));
         };
+        path = Some(String::from_utf8_lossy(bytes).into_owned());
     }
     #[cfg(windows)]
     {
@@ -1010,22 +1026,38 @@ fn terminate_stale_daemon(id: u32) {
         return;
     };
     // SAFETY: All signals here target only the validated daemon PID.
-    unsafe {
-        libc::kill(pid, libc::SIGTERM);
+    if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            return;
+        }
+        eprintln!("Warning: failed to send SIGTERM to stale daemon {pid}: {err}");
+        return;
     }
     // Wait up to 1s for graceful shutdown, then force-kill
     for _ in 0..10 {
         thread::sleep(Duration::from_millis(100));
         // SAFETY: Signal zero checks only the validated positive PID.
         if unsafe { libc::kill(pid, 0) } != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                return;
+            }
+            // EPERM (or other non-ESRCH error) means the process is still alive
+            // and cannot be signaled; stop waiting instead of treating it as exited.
+            eprintln!("Warning: cannot probe stale daemon {pid}: {err}");
             return;
         }
     }
     // The PID may have changed hands during the grace period.
     if is_agent_browser_process(id) {
         // SAFETY: The positive PID still identifies an agent-browser image.
-        unsafe {
-            libc::kill(pid, libc::SIGKILL);
+        if unsafe { libc::kill(pid, libc::SIGKILL) } != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ESRCH) {
+                eprintln!("Warning: failed to send SIGKILL to stale daemon {pid}: {err}");
+            }
+            return;
         }
         thread::sleep(Duration::from_millis(100));
     }
@@ -1840,13 +1872,46 @@ mod tests {
     use super::*;
     use crate::test_utils::EnvGuard;
 
+    struct ChildGuard(Option<std::process::Child>);
+
+    impl ChildGuard {
+        fn new(child: std::process::Child) -> Self {
+            Self(Some(child))
+        }
+
+        #[cfg(unix)]
+        fn as_mut(&mut self) -> &mut std::process::Child {
+            self.0.as_mut().expect("child guard already consumed")
+        }
+
+        fn id(&self) -> u32 {
+            self.0.as_ref().expect("child guard already consumed").id()
+        }
+
+        fn wait(mut self) -> std::io::Result<std::process::ExitStatus> {
+            self.0.take().expect("child guard already consumed").wait()
+        }
+    }
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                if child.try_wait().ok().flatten().is_none() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn pid_probes_reject_group_and_broadcast_targets() {
         assert!(is_pid_alive(std::process::id()));
         assert_eq!(positive_pid(1), Some(1));
-        assert_eq!(positive_pid(i32::MAX as u32), Some(i32::MAX));
-        for pid in [0, i32::MAX as u32 + 1, u32::MAX] {
+        let max_pid = i32::MAX.cast_unsigned();
+        assert_eq!(positive_pid(max_pid), Some(i32::MAX));
+        for pid in [0, max_pid + 1, u32::MAX] {
             assert_eq!(positive_pid(pid), None);
             assert!(
                 !is_pid_alive(pid),
@@ -1860,19 +1925,21 @@ mod tests {
     fn stale_daemon_does_not_force_kill_a_changed_image() {
         use std::io::BufRead;
         // Simulate the PID having changed hands after its initial check.
-        let mut child = Command::new("/bin/sh")
-            .args(["-c", "trap '' TERM; echo ready; exec sleep 30"])
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = ChildGuard::new(
+            Command::new("/bin/sh")
+                .args(["-c", "trap '' TERM; echo ready; exec sleep 30"])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
         let mut line = String::new();
-        std::io::BufReader::new(child.stdout.take().unwrap())
+        std::io::BufReader::new(child.as_mut().stdout.take().unwrap())
             .read_line(&mut line)
             .unwrap();
         assert_eq!(line.trim(), "ready");
         terminate_stale_daemon(child.id());
-        let survived = child.try_wait().unwrap().is_none();
-        let _ = child.kill();
+        let survived = child.as_mut().try_wait().unwrap().is_none();
+        let _ = child.as_mut().kill();
         child.wait().unwrap();
         assert!(survived, "sent SIGKILL to the replacement image");
     }
@@ -1880,10 +1947,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unrelated_process_is_not_agent_browser() {
-        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let child = ChildGuard::new(Command::new("sleep").arg("30").spawn().unwrap());
         let unrelated = is_agent_browser_process(child.id());
-        let _ = child.kill();
-        let _ = child.wait();
+        drop(child);
         assert!(!unrelated);
         assert!(!is_agent_browser_process(0));
         assert!(!is_agent_browser_process(u32::MAX));
@@ -2485,21 +2551,23 @@ mod tests {
             .path()
             .join(format!("agent-browser-test{}", env::consts::EXE_SUFFIX));
         fs::copy(env::current_exe().unwrap(), &exe).unwrap();
-        let mut daemon = Command::new(exe)
-            .args([
-                "--exact",
-                "connection::tests::test_walk_daemons_only_lists_current_namespace",
-            ])
-            .env(FIXTURE, "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
+        let daemon = ChildGuard::new(
+            Command::new(exe)
+                .args([
+                    "--exact",
+                    "connection::tests::test_walk_daemons_only_lists_current_namespace",
+                ])
+                .env(FIXTURE, "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
         let pid = daemon.id().to_string();
         fs::write(ns_one.join("current.pid"), &pid).unwrap();
         fs::write(ns_two.join("other.pid"), &pid).unwrap();
         #[cfg(unix)]
-        let mut unrelated = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
+        let unrelated = ChildGuard::new(Command::new("cat").stdin(Stdio::piped()).spawn().unwrap());
         #[cfg(unix)]
         fs::write(ns_one.join("recycled.pid"), unrelated.id().to_string()).unwrap();
 
@@ -3273,7 +3341,10 @@ mod tests {
     fn test_startup_backoff_delay_ramps_caps_and_respects_deadline() {
         let cap = Duration::from_secs(5);
         let sequence: Vec<u64> = (0..7)
-            .map(|attempt| startup_backoff_delay(attempt, cap).as_millis() as u64)
+            .map(|attempt| {
+                u64::try_from(startup_backoff_delay(attempt, cap).as_millis())
+                    .expect("backoff delay fits in u64 millis")
+            })
             .collect();
         assert_eq!(sequence, vec![5, 10, 20, 40, 100, 100, 100]);
         assert_eq!(

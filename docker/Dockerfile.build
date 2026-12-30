@@ -1,15 +1,15 @@
 # Multi-platform Rust cross-compilation image
-FROM rust:1.88-bookworm
+FROM rust:1.101.0-bookworm@sha256:2c873f08f668851095c2df73442a1a3097ba696d5a3ad46b05b52b69cf6b2e19
 
 # Install cross-compilation toolchains
-RUN apt-get update && apt-get install -y \
+RUN apt-get update && apt-get install -y --no-install-recommends \
     gcc-aarch64-linux-gnu \
     gcc-x86-64-linux-gnu \
     libc6-dev-arm64-cross \
     libc6-dev-amd64-cross \
     && rm -rf /var/lib/apt/lists/*
 
-# Add Rust targets for all platforms
+# Add Rust targets for supported Linux targets
 RUN rustup target add \
     x86_64-unknown-linux-gnu \
     aarch64-unknown-linux-gnu \
@@ -18,9 +18,12 @@ RUN rustup target add \
     aarch64-apple-darwin
 
 # Install cargo-zigbuild for easier cross-compilation (especially macOS)
-RUN curl -sSL https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz | tar -xJ -C /opt \
+RUN curl -fsSL -o /tmp/zig.tar.xz https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz \
+    && echo "d45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea  /tmp/zig.tar.xz" | sha256sum -c - \
+    && tar -xJf /tmp/zig.tar.xz -C /opt \
+    && rm -f /tmp/zig.tar.xz \
     && ln -s /opt/zig-linux-x86_64-0.13.0/zig /usr/local/bin/zig
-RUN cargo install cargo-zigbuild --version 0.22.3 --locked
+RUN cargo install cargo-zigbuild --version 0.23.2 --locked
 
 # Configure linkers for cross-compilation
 RUN mkdir -p /.cargo

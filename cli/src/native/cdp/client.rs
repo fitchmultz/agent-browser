@@ -235,6 +235,14 @@ impl EnabledDomains {
 
 type EnabledDomainSet = Arc<std::sync::Mutex<EnabledDomains>>;
 
+fn lock_enabled_domains(
+    enabled_domains: &EnabledDomainSet,
+) -> std::sync::MutexGuard<'_, EnabledDomains> {
+    enabled_domains
+        .lock()
+        .expect("enabled_domains mutex poisoned")
+}
+
 const TARGET_CRASHED_MESSAGE: &str = "Target crashed: reload the page or navigate to bring it back";
 
 pub fn is_target_crashed_error(error: &str) -> bool {
@@ -579,10 +587,7 @@ async fn release_detached_sessions(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&Some(session_id.clone()));
-        enabled_domains
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove_session(&Some(session_id.clone()));
+        lock_enabled_domains(enabled_domains).remove_session(&Some(session_id.clone()));
         fail_commands(
             &mut pending,
             &mut raw_pending,
@@ -606,10 +611,7 @@ async fn release_crashed_session(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(key.clone());
-    enabled_domains
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove_session(&key);
+    lock_enabled_domains(enabled_domains).remove_session(&key);
     fail_commands(
         &mut pending,
         &mut raw_pending,
@@ -1059,9 +1061,7 @@ impl CdpClient {
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .remove(&Some(sid.to_string()));
-                            enabled_domains_clone
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
+                            lock_enabled_domains(&enabled_domains_clone)
                                 .remove_session(&Some(sid.to_string()));
                         }
                         ("Target.targetDestroyed", _) => {
@@ -1096,9 +1096,7 @@ impl CdpClient {
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .remove(&event.session_id);
-                            enabled_domains_clone
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
+                            lock_enabled_domains(&enabled_domains_clone)
                                 .remove_session(&event.session_id);
                         }
                         ("Page.frameNavigated", _) => {
@@ -1417,9 +1415,7 @@ impl CdpClient {
         let tracked_session_key = route.session_id.clone();
         self.ensure_answerable(method, &route)?;
         if let Some(enable_method) = disabled_domain_enable_method(method) {
-            self.enabled_domains
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+            lock_enabled_domains(&self.enabled_domains)
                 .remove_domain(&tracked_session_key, enable_method);
         }
         let mut screenshot_guard = self.acquire_screenshot_gate(method).await;
@@ -1529,10 +1525,7 @@ impl CdpClient {
             return Err(format!("CDP error ({}): {}", method, error));
         }
         if is_no_params && is_tracked_domain_enable(method) {
-            self.enabled_domains
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(tracked_session_key, method);
+            lock_enabled_domains(&self.enabled_domains).insert(tracked_session_key, method);
         }
 
         Ok(response.result.unwrap_or(Value::Null))
@@ -1544,7 +1537,22 @@ impl CdpClient {
 
     /// Wake the daemon after the reader publishes events to the shared broadcast.
     pub(crate) fn wake_maintenance_on_events(&self, wake: Arc<Notify>) {
-        let _ = self.maintenance_wake.set(wake);
+        if let Err(other) = self.maintenance_wake.set(wake) {
+            let same = self
+                .maintenance_wake
+                .get()
+                .is_some_and(|existing| Arc::ptr_eq(existing, &other));
+            debug_assert!(
+                same,
+                "wake_maintenance_on_events called with a distinct Notify"
+            );
+            if !same {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "Warning: ignoring distinct maintenance_wake Notify"
+                );
+            }
+        }
     }
 
     /// Deliver every event whose method is in `methods` to the returned
@@ -1677,11 +1685,7 @@ impl CdpClient {
         self.ensure_open()?;
         self.ensure_answerable(method, &route)?;
         if is_tracked_domain_enable(method)
-            && self
-                .enabled_domains
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(&route.session_id, method)
+            && lock_enabled_domains(&self.enabled_domains).contains(&route.session_id, method)
         {
             return Ok(());
         }
@@ -1707,9 +1711,7 @@ impl CdpClient {
         };
         self.ensure_answerable(method, &route)?;
         if let Some(enable_method) = disabled_domain_enable_method(method) {
-            self.enabled_domains
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+            lock_enabled_domains(&self.enabled_domains)
                 .remove_domain(&route.session_id, enable_method);
         }
         let _screenshot_guard = self.acquire_screenshot_gate(method).await;
@@ -1804,9 +1806,7 @@ impl CdpClient {
         let _screenshot_guard = self.acquire_screenshot_gate(method).await;
         let normalized_session = session_id.filter(|s| !s.is_empty()).map(|s| s.to_string());
         if let Some(enable_method) = disabled_domain_enable_method(method) {
-            self.enabled_domains
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+            lock_enabled_domains(&self.enabled_domains)
                 .remove_domain(&normalized_session, enable_method);
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
@@ -1891,7 +1891,7 @@ impl InspectProxyHandle {
 impl Drop for CdpClient {
     fn drop(&mut self) {
         self.closed.send_replace(true);
-        let _ = self.socket.shutdown(Shutdown::Both);
+        drop(self.socket.shutdown(Shutdown::Both));
         if let Some(task) = self.keepalive_handle.get_mut().take() {
             task.abort();
         }

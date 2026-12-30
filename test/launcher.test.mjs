@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { chmod, copyFile, mkdir, mkdtemp, readFile, readlink, realpath, rm, symlink, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { constants as osConstants, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
@@ -10,6 +10,7 @@ import { nativeTarget } from '../scripts/native.js';
 const repositoryRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const launcherPath = join(repositoryRoot, 'bin', 'agent-browser.js');
 const sharedModules = ['native.js', 'link-native.js'];
+const installationGuide = 'https://github.com/fitchmultz/agent-browser/blob/main/docs/content/docs/installation.mdx';
 
 // Creates a package directory holding the launcher and the modules it imports.
 async function createPackage(t, packageRoot) {
@@ -63,6 +64,9 @@ const require = createRequire(import.meta.url);
 const os = require('node:os');
 os.platform = () => ${JSON.stringify(platform)};
 os.arch = () => ${JSON.stringify(arch)};
+${postinstall ? `require('node:child_process').execSync = () => {
+  throw new Error('no system Chrome in tests');
+};` : ''}
 syncBuiltinESMExports();
 
 await import('${postinstall ? './scripts/postinstall.js' : './bin/agent-browser.js'}');
@@ -77,10 +81,12 @@ await import('${postinstall ? './scripts/postinstall.js' : './bin/agent-browser.
     await writePlatformPackage(packageRoot, platformPackage.name, platformPackage.file, platformPackage.marker);
   }
 
-  return spawnSync(process.execPath, [bootstrapPath, ...args], {
+  const result = spawnSync(process.execPath, [bootstrapPath, ...args], {
     cwd: packageRoot,
     encoding: 'utf8',
+    env: postinstall ? { ...process.env, npm_config_user_agent: 'pnpm/11.0.0' } : process.env,
   });
+  return { ...result, packageRoot };
 }
 
 test('Android runs the source-built binary instead of Linux musl', async (t) => {
@@ -95,7 +101,7 @@ test('Android runs the source-built binary instead of Linux musl', async (t) => 
   assert.equal(result.stdout.trim(), 'native\n--version');
 });
 
-test('Android rejects empty binaries and postinstall skips downloads', async (t) => {
+test('Android rejects empty binaries and postinstall shows Termux setup without downloading', async (t) => {
   const options = {
     platform: 'android', arch: 'arm64', args: [],
     binaries: [{ name: 'agent-browser-android-arm64' }],
@@ -103,10 +109,14 @@ test('Android rejects empty binaries and postinstall skips downloads', async (t)
   const launch = await runLauncher(t, options);
   assert.equal(launch.status, 1);
   assert.match(launch.stderr, /empty .*\n.*\n.*Termux/);
+  assert.ok(launch.stderr.includes(installationGuide));
   const install = await runLauncher(t, { ...options, postinstall: true });
   assert.equal(install.status, 0, install.stderr);
   assert.match(install.stdout, /No prebuilt Android binary/);
+  assert.ok(install.stdout.includes(installationGuide));
+  assert.match(install.stdout, /pkg install x11-repo && pkg install chromium which/);
   assert.doesNotMatch(install.stdout, /Downloading native binary|Native binary ready/);
+  assert.equal(await readFile(join(install.packageRoot, 'bin', '.install-method'), 'utf8'), 'pnpm');
 });
 
 test('macOS ARM64 launcher keeps selecting the ARM64 executable', async (t) => {
@@ -154,6 +164,34 @@ test('launcher reports a missing platform package', async (t) => {
 
   assert.equal(result.status, 1);
   assert.match(result.stderr, /@agent-browser\/cli-darwin-arm64/);
+});
+
+test('launcher exits non-zero when the native binary is terminated by a signal', async (t) => {
+  const packageRoot = await createPackage(t);
+  const bootstrapPath = join(packageRoot, 'bootstrap.mjs');
+  await writeFile(
+    bootstrapPath,
+    `import { createRequire, syncBuiltinESMExports } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const os = require('node:os');
+os.platform = () => 'linux';
+os.arch = () => 'x64';
+syncBuiltinESMExports();
+
+await import('./bin/agent-browser.js');
+`,
+  );
+  const binaryPath = join(packageRoot, 'bin', 'agent-browser-linux-x64');
+  await writeFile(binaryPath, '#!/bin/sh\nkill -TERM $$\n');
+  await chmod(binaryPath, 0o755);
+
+  const result = spawnSync(process.execPath, [bootstrapPath], {
+    cwd: packageRoot,
+    encoding: 'utf8',
+  });
+
+  assert.equal(result.status, 128 + osConstants.signals.SIGTERM);
 });
 
 test('optional dependencies match the supported native packages', async () => {

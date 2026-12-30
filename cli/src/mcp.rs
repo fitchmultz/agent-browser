@@ -5233,25 +5233,106 @@ fn append_common_global_args(
 
 const POST_EXIT_DRAIN: Duration = Duration::from_secs(2);
 
-fn spawn_reader<R: io::Read + Send + 'static>(
-    mut stream: R,
-    done_tx: std::sync::mpsc::Sender<()>,
-) -> Arc<Mutex<Vec<u8>>> {
-    let buffer = Arc::new(Mutex::new(Vec::new()));
-    let shared = Arc::clone(&buffer);
-    thread::spawn(move || {
-        let mut chunk = [0u8; 8192];
-        while let Ok(n) = stream.read(&mut chunk) {
-            if n == 0 || Arc::strong_count(&shared) == 1 {
-                break;
-            }
-            if let Ok(mut guard) = shared.lock() {
-                guard.extend_from_slice(&chunk[..n]);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PipeStream {
+    Stdout,
+    Stderr,
+}
+
+impl PipeStream {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Stdout => "stdout",
+            Self::Stderr => "stderr",
+        }
+    }
+}
+
+struct ReaderHandle {
+    stream: PipeStream,
+    buffer: Arc<Mutex<Vec<u8>>>,
+    join_handle: Option<thread::JoinHandle<()>>,
+}
+
+impl ReaderHandle {
+    fn join_completed(&mut self) -> Result<(), String> {
+        if let Some(handle) = self.join_handle.take() {
+            if handle.join().is_err() {
+                return Err(format!(
+                    "child {} reader thread panicked",
+                    self.stream.label()
+                ));
             }
         }
-        let _ = done_tx.send(());
+        Ok(())
+    }
+}
+
+fn spawn_reader<R: io::Read + Send + 'static>(
+    stream_kind: PipeStream,
+    mut stream: R,
+    done_tx: std::sync::mpsc::Sender<(PipeStream, io::Result<()>)>,
+) -> ReaderHandle {
+    let buffer = Arc::new(Mutex::new(Vec::new()));
+    let shared = Arc::clone(&buffer);
+    let join_handle = thread::spawn(move || {
+        let mut chunk = [0u8; 8192];
+        let result = loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break Ok(()),
+                Ok(n) => {
+                    if Arc::strong_count(&shared) == 1 {
+                        break Ok(());
+                    }
+                    let mut guard = shared.lock().expect("pipe reader buffer mutex poisoned");
+                    guard.extend_from_slice(&chunk[..n]);
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => break Err(err),
+            }
+        };
+        let _ = done_tx.send((stream_kind, result));
     });
-    buffer
+    ReaderHandle {
+        stream: stream_kind,
+        buffer,
+        join_handle: Some(join_handle),
+    }
+}
+
+fn kill_error_is_already_exited(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::InvalidInput {
+        return true;
+    }
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(libc::ESRCH) {
+        return true;
+    }
+    false
+}
+
+fn kill_and_reap_child(child: &mut std::process::Child) -> Result<(), String> {
+    let mut errors = Vec::new();
+    let kill_ok = match child.kill() {
+        Ok(()) => true,
+        Err(err) if kill_error_is_already_exited(&err) => true,
+        Err(err) => {
+            errors.push(format!("kill failed: {err}"));
+            false
+        }
+    };
+    if kill_ok {
+        if let Err(err) = child.wait() {
+            errors.push(format!("wait failed: {err}"));
+        }
+    } else if let Ok(Some(_)) = child.try_wait() {
+        // Already exited despite kill error.
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
 #[cfg(unix)]
@@ -5264,16 +5345,52 @@ fn wait_for_child_exit_nowait(pid: libc::pid_t) -> io::Result<()> {
     }
     let id = libc::id_t::try_from(pid)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid child PID"))?;
-    // SAFETY: siginfo_t is a C record of integers and raw pointers, all of
-    // which admit zero. waitid writes the exit information before use.
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     loop {
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
         // SAFETY: `info` is valid writable storage for `siginfo_t`; `P_PID`
         // targets the caller's live, un-reaped child process and `WNOWAIT`
         // leaves reaping to the caller after the waiter thread joins.
-        let rc = unsafe { libc::waitid(libc::P_PID, id, &mut info, libc::WEXITED | libc::WNOWAIT) };
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                id,
+                info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
         if rc == 0 {
-            return Ok(());
+            // SAFETY: The zeroed siginfo_t is valid and waitid succeeded.
+            let si_code = unsafe { info.assume_init() }.si_code;
+            match si_code {
+                libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED => return Ok(()),
+                libc::CLD_STOPPED => loop {
+                    // Darwin can report a stop even with only WEXITED.
+                    // SAFETY: The buffer is writable. Consume any pending
+                    // stop without reaping or blocking if the child has
+                    // already resumed or exited.
+                    if unsafe {
+                        libc::waitid(
+                            libc::P_PID,
+                            id,
+                            info.as_mut_ptr(),
+                            libc::WSTOPPED | libc::WNOHANG,
+                        )
+                    } == 0
+                    {
+                        break;
+                    }
+                    let err = io::Error::last_os_error();
+                    if err.kind() != io::ErrorKind::Interrupted {
+                        return Err(err);
+                    }
+                },
+                _ => {
+                    return Err(io::Error::other(format!(
+                        "unexpected waitid status: {si_code}"
+                    )))
+                }
+            }
+            continue;
         }
         let err = io::Error::last_os_error();
         if err.raw_os_error() == Some(libc::EINTR) {
@@ -5289,6 +5406,8 @@ fn wait_for_child_with_timeout(
 ) -> Result<(Option<std::process::ExitStatus>, bool), String> {
     #[cfg(unix)]
     {
+        use std::sync::mpsc::RecvTimeoutError;
+
         let pid = crate::connection::positive_pid(child.id())
             .ok_or_else(|| format!("invalid child PID: {}", child.id()))?;
         let (exit_tx, exit_rx) = std::sync::mpsc::channel();
@@ -5297,19 +5416,80 @@ fn wait_for_child_with_timeout(
         });
         match exit_rx.recv_timeout(timeout) {
             Ok(Ok(())) => {
-                let _ = waiter.join();
-                let status = child.wait().map_err(|e| e.to_string())?;
+                let waiter_panicked = waiter.join().is_err();
+                let status = child.wait().map_err(|e| {
+                    if waiter_panicked {
+                        format!("{e} (waiter thread panicked)")
+                    } else {
+                        e.to_string()
+                    }
+                })?;
+                if waiter_panicked {
+                    return Err("child waiter thread panicked after waitid completed".to_string());
+                }
                 Ok((Some(status), false))
             }
             Ok(Err(e)) => {
-                let _ = waiter.join();
-                Err(e.to_string())
+                let mut cleanup = Vec::new();
+                if waiter.join().is_err() {
+                    cleanup.push("waiter thread panicked".to_string());
+                }
+                if let Err(err) = kill_and_reap_child(child) {
+                    cleanup.push(err);
+                }
+                if cleanup.is_empty() {
+                    Err(e.to_string())
+                } else {
+                    Err(format!("{e} (cleanup: {})", cleanup.join("; ")))
+                }
             }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = waiter.join();
-                let _ = child.wait();
+            Err(RecvTimeoutError::Timeout) => {
+                let mut cleanup = Vec::new();
+                let kill_ok = match child.kill() {
+                    Ok(()) => true,
+                    Err(err) if kill_error_is_already_exited(&err) => true,
+                    Err(err) => {
+                        cleanup.push(format!("kill failed: {err}"));
+                        false
+                    }
+                };
+                if kill_ok {
+                    if waiter.join().is_err() {
+                        cleanup.push("waiter thread panicked".to_string());
+                    }
+                    if let Err(err) = child.wait() {
+                        cleanup.push(format!("wait failed: {err}"));
+                    }
+                } else if let Ok(Some(_)) = child.try_wait() {
+                    if waiter.join().is_err() {
+                        cleanup.push("waiter thread panicked".to_string());
+                    }
+                }
+                if !cleanup.is_empty() {
+                    return Err(format!(
+                        "command timed out after {}ms and cleanup failed: {}",
+                        timeout.as_millis(),
+                        cleanup.join("; ")
+                    ));
+                }
                 Ok((None, true))
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                let mut cleanup = Vec::new();
+                if waiter.join().is_err() {
+                    cleanup.push("waiter thread panicked".to_string());
+                }
+                if let Err(err) = kill_and_reap_child(child) {
+                    cleanup.push(err);
+                }
+                if cleanup.is_empty() {
+                    Err("child waiter thread disconnected before reporting exit".to_string())
+                } else {
+                    Err(format!(
+                        "child waiter thread disconnected ({})",
+                        cleanup.join("; ")
+                    ))
+                }
             }
         }
     }
@@ -5321,21 +5501,33 @@ fn wait_for_child_with_timeout(
                 Ok(Some(status)) => return Ok((Some(status), false)),
                 Ok(None) => {
                     if started.elapsed() >= timeout {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        if let Err(cleanup) = kill_and_reap_child(child) {
+                            return Err(format!(
+                                "command timed out after {}ms and cleanup failed: {cleanup}",
+                                timeout.as_millis()
+                            ));
+                        }
                         return Ok((None, true));
                     }
                     thread::sleep(Duration::from_millis(20));
                 }
-                Err(e) => return Err(e.to_string()),
+                Err(e) => {
+                    if let Err(cleanup) = kill_and_reap_child(child) {
+                        return Err(format!("{e} (cleanup: {cleanup})"));
+                    }
+                    return Err(e.to_string());
+                }
             }
         }
     }
 }
 
-fn buffer_to_string(buffer: &Mutex<Vec<u8>>) -> String {
-    let bytes = buffer.lock().map(|g| g.clone()).unwrap_or_default();
-    String::from_utf8_lossy(&bytes).into_owned()
+fn buffer_to_string(buffer: &Mutex<Vec<u8>>) -> Result<String, String> {
+    let bytes = buffer
+        .lock()
+        .map_err(|_| "pipe reader buffer mutex poisoned".to_string())?
+        .clone();
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Runs a command with piped output and a timeout. After the child exits it waits at most two seconds for the pipes to close, so a detached grandchild holding them cannot block the caller.
@@ -5375,24 +5567,57 @@ fn run_command(
         .ok_or_else(|| "failed to open child stderr".to_string())?;
 
     let (done_tx, done_rx) = std::sync::mpsc::channel();
-    let stdout_buf = spawn_reader(child_stdout, done_tx.clone());
-    let stderr_buf = spawn_reader(child_stderr, done_tx);
+    let mut stdout_reader = spawn_reader(PipeStream::Stdout, child_stdout, done_tx.clone());
+    let mut stderr_reader = spawn_reader(PipeStream::Stderr, child_stderr, done_tx);
 
     let (status, timed_out) =
         wait_for_child_with_timeout(&mut child, Duration::from_millis(timeout_ms))?;
 
     let deadline = Instant::now() + POST_EXIT_DRAIN;
     let mut readers_done = 0usize;
+    let mut read_errors = Vec::new();
     while readers_done < 2 {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() || done_rx.recv_timeout(remaining).is_err() {
-            break;
+        match done_rx.recv_timeout(remaining) {
+            Ok((stream, result)) => {
+                readers_done += 1;
+                let reader = match stream {
+                    PipeStream::Stdout => &mut stdout_reader,
+                    PipeStream::Stderr => &mut stderr_reader,
+                };
+                if let Err(err) = reader.join_completed() {
+                    read_errors.push(err);
+                }
+                if let Err(err) = result {
+                    read_errors.push(format!("failed to read child {}: {err}", stream.label()));
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                let mut found_panic = false;
+                for reader in [&mut stdout_reader, &mut stderr_reader] {
+                    if let Err(err) = reader.join_completed() {
+                        read_errors.push(err);
+                        found_panic = true;
+                    }
+                }
+                if !found_panic {
+                    read_errors.push(
+                        "child output reader thread exited without reporting completion"
+                            .to_string(),
+                    );
+                }
+                break;
+            }
         }
-        readers_done += 1;
     }
 
-    let stdout = buffer_to_string(&stdout_buf);
-    let mut stderr = buffer_to_string(&stderr_buf);
+    if !read_errors.is_empty() {
+        return Err(read_errors.join("; "));
+    }
+
+    let stdout = buffer_to_string(&stdout_reader.buffer)?;
+    let mut stderr = buffer_to_string(&stderr_reader.buffer)?;
     if timed_out {
         stderr = append_timeout_message(stderr, timeout_ms);
     }
@@ -7054,17 +7279,19 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn run_command_times_out_and_kills_child_promptly() {
-        let mut command = Command::new("sh");
-        command.arg("-c").arg("sleep 30");
-        let started = Instant::now();
-        let run = run_command(command, None, 150).expect("run_command should return timeout");
-        assert_eq!(run.exit_code, None);
-        assert!(
-            run.stderr.contains("timed out after 150ms"),
-            "stderr: {:?}",
-            run.stderr
-        );
-        assert!(started.elapsed() < Duration::from_secs(5));
+        for script in ["exec sleep 30", "kill -STOP $$"] {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            let started = Instant::now();
+            let run = run_command(command, None, 150).expect("run_command should return timeout");
+            assert_eq!(run.exit_code, None);
+            assert!(
+                run.stderr.contains("timed out after 150ms"),
+                "stderr: {:?}",
+                run.stderr
+            );
+            assert!(started.elapsed() < Duration::from_secs(5));
+        }
     }
 
     #[test]

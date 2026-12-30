@@ -440,12 +440,28 @@ impl BidiClient {
     /// Wait for the reader to disconnect, independently of any event subscription.
     pub(crate) async fn disconnected(&self) {
         let mut closed = self.closed.subscribe();
-        let _ = closed.wait_for(|closed| *closed).await;
+        drop(closed.wait_for(|closed| *closed).await);
     }
 
     /// Wake the daemon after the reader enqueues events or disconnects.
     pub(crate) fn wake_maintenance_on_events(&self, wake: Arc<Notify>) {
-        let _ = self.maintenance_wake.set(wake);
+        if let Err(other) = self.maintenance_wake.set(wake) {
+            let same = self
+                .maintenance_wake
+                .get()
+                .is_some_and(|existing| Arc::ptr_eq(existing, &other));
+            debug_assert!(
+                same,
+                "wake_maintenance_on_events called with a distinct Notify"
+            );
+            if !same {
+                use std::io::Write;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "Warning: ignoring distinct maintenance_wake Notify"
+                );
+            }
+        }
     }
 
     /// Sends a command with the default 30s timeout and returns its `result`.

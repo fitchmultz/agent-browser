@@ -12,7 +12,7 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 pub struct DriverProcess {
-    child: Child,
+    child: Option<Child>,
     pub(crate) driver: LocalDriver,
     /// True when the browser was launched without a window.
     pub headless: bool,
@@ -20,26 +20,36 @@ pub struct DriverProcess {
 
 impl DriverProcess {
     pub(super) fn finish_process(mut self) -> Result<(), String> {
-        self.child.finish_tree()
+        self.child
+            .take()
+            .map_or(Ok(()), |mut child| child.finish_tree())
     }
 
     pub(super) fn kill_process(&mut self) -> Result<(), String> {
-        self.child.kill_tree()
+        if let Some(child) = self.child.as_mut() {
+            child.kill_tree()?;
+            self.child = None;
+        }
+        Ok(())
     }
 
     pub(super) fn leader_has_exited(&mut self) -> bool {
-        self.child.leader_has_exited()
+        self.child.as_mut().is_none_or(Child::leader_has_exited)
     }
 
     pub(crate) fn process_state(&mut self) -> browser_process::ProcessState {
-        browser_process::ProcessState::from_wait(self.child.try_wait())
+        self.child
+            .as_mut()
+            .map_or(browser_process::ProcessState::Exited, |child| {
+                browser_process::ProcessState::from_wait(child.try_wait())
+            })
     }
 
     #[cfg(test)]
     fn for_test(mut child: Child) -> Self {
         browser_process::ChildOutput::capture(&mut child);
         Self {
-            child,
+            child: Some(child),
             driver: LocalDriver::Safari,
             headless: false,
         }
@@ -165,7 +175,7 @@ impl LocalDriver {
         let child = wait_until_ready(self, StartingChild::new(child, pending), &endpoint).await?;
         Ok((
             DriverProcess {
-                child,
+                child: Some(child),
                 driver: self,
                 headless,
             },

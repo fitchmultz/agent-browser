@@ -1014,9 +1014,9 @@ const LIVENESS_PING_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Owned browsers that answered within this window and are not wedge-suspected skip `Browser.getVersion`.
 const OWNED_LIVENESS_REUSE_WINDOW: Duration = Duration::from_secs(5);
 
-/// Runs `kill` on the browser process off the async runtime. The handle lives in
-/// a shared slot, so it is handed back even when the blocking task panics or is
-/// cancelled: the caller never loses its only way to retry the kill.
+/// Runs `kill` off the async runtime and returns the handle on failure so the
+/// caller can retry. Once scheduled, the blocking task keeps running if the
+/// caller cancels, and any leftover handle is dropped with the shared slot.
 pub(crate) async fn kill_shared_process<T: Send + 'static>(
     process: T,
     kill: impl FnOnce(&mut T) -> Result<(), String> + Send + 'static,
@@ -1024,21 +1024,24 @@ pub(crate) async fn kill_shared_process<T: Send + 'static>(
     let shared = std::sync::Arc::new(std::sync::Mutex::new(Some(process)));
     let worker = std::sync::Arc::clone(&shared);
     let task = tokio::task::spawn_blocking(move || {
-        let mut slot = worker.lock().unwrap_or_else(|error| error.into_inner());
+        let mut slot = worker.lock().expect("browser process slot mutex poisoned");
         let Some(process) = slot.as_mut() else {
             return Err("the browser process handle was lost".to_string());
         };
-        let result = kill(process);
+        // Keep ownership available for retry without poisoning the slot if kill panics.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| kill(process)))
+            .unwrap_or_else(|_| Err("browser kill task panicked".to_string()));
         if result.is_ok() {
-            *slot = None;
+            let killed = slot.take();
+            drop(slot);
+            drop(killed);
         }
         result
     })
     .await;
-    // A panic poisons the slot, but the process is still inside it.
     let leftover = shared
         .lock()
-        .unwrap_or_else(|error| error.into_inner())
+        .expect("browser process slot mutex poisoned")
         .take();
     match task {
         Ok(result) => (leftover, result),
@@ -1496,8 +1499,10 @@ impl BrowserManager {
         };
         if let Err(error) = initialization {
             // This was an attachment; only our transport needs cleanup.
-            manager.close().await?;
-            return Err(error);
+            return Err(match manager.close().await {
+                Ok(()) => error,
+                Err(close_error) => format!("{error}; {close_error}"),
+            });
         }
         Ok(manager)
     }
@@ -1852,7 +1857,9 @@ impl BrowserManager {
     /// Set the initial keep mode once, only for tabs this session creates.
     pub async fn initialize_tab_keep(&mut self, tab_id: u32) {
         if self.background {
-            let _ = self.set_tab_keep(Some(tab_id), TabKeep::Live).await;
+            if let Err(error) = self.set_tab_keep(Some(tab_id), TabKeep::Live).await {
+                eprintln!("could not keep tab {} live: {error}", format_tab_id(tab_id));
+            }
         }
     }
 
@@ -1862,10 +1869,10 @@ impl BrowserManager {
         let target_id = created.target_id;
         match self.attach_new_target(&target_id).await {
             Ok(session_id) => Ok((target_id, session_id)),
-            Err(error) => {
-                self.rollback_new_target(&target_id).await;
-                Err(error)
-            }
+            Err(error) => match self.rollback_new_target(&target_id).await {
+                Ok(()) => Err(error),
+                Err(cleanup) => Err(format!("{error}; {cleanup}")),
+            },
         }
     }
 
@@ -1885,18 +1892,42 @@ impl BrowserManager {
         Ok(attach.session_id)
     }
 
-    /// Disconnecting from an external browser leaves its targets open.
-    pub(super) async fn rollback_new_target(&self, target_id: &str) {
-        if !self.owns_browser() {
-            let _ = self
+    /// Close only the target this operation created, leaving other tabs alone.
+    pub(super) async fn rollback_new_target(&self, target_id: &str) -> Result<(), String> {
+        if self.owns_browser() {
+            // Closing the last tab can shut down the owned browser.
+            let targets: GetTargetsResult = self
                 .client
-                .send_command(
-                    "Target.closeTarget",
-                    Some(json!({ "targetId": target_id })),
-                    None,
-                )
-                .await;
+                .send_command_typed("Target.getTargets", &json!({}), None)
+                .await
+                .map_err(|error| format!("cannot roll back tab {target_id}: {error}"))?;
+            if !targets
+                .target_infos
+                .iter()
+                .any(|target| target.target_id != target_id && should_track_target(target))
+            {
+                return Err(format!(
+                    "cannot roll back tab {target_id}: it is the last tab"
+                ));
+            }
         }
+        let response: Value = self
+            .client
+            .send_command_typed(
+                "Target.closeTarget",
+                &CloseTargetParams {
+                    target_id: target_id.to_string(),
+                },
+                None,
+            )
+            .await
+            .map_err(|error| format!("cannot roll back tab {target_id}: {error}"))?;
+        if response.get("success").and_then(Value::as_bool) == Some(false) {
+            return Err(format!(
+                "Target.closeTarget rejected rollback of tab {target_id}"
+            ));
+        }
+        Ok(())
     }
 
     /// Ensure the tab's renderer can serve commands. A non-responsive renderer

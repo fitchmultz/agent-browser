@@ -4,18 +4,24 @@ Keep [AGENTS.md](AGENTS.md) identical to upstream. The fork rules below take pre
 
 - Support and test Apple Silicon macOS and Linux (x86-64 and ARM64) only. Do not claim, build, or test Windows or Intel macOS support. The release workflow runs only in `vercel-labs/agent-browser`.
 - Always use pnpm. Run `node scripts/check-version-sync.js` to check version parity and `pnpm run test:launcher` to test the launcher.
-- Follow the [Agentic Engineering Baseline](https://fitchhub.com/standards/agent-baseline.md), the [Rust Engineering Standard](https://fitchhub.com/standards/rust.md), and the [Standards Adoption Record](FORK_STANDARDS.md). Assume agents write and maintain all fork changes. Keep the patch small. Apply the full standards to new fork files and crates. Keep upstream lint and formatting profiles for mixed files and crates, and enforce the four axes on changed hunks and their interfaces. Leave untouched upstream files alone.
-- Give every unsafe operation a local `SAFETY:` proof and verify the affected paths. Release owned Chrome processes, CDP connections, and daemon resources on success, error, and cancellation. Leave attached browsers running.
-- Run the fork checks below from the repository root. The [Clippy scope](FORK_STANDARDS.md#clippy-scope) explains the binary-only gate. For Chrome-only verification, use the last command instead of the upstream end-to-end command.
+- Follow the [Agentic Engineering Baseline](https://fitchhub.com/standards/agent-baseline.md), the [Rust Engineering Standard](https://fitchhub.com/standards/rust.md), the [Standards Adoption Record](FORK_STANDARDS.md), and the machine-readable [standards record](.fitchhub/standards-record.json). Assume agents write and maintain all fork changes. Keep the patch small. Apply the full standards to new fork files, graduated Tier 2 files, and fork crates. Keep upstream lint and formatting profiles for Tier 3 mixed files and crates, and enforce the four axes on changed hunks and their interfaces. Leave untouched Tier 1 upstream files alone.
+- Search before writing: before introducing a new type, schema, constant, parser, helper, or script, search the repository (respecting `.ignore`) for an existing owner and reuse or extend it rather than duplicating logic.
+- Give every unsafe operation its own `unsafe` block with a local `SAFETY:` proof and verify the affected paths. Release owned Chrome processes, CDP connections, and daemon resources on success, error, and cancellation. Leave attached browsers running.
+- Run the fork checks below from the repository root. The [standards record](.fitchhub/standards-record.json) and [Clippy scope](FORK_STANDARDS.md#clippy-scope) track the active waivers. For Chrome-only verification, use the last command instead of the upstream end-to-end command.
 
 ```bash
 cargo fmt --manifest-path cli/Cargo.toml -- --check
 CARGO_BUILD_WARNINGS=deny cargo clippy --manifest-path cli/Cargo.toml --bins --locked -- -D warnings
-CARGO_BUILD_WARNINGS=deny RUST_MIN_STACK=8388608 cargo test --profile ci-test --config 'profile.ci-test.package.agent-browser.opt-level=1' --manifest-path cli/Cargo.toml --locked
+cargo deny --manifest-path cli/Cargo.toml --locked check
+CARGO_BUILD_WARNINGS=deny RUST_MIN_STACK=8388608 cargo test --profile ci-test --manifest-path cli/Cargo.toml --locked
+./tools/check-size.sh
+node tools/check-waivers.mjs --probe
+./tools/check-tier1.sh
+./tools/check-pins.sh
 shellcheck_bin="$(command -v shellcheck)" || { echo "ShellCheck is required" >&2; exit 1; }
-"$shellcheck_bin" scripts/*.sh skill-data/core/templates/*.sh
+"$shellcheck_bin" scripts/*.sh tools/*.sh skill-data/core/templates/*.sh
 actionlint -shellcheck "$shellcheck_bin" .github/workflows/*.yml
-CARGO_BUILD_WARNINGS=deny RUST_MIN_STACK=8388608 cargo test --profile ci-test --config 'profile.ci-test.package.agent-browser.opt-level=1' --manifest-path cli/Cargo.toml --locked e2e -- --ignored --test-threads=1 --skip e2e_obscura --skip e2e_firefox --skip e2e_lightpanda
+CARGO_BUILD_WARNINGS=deny RUST_MIN_STACK=8388608 cargo test --profile ci-test --manifest-path cli/Cargo.toml --locked e2e -- --ignored --test-threads=1 --skip e2e_obscura --skip e2e_firefox --skip e2e_lightpanda
 ```
 
 <!-- Upstream instructions, copied verbatim from AGENTS.md. -->

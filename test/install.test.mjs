@@ -92,7 +92,7 @@ test.postinstall = (name, fn) => test(name, { timeout: POSTINSTALL_TIMEOUT_MS },
 
 // Runs postinstall in a temp package with the GitHub download pointed at a
 // local server. `respond` handles every request the installer makes.
-async function runPostinstall(t, respond) {
+async function runPostinstall(t, respond, { failChmod = false } = {}) {
   const packageRoot = await tempDir(t, 'agent-browser-postinstall-');
   let origin;
   const server = createServer((req, res) => respond(req, res));
@@ -114,6 +114,7 @@ async function runPostinstall(t, respond) {
     `import https from 'node:https';
 import http from 'node:http';
 import os from 'node:os';
+import fs from 'node:fs';
 import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 
@@ -125,6 +126,11 @@ https.get = (url, callback) =>
     : realGet(url, callback);
 os.platform = () => 'darwin';
 os.arch = () => 'arm64';
+if (${failChmod}) {
+  fs.chmodSync = () => {
+    throw new Error('permission denied');
+  };
+}
 childProcess.execSync = () => {
   throw new Error('no subprocesses in tests');
 };
@@ -155,6 +161,14 @@ test.postinstall('a 404 download leaves no file in bin/', async (t) => {
   const result = await runPostinstall(t, (_req, res) => res.writeHead(404).end('missing'));
   assert.match(result.stdout, /Could not download native binary/);
   assert.deepEqual(result.files, []);
+});
+
+test.postinstall('a chmod failure is reported separately and keeps the downloaded binary', async (t) => {
+  const result = await runPostinstall(t, (_req, res) => res.writeHead(200).end(payload), { failChmod: true });
+  assert.match(result.stdout, /Could not make the downloaded native binary executable: permission denied/);
+  assert.doesNotMatch(result.stdout, /Could not download native binary/);
+  assert.deepEqual(result.files, ['agent-browser-darwin-arm64']);
+  assert.deepEqual(await readFile(result.binary), payload);
 });
 
 test.postinstall('an empty 200 download leaves no file in bin/', async (t) => {

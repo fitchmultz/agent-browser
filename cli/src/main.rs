@@ -1547,7 +1547,8 @@ fn run_pip_open(port: Option<u16>, json_mode: bool) {
         );
     }
 
-    if let Some(pid) = pip::running_pid() {
+    if let Some(pid) = pip::running_pid().unwrap_or_else(|error| exit_with_error(error, json_mode))
+    {
         if json_mode {
             print_json_value(
                 json!({ "success": true, "data": { "pid": pid, "already_running": true } }),
@@ -1589,7 +1590,7 @@ fn run_pip_open(port: Option<u16>, json_mode: bool) {
 }
 
 fn run_pip_stop(json_mode: bool) {
-    let stopped = pip::stop();
+    let stopped = pip::stop().unwrap_or_else(|error| exit_with_error(error, json_mode));
     if json_mode {
         print_json_value(json!({ "success": true, "data": { "stopped": stopped } }));
     } else if stopped {
@@ -1662,8 +1663,23 @@ fn run_dashboard_stop(json_mode: bool) {
     #[cfg(unix)]
     if let Some(pid) = connection::positive_pid(pid) {
         // SAFETY: The target is a single validated dashboard PID.
-        unsafe {
-            libc::kill(pid, libc::SIGTERM);
+        if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                remove_dashboard_sidecars();
+                if json_mode {
+                    print_json_value(
+                        json!({ "success": true, "data": { "stopped": false, "reason": "not running" } }),
+                    );
+                } else {
+                    println!("Dashboard is not running");
+                }
+                return;
+            }
+            exit_with_error(
+                format!("Failed to stop dashboard (pid {pid}): {err}"),
+                json_mode,
+            );
         }
     }
     #[cfg(windows)]
@@ -1861,7 +1877,18 @@ fn run_close_all(flags: &Flags) {
                     #[cfg(unix)]
                     if let Some(pid) = connection::positive_pid(*pid) {
                         // SAFETY: The target is a single validated daemon PID.
-                        unsafe { libc::kill(pid, libc::SIGKILL) };
+                        if unsafe { libc::kill(pid, libc::SIGKILL) } != 0 {
+                            let err = std::io::Error::last_os_error();
+                            if err.raw_os_error() != Some(libc::ESRCH) {
+                                failed.push((
+                                    session.clone(),
+                                    format!(
+                                        "Failed to force-kill unreachable daemon (pid {pid}): {err}"
+                                    ),
+                                ));
+                                continue;
+                            }
+                        }
                     }
                     #[cfg(windows)]
                     unsafe {
@@ -1996,7 +2023,13 @@ fn main() {
             exit(1);
         }
         tls::configure_process_from_env();
-        let rt = build_daemon_runtime();
+        let rt = match try_build_daemon_runtime("daemon") {
+            Ok(rt) => rt,
+            Err(error) => {
+                eprintln!("{error}");
+                exit(1);
+            }
+        };
         rt.block_on(native::daemon::run_daemon(&session));
         // The exit path has already removed this session's sidecars, so a
         // stuck await on the way out must not keep the process alive in a
@@ -2011,7 +2044,13 @@ fn main() {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(4848);
-        let rt = build_daemon_runtime();
+        let rt = match try_build_daemon_runtime("dashboard") {
+            Ok(rt) => rt,
+            Err(error) => {
+                eprintln!("{error}");
+                exit(1);
+            }
+        };
         rt.block_on(native::stream::run_dashboard_server(port));
         shutdown_daemon_runtime(rt);
         return;
@@ -2112,7 +2151,7 @@ fn main() {
 
         // Serialize the check, bind, and publication of the dashboard sidecars.
         // Otherwise a failed concurrent start can erase the winner's ready file.
-        let _lock = connection::SpawnLock::acquire("dashboard")
+        let _lock = connection::SpawnLock::acquire("dashboard.server")
             .unwrap_or_else(|error| exit_with_error(error, flags.json));
         match command {
             DashboardCommand::Stop => {
@@ -3022,19 +3061,31 @@ fn batch_parse_error_result(
 const DAEMON_WORKER_THREADS: usize = 2;
 const DAEMON_MAX_BLOCKING_THREADS: usize = 4;
 
-fn build_daemon_runtime() -> tokio::runtime::Runtime {
+fn try_build_daemon_runtime(role: &str) -> std::io::Result<tokio::runtime::Runtime> {
     // Reserve stdio before Tokio can use a vacant slot for its reactor.
     #[cfg(unix)]
-    if let Err(error) = native::daemon::fill_closed_stdio() {
-        eprintln!("Failed to initialize daemon stdio: {error}");
-        exit(1);
-    }
+    native::daemon::fill_closed_stdio().map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!("Failed to initialize {role} stdio: {error}"),
+        )
+    })?;
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(DAEMON_WORKER_THREADS)
         .max_blocking_threads(DAEMON_MAX_BLOCKING_THREADS)
         .enable_all()
         .build()
-        .expect("Failed to create tokio runtime")
+        .map_err(|error| {
+            std::io::Error::new(
+                error.kind(),
+                format!("Failed to create {role} tokio runtime: {error}"),
+            )
+        })
+}
+
+#[cfg(test)]
+fn build_daemon_runtime() -> tokio::runtime::Runtime {
+    try_build_daemon_runtime("daemon").expect("Failed to create tokio runtime")
 }
 
 #[cfg(test)]
@@ -4950,7 +5001,7 @@ mod tests {
 
     #[test]
     fn test_build_daemon_runtime_caps_worker_threads() {
-        let rt = build_daemon_runtime();
+        let rt = try_build_daemon_runtime("daemon").expect("Failed to create tokio runtime");
         assert_eq!(rt.metrics().num_workers(), DAEMON_WORKER_THREADS);
     }
 }

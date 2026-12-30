@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -46,7 +47,7 @@ mod document_identity_regressions {
                 .unwrap();
             }
         });
-        let client = CdpClient::connect(&url).await.unwrap();
+        let client = Arc::new(CdpClient::connect(&url).await.unwrap());
         let mut refs = RefMap::new();
         let mut observations = Vec::new();
         for (loader, session) in documents.iter().zip(sessions) {
@@ -671,7 +672,7 @@ impl RoleNameTracker {
 
 /// Builds a replacement snapshot and ref map without changing the live map.
 pub async fn stage_snapshot(
-    client: &CdpClient,
+    client: &Arc<CdpClient>,
     session_id: &str,
     options: &SnapshotOptions,
     ref_map: &RefMap,
@@ -696,7 +697,7 @@ pub(crate) const MAX_SNAPSHOT_TREE_DEPTH: usize = 512;
 const MAX_CONCURRENT_IFRAME_FETCHES: usize = 4;
 
 pub async fn take_snapshot(
-    client: &CdpClient,
+    client: &Arc<CdpClient>,
     session_id: &str,
     options: &SnapshotOptions,
     ref_map: &mut RefMap,
@@ -749,15 +750,16 @@ pub async fn take_snapshot(
         None => session_id.to_string(),
     };
     let lines = take_snapshot_inner(
-        client,
-        session_id,
+        &SnapshotContext {
+            client,
+            session_id,
+            iframe_sessions,
+        },
         &parent_session,
         options,
         selector_backend_ids.as_ref(),
         ref_map,
         frame_id,
-        iframe_sessions,
-        0,
         &mut visited,
     )
     .await?;
@@ -841,7 +843,7 @@ pub(crate) fn modal_visible_function() -> String {
 /// open modal dialog is as unreachable for a screen reader as it is for the user, so it leaves
 /// the snapshot. A dialog that is closed or hidden never hides the page.
 async fn modal_dialog_scope(
-    client: &CdpClient,
+    client: &Arc<CdpClient>,
     session_id: &str,
     nodes: &[AXNode],
 ) -> Option<usize> {
@@ -1017,7 +1019,7 @@ struct FetchedFrame {
 
 #[allow(clippy::too_many_arguments)]
 async fn fetch_frame_snapshot(
-    client: &CdpClient,
+    client: &Arc<CdpClient>,
     session_id: &str,
     parent_session_id: &str,
     options: &SnapshotOptions,
@@ -1255,17 +1257,25 @@ async fn fetch_frame_snapshot(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+struct SnapshotContext<'a> {
+    client: &'a Arc<CdpClient>,
+    session_id: &'a str,
+    iframe_sessions: &'a HashMap<String, String>,
+}
+
 async fn apply_fetched_frame(
-    client: &CdpClient,
-    session_id: &str,
+    context: &SnapshotContext<'_>,
     options: &SnapshotOptions,
     ref_map: &mut RefMap,
-    iframe_sessions: &HashMap<String, String>,
     depth: usize,
     visited: &mut HashSet<String>,
     mut frame: FetchedFrame,
 ) -> Vec<RenderedLine> {
+    let &SnapshotContext {
+        client,
+        session_id,
+        iframe_sessions,
+    } = context;
     if frame.frame_id.is_none() {
         if let Some(main_id) = frame.main_frame_id.as_deref() {
             ref_map.set_main_frame(session_id, main_id);
@@ -1307,7 +1317,11 @@ async fn apply_fetched_frame(
             let Some(child_fid) = metadata.frame_id else {
                 continue;
             };
-            let Some(ref_id) = frame.tree_nodes[node_idx].ref_id.clone() else {
+            let Some(ref_id) = frame
+                .tree_nodes
+                .get(node_idx)
+                .and_then(|node| node.ref_id.clone())
+            else {
                 continue;
             };
             if !visited.insert(child_fid.clone()) {
@@ -1350,11 +1364,9 @@ async fn apply_fetched_frame(
             // (e.g. cross-origin iframes)
             if let Ok(child_frame) = fetched {
                 let child_lines = Box::pin(apply_fetched_frame(
-                    client,
-                    session_id,
+                    context,
                     &child_options,
                     ref_map,
-                    iframe_sessions,
                     depth + 1,
                     visited,
                     child_frame,
@@ -1372,40 +1384,26 @@ async fn apply_fetched_frame(
     lines
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn take_snapshot_inner(
-    client: &CdpClient,
-    session_id: &str,
+    context: &SnapshotContext<'_>,
     parent_session_id: &str,
     options: &SnapshotOptions,
     selector_backend_ids: Option<&HashMap<i64, usize>>,
     ref_map: &mut RefMap,
     frame_id: Option<&str>,
-    iframe_sessions: &HashMap<String, String>,
-    depth: usize,
     visited: &mut HashSet<String>,
 ) -> Result<Vec<RenderedLine>, String> {
     let frame = fetch_frame_snapshot(
-        client,
-        session_id,
+        context.client,
+        context.session_id,
         parent_session_id,
         options,
         selector_backend_ids,
         frame_id,
-        iframe_sessions,
+        context.iframe_sessions,
     )
     .await?;
-    Ok(apply_fetched_frame(
-        client,
-        session_id,
-        options,
-        ref_map,
-        iframe_sessions,
-        depth,
-        visited,
-        frame,
-    )
-    .await)
+    Ok(apply_fetched_frame(context, options, ref_map, 0, visited, frame).await)
 }
 
 /// Picks ref'd controls whose printed label is empty or shared with another ref, as (tree index, backend id).
@@ -1708,6 +1706,7 @@ pub(crate) const HINT_FUNCTION: &str = r#"function() {
 }"#;
 
 const CALL_ON_NODES_BATCH_SIZE: usize = 256;
+const MAX_CONCURRENT_NODE_CALLS: usize = 4;
 static CALL_ON_NODES_GROUP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Extracts the execution context segment from a V8 inspector `RemoteObjectId`
@@ -1767,11 +1766,15 @@ async fn call_on_batch_or_fallback(
     chunk: &[(usize, usize, String)],
     function: &str,
 ) -> Vec<(usize, usize, Value)> {
-    if chunk.len() == 1 {
-        let (pos, idx, ref oid) = chunk[0];
+    use futures_util::StreamExt as _;
+
+    let Some(((pos, idx, oid), rest)) = chunk.split_first() else {
+        return Vec::new();
+    };
+    if rest.is_empty() {
         return call_on_single_node(client, session_id, oid, function)
             .await
-            .map(|value| vec![(pos, idx, value)])
+            .map(|value| vec![(*pos, *idx, value)])
             .unwrap_or_default();
     }
 
@@ -1792,7 +1795,7 @@ async fn call_on_batch_or_fallback(
          return __out;\n\
          }}"
     );
-    let arguments: Vec<Value> = chunk[1..]
+    let arguments: Vec<Value> = rest
         .iter()
         .map(|(_, _, oid)| serde_json::json!({ "objectId": oid }))
         .collect();
@@ -1800,7 +1803,7 @@ async fn call_on_batch_or_fallback(
         .send_command(
             "Runtime.callFunctionOn",
             Some(serde_json::json!({
-                "objectId": chunk[0].2,
+                "objectId": oid,
                 "arguments": arguments,
                 "functionDeclaration": wrapped,
                 "returnByValue": true,
@@ -1832,57 +1835,135 @@ async fn call_on_batch_or_fallback(
     }
 
     // Fall back to per-node evaluation when a backend or mixed handle rejects batching.
-    let calls = chunk.iter().map(|&(pos, idx, ref oid)| async move {
+    async fn call_entry(
+        client: &CdpClient,
+        session_id: &str,
+        entry: &(usize, usize, String),
+        function: &str,
+    ) -> Option<(usize, usize, Value)> {
+        let (pos, idx, ref oid) = *entry;
         call_on_single_node(client, session_id, oid, function)
             .await
             .map(|value| (pos, idx, value))
-    });
-    futures_util::future::join_all(calls)
+    }
+
+    let mut item_iter = chunk.iter();
+    let mut in_flight = futures_util::stream::FuturesUnordered::new();
+    for entry in item_iter.by_ref().take(MAX_CONCURRENT_NODE_CALLS) {
+        in_flight.push(call_entry(client, session_id, entry, function));
+    }
+    let mut results = Vec::new();
+    while let Some(res) = in_flight.next().await {
+        if let Some(entry) = res {
+            results.push(entry);
+        }
+        if let Some(next_entry) = item_iter.next() {
+            in_flight.push(call_entry(client, session_id, next_entry, function));
+        }
+    }
+    results
+}
+
+struct NodeObjectGroup<'a> {
+    client: &'a Arc<CdpClient>,
+    session_id: &'a str,
+    name: String,
+    runtime: tokio::runtime::Handle,
+    armed: bool,
+}
+
+impl NodeObjectGroup<'_> {
+    async fn release(mut self) {
+        release_node_object_group(self.client, self.session_id, &self.name).await;
+        self.armed = false;
+    }
+}
+
+impl Drop for NodeObjectGroup<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let client = Arc::clone(self.client);
+            let session_id = self.session_id.to_string();
+            let name = std::mem::take(&mut self.name);
+            // Release on the same connection after any resolve requests already sent.
+            drop(self.runtime.spawn(async move {
+                release_node_object_group(&client, &session_id, &name).await;
+            }));
+        }
+    }
+}
+
+async fn release_node_object_group(client: &CdpClient, session_id: &str, name: &str) {
+    if let Err(error) = client
+        .send_command(
+            "Runtime.releaseObjectGroup",
+            Some(serde_json::json!({ "objectGroup": name })),
+            Some(session_id),
+        )
         .await
-        .into_iter()
-        .flatten()
-        .collect()
+    {
+        eprintln!("could not release snapshot object group {name}: {error}");
+    }
 }
 
 /// Resolves DOM nodes into a dedicated object group, evaluates `function` in
 /// batches grouped by execution context with per-node fallback, and releases
 /// the group before returning.
 async fn call_on_nodes(
-    client: &CdpClient,
+    client: &Arc<CdpClient>,
     session_id: &str,
     nodes: &[(usize, i64)],
     function: &str,
 ) -> Vec<(usize, Value)> {
+    use futures_util::StreamExt as _;
+
     if nodes.is_empty() {
         return Vec::new();
     }
-    let group = format!(
-        "ab-call-on-nodes-{}",
-        CALL_ON_NODES_GROUP_SEQ.fetch_add(1, Ordering::Relaxed)
-    );
-    let resolve_calls = nodes.iter().enumerate().map(|(pos, &(idx, bid))| {
-        let group = &group;
-        async move {
-            let node = client
-                .send_command(
-                    "DOM.resolveNode",
-                    Some(serde_json::json!({
-                        "backendNodeId": bid,
-                        "objectGroup": group,
-                    })),
-                    Some(session_id),
-                )
-                .await
-                .ok()?;
-            let object_id = node["object"]["objectId"].as_str()?.to_string();
-            Some((pos, idx, object_id))
+    let group = NodeObjectGroup {
+        client,
+        session_id,
+        name: format!(
+            "ab-call-on-nodes-{}",
+            CALL_ON_NODES_GROUP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ),
+        runtime: tokio::runtime::Handle::current(),
+        armed: true,
+    };
+    let mut resolve_iter = nodes.iter().copied().enumerate();
+    let mut resolve_in_flight = futures_util::stream::FuturesUnordered::new();
+    let mut resolved_slots: Vec<Option<(usize, usize, String)>> = vec![None; nodes.len()];
+    let group_name = group.name.as_str();
+    let make_resolve = |(pos, (idx, bid)): (usize, (usize, i64))| async move {
+        let node = client
+            .send_command(
+                "DOM.resolveNode",
+                Some(serde_json::json!({
+                    "backendNodeId": bid,
+                    "objectGroup": group_name,
+                })),
+                Some(session_id),
+            )
+            .await
+            .ok()?;
+        let object_id = node.get("object")?.get("objectId")?.as_str()?.to_string();
+        Some((pos, idx, object_id))
+    };
+    for item in resolve_iter.by_ref().take(MAX_CONCURRENT_NODE_CALLS) {
+        resolve_in_flight.push(make_resolve(item));
+    }
+    while let Some(entry) = resolve_in_flight.next().await {
+        if let Some((pos, idx, object_id)) = entry {
+            if let Some(slot) = resolved_slots.get_mut(pos) {
+                *slot = Some((pos, idx, object_id));
+            }
         }
-    });
-    let resolved: Vec<(usize, usize, String)> = futures_util::future::join_all(resolve_calls)
-        .await
-        .into_iter()
-        .flatten()
-        .collect();
+        if let Some(next_item) = resolve_iter.next() {
+            resolve_in_flight.push(make_resolve(next_item));
+        }
+    }
+    drop(resolve_in_flight);
+    let resolved: Vec<(usize, usize, String)> = resolved_slots.into_iter().flatten().collect();
 
     let ordered_results = if resolved.is_empty() {
         Vec::new()
@@ -1903,42 +1984,42 @@ async fn call_on_nodes(
                 batch_chunks.push(chunk.to_vec());
             }
         }
-
-        let (batched_results, single_results) = futures_util::future::join(
-            futures_util::future::join_all(
-                batch_chunks
-                    .iter()
-                    .map(|chunk| call_on_batch_or_fallback(client, session_id, chunk, function)),
-            ),
-            futures_util::future::join_all(ungrouped.iter().map(
-                |&(pos, idx, ref oid)| async move {
-                    call_on_single_node(client, session_id, oid, function)
-                        .await
-                        .map(|value| (pos, idx, value))
-                },
-            )),
-        )
-        .await;
-
-        let mut ordered: Vec<Option<(usize, Value)>> = vec![None; nodes.len()];
-        for (pos, idx, value) in batched_results.into_iter().flatten() {
-            ordered[pos] = Some((idx, value));
+        for entry in ungrouped {
+            batch_chunks.push(vec![entry]);
         }
-        for (pos, idx, value) in single_results.into_iter().flatten() {
-            ordered[pos] = Some((idx, value));
+
+        let mut chunk_iter = batch_chunks.iter();
+        let mut calls = futures_util::stream::FuturesUnordered::new();
+        for chunk in chunk_iter.by_ref().take(MAX_CONCURRENT_NODE_CALLS) {
+            calls.push(call_on_batch_or_fallback(
+                client,
+                session_id,
+                chunk.as_slice(),
+                function,
+            ));
+        }
+        let mut ordered: Vec<Option<(usize, Value)>> = vec![None; nodes.len()];
+        while let Some(results) = calls.next().await {
+            for (pos, idx, value) in results {
+                if let Some(slot) = ordered.get_mut(pos) {
+                    *slot = Some((idx, value));
+                }
+            }
+            if let Some(next_chunk) = chunk_iter.next() {
+                calls.push(call_on_batch_or_fallback(
+                    client,
+                    session_id,
+                    next_chunk.as_slice(),
+                    function,
+                ));
+            }
         }
         ordered.into_iter().flatten().collect()
     };
 
     // Always release the group once any DOM.resolveNode was sent, even when
     // every resolve failed or timed out before returning a handle.
-    let _ = client
-        .send_command(
-            "Runtime.releaseObjectGroup",
-            Some(serde_json::json!({ "objectGroup": group })),
-            Some(session_id),
-        )
-        .await;
+    group.release().await;
 
     ordered_results
 }
@@ -4352,12 +4433,12 @@ mod cdp_scope_regressions {
     }
 
     /// Answers the frame tree, both AX captures and the iframe lookup, and records every request.
-    async fn mock_cdp() -> (CdpClient, Arc<Mutex<Vec<(String, Value)>>>) {
+    async fn mock_cdp() -> (Arc<CdpClient>, Arc<Mutex<Vec<(String, Value)>>>) {
         mock_cdp_with(page_capture()).await
     }
 
     /// Like [`mock_cdp`], serving `main` as the top-document capture.
-    async fn mock_cdp_with(main: Value) -> (CdpClient, Arc<Mutex<Vec<(String, Value)>>>) {
+    async fn mock_cdp_with(main: Value) -> (Arc<CdpClient>, Arc<Mutex<Vec<(String, Value)>>>) {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -4415,26 +4496,27 @@ mod cdp_scope_regressions {
                 });
             }
         });
-        (CdpClient::connect(&url).await.unwrap(), requests)
+        (Arc::new(CdpClient::connect(&url).await.unwrap()), requests)
     }
 
     async fn snapshot_inner(
-        client: &CdpClient,
+        client: &Arc<CdpClient>,
         options: &SnapshotOptions,
         selector_backend_ids: Option<&HashMap<i64, usize>>,
     ) -> (SnapshotOutput, RefMap) {
         let mut ref_map = RefMap::new();
         let mut visited = HashSet::new();
         let lines = take_snapshot_inner(
-            client,
-            "session",
+            &SnapshotContext {
+                client,
+                session_id: "session",
+                iframe_sessions: &HashMap::new(),
+            },
             "session",
             options,
             selector_backend_ids,
             &mut ref_map,
             None,
-            &HashMap::new(),
-            0,
             &mut visited,
         )
         .await
@@ -4928,7 +5010,7 @@ mod perf_regressions {
             }
         });
 
-        let client = CdpClient::connect(&url).await.unwrap();
+        let client = Arc::new(CdpClient::connect(&url).await.unwrap());
         let nodes = vec![(10, 1), (11, 2), (12, 3), (13, 4), (14, 5), (15, 6)];
         let out = call_on_nodes(&client, "s1", &nodes, "function() { return this.id; }").await;
         assert_eq!(
@@ -5073,7 +5155,7 @@ mod perf_regressions {
             }
         });
 
-        let client = CdpClient::connect(&url).await.unwrap();
+        let client = Arc::new(CdpClient::connect(&url).await.unwrap());
         let mut refs = RefMap::new();
         let first = take_snapshot(
             &client,
@@ -5194,7 +5276,7 @@ mod perf_regressions {
             }
         });
 
-        let client = CdpClient::connect(&url).await.unwrap();
+        let client = Arc::new(CdpClient::connect(&url).await.unwrap());
         let mut refs = RefMap::new();
         let output = take_snapshot(
             &client,
@@ -5255,7 +5337,7 @@ mod perf_regressions {
             }
         });
 
-        let client = CdpClient::connect(&url).await.unwrap();
+        let client = Arc::new(CdpClient::connect(&url).await.unwrap());
         let out = call_on_nodes(
             &client,
             "s1",
@@ -5283,6 +5365,61 @@ mod perf_regressions {
 
         client.close().await;
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn call_on_nodes_releases_object_group_on_cancellation() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (started, resolving) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let request = ws.next().await.unwrap().unwrap();
+            let request: Value = serde_json::from_str(request.to_text().unwrap()).unwrap();
+            assert_eq!(
+                request.get("method").and_then(Value::as_str),
+                Some("DOM.resolveNode")
+            );
+            let group = request
+                .pointer("/params/objectGroup")
+                .and_then(Value::as_str)
+                .expect("resolve request identifies its object group");
+            started.send(()).unwrap();
+
+            let release = ws.next().await.unwrap().unwrap();
+            let release: Value = serde_json::from_str(release.to_text().unwrap()).unwrap();
+            assert_eq!(
+                release.get("method").and_then(Value::as_str),
+                Some("Runtime.releaseObjectGroup")
+            );
+            assert_eq!(release.get("sessionId").and_then(Value::as_str), Some("s1"));
+            assert_eq!(
+                release
+                    .pointer("/params/objectGroup")
+                    .and_then(Value::as_str),
+                Some(group)
+            );
+            let id = release.get("id").expect("release request has an id");
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({ "id": id, "result": {} }).to_string(),
+            ))
+            .await
+            .unwrap();
+        });
+
+        let client = Arc::new(CdpClient::connect(&url).await.unwrap());
+        let capture = tokio::spawn(async move {
+            call_on_nodes(&client, "s1", &[(0, 10)], "function() { return this.id; }").await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            resolving.await.unwrap();
+            capture.abort();
+            assert!(capture.await.unwrap_err().is_cancelled());
+            server.await.unwrap();
+        })
+        .await
+        .expect("cancelled capture releases its object group");
     }
 
     #[tokio::test]
@@ -5381,7 +5518,7 @@ mod perf_regressions {
             }
         });
 
-        let client = CdpClient::connect(&url).await.unwrap();
+        let client = Arc::new(CdpClient::connect(&url).await.unwrap());
         let mut refs = RefMap::new();
         take_snapshot(
             &client,

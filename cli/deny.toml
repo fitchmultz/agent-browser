@@ -1,0 +1,32 @@
+[advisories]
+yanked = "deny"
+unmaintained = "workspace"
+unsound = "all"
+ignore = [
+  { id = "RUSTSEC-2025-0134", reason = "Upstream Tier 1 direct dependency (rustls-pemfile); tracked by standing waiver cargo-deny-upstream-unmaintained in .fitchhub/standards-record.json until upstream migrates to rustls-pki-types." },
+  { id = "RUSTSEC-2026-0543", reason = "Upstream Tier 1 direct dependency (chrono); tracked by standing waiver cargo-deny-upstream-unmaintained in .fitchhub/standards-record.json until upstream migrates to jiff or time." },
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Includes Git dependencies too; see Rust Standard Section 7.2.
+allow-wildcard-paths = true
+
+[licenses]
+# cargo-deny checks workspace crates as well as dependencies.
+allow = [
+  "Apache-2.0",
+  "MIT",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Unicode-3.0",
+  "Zlib",
+  "CDLA-Permissive-2.0",
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+required-git-spec = "rev"

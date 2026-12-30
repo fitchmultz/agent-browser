@@ -127,8 +127,14 @@ export function useStreamSync(port: number) {
       setConsoleLogs([]);
       setTabs([]);
       setEngine("");
+      setPointer(null);
     }
-  }, [port, setConnected, setBrowserConnected, setScreencasting, setRecording, setVpWidth, setVpHeight, setFrame, setEvents, setConsoleLogs, setTabs, setEngine]);
+  }, [port, setConnected, setBrowserConnected, setScreencasting, setRecording, setVpWidth, setVpHeight, setFrame, setEvents, setConsoleLogs, setTabs, setEngine, setPointer]);
+
+  const clearSocket = useCallback((ws: WebSocket) => {
+    setFrame((frame) => frame?.source === ws ? null : frame);
+    setWsRef((current) => current === ws ? null : current);
+  }, [setFrame, setWsRef]);
 
   const connect = useCallback(() => {
     if (port <= 0) return;
@@ -147,7 +153,10 @@ export function useStreamSync(port: number) {
     // A socket replaced by a port change must not reconnect or write state.
     ws.onclose = () => {
       if (wsRef.current !== ws) return;
+      wsRef.current = null;
+      clearSocket(ws);
       setConnected(false);
+      setBrowserConnected(false);
       setTabs([]);
       const delay = Math.min(2000 * 2 ** retryCountRef.current, 30000);
       retryCountRef.current++;
@@ -259,18 +268,27 @@ export function useStreamSync(port: number) {
           break;
       }
     };
-  }, [port, setWsRef, setConnected, setBrowserConnected, setScreencasting, setRecording, setVpWidth, setVpHeight, setFrame, setEvents, setConsoleLogs, setTabs, setEngine, setTabCache, setEngineCache, setPointer]);
+  }, [port, clearSocket, setWsRef, setConnected, setBrowserConnected, setScreencasting, setRecording, setVpWidth, setVpHeight, setFrame, setEvents, setConsoleLogs, setTabs, setEngine, setTabCache, setEngineCache, setPointer]);
 
   useEffect(() => {
     connect();
     return () => {
-      if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+      if (reconnectTimerRef.current) {
+        clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
       const ws = wsRef.current;
       wsRef.current = null;
-      ws?.close();
+      if (ws) {
+        clearSocket(ws);
+        ws.close();
+      }
       setConnected(false);
+      setBrowserConnected(false);
+      setScreencasting(false);
+      setRecording(false);
+      setPointer(null);
       setTabs([]);
-      setWsRef(null);
     };
-  }, [connect, setConnected, setTabs, setWsRef]);
+  }, [connect, clearSocket, setConnected, setBrowserConnected, setScreencasting, setRecording, setPointer, setTabs]);
 }

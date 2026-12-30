@@ -208,6 +208,7 @@ export default function PipPage() {
     const pending = timers.current;
     return () => {
       for (const timer of pending.values()) clearTimeout(timer);
+      pending.clear();
     };
   }, []);
 
@@ -231,25 +232,35 @@ export default function PipPage() {
       canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
       return;
     }
-    const bin = atob(frame.data);
+    let bin: string;
+    try {
+      bin = atob(frame.data);
+    } catch {
+      return;
+    }
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
     let cancelled = false;
-    createImageBitmap(new Blob([bytes], { type: "image/jpeg" })).then((bmp) => {
-      const ctx = canvas.getContext("2d");
-      if (!cancelled && ctx && canvasRef.current === canvas && frame.source === store.get(wsRefAtom)) {
-        const { width, height } = bmp;
-        canvas.width = width;
-        canvas.height = height;
-        ctx.drawImage(bmp, 0, 0);
-        const previous = drawnFrame.current;
-        drawnFrame.current = { source: frame.source, width, height, cssWidth: frame.deviceWidth };
-        if (previous?.width !== width || previous.height !== height) {
-          postToHost({ type: "aspect", value: width / height });
+    createImageBitmap(new Blob([bytes], { type: "image/jpeg" }))
+      .then((bmp) => {
+        try {
+          if (cancelled || canvasRef.current !== canvas || frame.source !== store.get(wsRefAtom)) return;
+          const ctx = canvas.getContext("2d");
+          if (!ctx) return;
+          const { width, height } = bmp;
+          canvas.width = width;
+          canvas.height = height;
+          ctx.drawImage(bmp, 0, 0);
+          const previous = drawnFrame.current;
+          drawnFrame.current = { source: frame.source, width, height, cssWidth: frame.deviceWidth };
+          if (previous?.width !== width || previous.height !== height) {
+            postToHost({ type: "aspect", value: width / height });
+          }
+        } finally {
+          bmp.close();
         }
-      }
-      bmp.close();
-    });
+      })
+      .catch(() => {});
     return () => {
       cancelled = true;
     };
@@ -382,7 +393,13 @@ export default function PipPage() {
 
   useEffect(() => {
     window.addEventListener("blur", stopDriving);
-    return () => window.removeEventListener("blur", stopDriving);
+    return () => {
+      window.removeEventListener("blur", stopDriving);
+      if (drivingRef.current) {
+        drivingRef.current = false;
+        postToHost({ type: "interact", on: false });
+      }
+    };
   }, [stopDriving]);
 
   const toCss = useCallback(

@@ -15,14 +15,31 @@ if [[ "$(uname -sm)" != "Darwin arm64" ]]; then
 fi
 
 mkdir -p "$root/bin"
-swiftc -O -target "arm64-apple-macos$min_macos" "$src" -o "$out"
-chmod +x "$out"
+tmp=
+cleanup() {
+  trap - EXIT INT TERM
+  if [[ -n "$tmp" ]]; then
+    rm -f -- "$tmp"
+  fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+tmp="$(mktemp "$root/bin/.agent-browser-pip-darwin.XXXXXX")"
+swiftc -O -target "arm64-apple-macos$min_macos" "$src" -o "$tmp"
+chmod +x "$tmp"
+mv -f -- "$tmp" "$out"
+tmp=
 echo "✓ Built $out"
 
 for profile in debug release; do
   dir="$root/cli/target/$profile"
   if [[ -x "$dir/agent-browser" ]]; then
-    cp "$out" "$dir/agent-browser-pip"
+    tmp="$(mktemp "$dir/.agent-browser-pip.XXXXXX")"
+    cp -- "$out" "$tmp"
+    chmod +x "$tmp"
+    mv -f -- "$tmp" "$dir/agent-browser-pip"
+    tmp=
     echo "✓ Copied to $dir/agent-browser-pip"
   fi
 done
