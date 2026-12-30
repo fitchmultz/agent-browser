@@ -34,7 +34,7 @@ services:
           local output_name=$$2
           tmp="$$(mktemp "/output/.$${output_name}.XXXXXX")"
           cp -- "$$src" "$$tmp"
-          chmod +x "$$tmp"
+          chmod 0755 "$$tmp"
           mv -f -- "$$tmp" "/output/$${output_name}"
           tmp=
         }
@@ -156,7 +156,7 @@ services:
         source_path="/build/target/$$rust_target/release/agent-browser"
         tmp="$$(mktemp "/output/.$${OUTPUT_NAME}.XXXXXX")"
         cp -- "$$source_path" "$$tmp"
-        chmod +x "$$tmp"
+        chmod 0755 "$$tmp"
         mv -f -- "$$tmp" "/output/$$OUTPUT_NAME"
         tmp=
         echo "✓ Built $$OUTPUT_NAME"

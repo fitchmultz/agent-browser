@@ -1167,12 +1167,6 @@ fn install_lifetime_pipe(cmd: &mut Command) -> std::io::Result<(OwnedFd, Reserve
                     return Err(err);
                 }
             }
-            // `dup2(n, n)` leaves `FD_CLOEXEC` set; clear it explicitly.
-            // SAFETY: `target` was just opened by `dup2` above; clearing
-            // descriptor flags with `F_SETFD` is async-signal-safe.
-            if unsafe { libc::fcntl(target, libc::F_SETFD, 0) } == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
         }
         Ok(())
     };

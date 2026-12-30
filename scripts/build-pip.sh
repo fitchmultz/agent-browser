@@ -27,7 +27,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 tmp="$(mktemp "$root/bin/.agent-browser-pip-darwin.XXXXXX")"
 swiftc -O -target "arm64-apple-macos$min_macos" "$src" -o "$tmp"
-chmod +x "$tmp"
+chmod 0755 "$tmp"
 mv -f -- "$tmp" "$out"
 tmp=
 echo "✓ Built $out"
@@ -37,7 +37,7 @@ for profile in debug release; do
   if [[ -x "$dir/agent-browser" ]]; then
     tmp="$(mktemp "$dir/.agent-browser-pip.XXXXXX")"
     cp -- "$out" "$tmp"
-    chmod +x "$tmp"
+    chmod 0755 "$tmp"
     mv -f -- "$tmp" "$dir/agent-browser-pip"
     tmp=
     echo "✓ Copied to $dir/agent-browser-pip"

@@ -62,7 +62,7 @@ build_target() {
             source_path="/build/target/${rust_target}/release/agent-browser"
             tmp="$(mktemp "/output/.${output_name}.XXXXXX")"
             cp -- "$source_path" "$tmp"
-            chmod +x "$tmp"
+            chmod 0755 "$tmp"
             mv -f -- "$tmp" "/output/${output_name}"
             tmp=' _ "$rust_target" "$build_target" "$output_name"
 
