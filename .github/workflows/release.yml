@@ -177,16 +177,16 @@ jobs:
           trap cleanup EXIT
           trap 'cleanup; exit 130' INT
           trap 'cleanup; exit 143' TERM
-          curl -fsSL --retry 3 -o "$tmp/zig-linux-x86_64-0.13.0.tar.xz" \
-            https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz
+          curl -fsSL --retry 3 -o "$tmp/zig-x86_64-linux-0.17.1.tar.xz" \
+            https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
           printf '%s  %s\n' \
-            'd45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea' \
-            "$tmp/zig-linux-x86_64-0.13.0.tar.xz" | sha256sum -c -
+            '3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a' \
+            "$tmp/zig-x86_64-linux-0.17.1.tar.xz" | sha256sum -c -
           rm -rf -- /tmp/zig
           mkdir -p /tmp/zig
-          tar -xJf "$tmp/zig-linux-x86_64-0.13.0.tar.xz" -C /tmp/zig --strip-components=1
+          tar -xJf "$tmp/zig-x86_64-linux-0.17.1.tar.xz" -C /tmp/zig --strip-components=1
           echo "/tmp/zig" >> "$GITHUB_PATH"
-          cargo install cargo-zigbuild --version 0.23.2 --locked
+          cargo install cargo-zigbuild --version 0.25.1 --locked
 
       - name: Configure Rust linkers
         if: runner.os == 'Linux'

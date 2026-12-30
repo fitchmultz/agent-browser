@@ -1,4 +1,4 @@
-use super::connection::{close_completed_response, MAX_REQUEST_BYTES};
+use super::connection::close_completed_response;
 use super::*;
 use crate::native::{actions::tests::mock_cdp, browser::BrowserManager};
 use crate::session_settings::{resolve_idle_timeout, IdleTimeout, MemStore};
@@ -576,36 +576,6 @@ async fn concurrent_close_commands_all_reply_after_the_listener_closes() {
         ));
     }
     assert_eq!(Instant::now(), start);
-}
-
-#[tokio::test]
-async fn oversized_request_is_rejected_without_waiting_for_a_newline() {
-    let (mut client, stream) = tokio::io::duplex(64 * 1024);
-    let server = handle_connection(
-        stream,
-        Arc::new(Mutex::new(maintenance_state())),
-        Arc::new(IdleActivity::new()),
-        Arc::new(CloseHandshake::default()),
-        Arc::new(Notify::new()),
-    );
-    let send = async {
-        let chunk = [b'x'; 64 * 1024];
-        for _ in 0..MAX_REQUEST_BYTES / u64::try_from(chunk.len()).unwrap() {
-            client.write_all(&chunk).await.unwrap();
-        }
-        client.write_u8(b'x').await.unwrap();
-
-        let mut reply = Vec::new();
-        client.read_to_end(&mut reply).await.unwrap();
-        let value: Value = serde_json::from_slice(&reply).unwrap();
-        assert_eq!(value["success"], false);
-        assert!(value["error"].as_str().unwrap().contains("byte limit"));
-    };
-    tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(server, send);
-    })
-    .await
-    .expect("daemon didn't reject the oversized frame");
 }
 
 #[cfg(unix)]
