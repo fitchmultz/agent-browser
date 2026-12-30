@@ -23,10 +23,16 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
+
+      - name: Install root verifier dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts --filter .
 
       - name: Verify and run actionlint and ShellCheck
         run: |
@@ -55,7 +61,9 @@ jobs:
           "$shellcheck" scripts/*.sh skill-data/core/templates/*.sh tools/*.sh
 
       - name: Verify workflow and container digest pins
-        run: sh tools/check-pins.sh
+        run: |
+          sh tools/check-pins.sh
+          node --test test/check-pins.test.mjs
 
       - name: Verify Tier 1 upstream-verbatim files
         run: sh tools/check-tier1.sh
@@ -375,9 +383,9 @@ jobs:
           trap 'cleanup; exit 130' INT
           trap 'cleanup; exit 143' TERM
           curl -fsSL --retry 3 -o "$tmp/obscura-x86_64-linux.tar.gz" \
-            https://github.com/h4ckf0r0day/obscura/releases/download/v0.2.4/obscura-x86_64-linux.tar.gz
+            https://github.com/h4ckf0r0day/obscura/releases/download/v0.3.0/obscura-x86_64-linux.tar.gz
           printf '%s  %s\n' \
-            '757e7b597ba5cdd53af9fc701e0a9b80f0a8d788f545d4f82ec9ad32db77f000' \
+            'ec768f4ebe0148c32985e62114397a86974691e9f0364d14b24057aab4df1bdd' \
             "$tmp/obscura-x86_64-linux.tar.gz" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/obscura"
           tar -xzf "$tmp/obscura-x86_64-linux.tar.gz" -C "$RUNNER_TEMP/obscura"

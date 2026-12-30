@@ -18,12 +18,12 @@ RUN rustup target add \
     aarch64-apple-darwin
 
 # Install cargo-zigbuild for easier cross-compilation (especially macOS)
-RUN curl -fsSL -o /tmp/zig.tar.xz https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz \
-    && echo "d45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea  /tmp/zig.tar.xz" | sha256sum -c - \
+RUN curl -fsSL -o /tmp/zig.tar.xz https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz \
+    && echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  /tmp/zig.tar.xz" | sha256sum -c - \
     && tar -xJf /tmp/zig.tar.xz -C /opt \
     && rm -f /tmp/zig.tar.xz \
-    && ln -s /opt/zig-linux-x86_64-0.13.0/zig /usr/local/bin/zig
-RUN cargo install cargo-zigbuild --version 0.23.2 --locked
+    && ln -s /opt/zig-x86_64-linux-0.17.1/zig /usr/local/bin/zig
+RUN cargo install cargo-zigbuild --version 0.25.1 --locked
 
 # Configure linkers for cross-compilation
 RUN mkdir -p /.cargo

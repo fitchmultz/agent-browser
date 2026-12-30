@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{watch, Mutex, Notify};
 use tokio::task::{JoinError, JoinSet};
 
@@ -11,8 +11,6 @@ use super::super::actions::{execute_command, DaemonState};
 use super::super::stream::IdleActivity;
 use super::{DaemonFiles, DaemonListener};
 use crate::connection::INTERNAL_DAEMON_SHUTDOWN_ACTION;
-
-pub(super) const MAX_REQUEST_BYTES: u64 = 64 * 1024 * 1024;
 
 /// The listener and session files must be gone before any completed `close`
 /// is acknowledged. The next command can then start a fresh daemon (#2134).
@@ -107,24 +105,13 @@ pub(super) async fn handle_connection<S>(
 
     loop {
         line.clear();
-        let mut frame = (&mut reader).take(MAX_REQUEST_BYTES + 1);
         let read = tokio::select! {
             biased;
             _ = &mut disconnected => break,
-            read = frame.read_until(b'\n', &mut line) => read,
+            read = reader.read_until(b'\n', &mut line) => read,
         };
         match read {
             Ok(0) | Err(_) => break,
-            Ok(_) if frame.limit() == 0 && !line.ends_with(b"\n") => {
-                let response = serde_json::json!({
-                    "success": false,
-                    "error": format!("Request exceeds the {MAX_REQUEST_BYTES}-byte limit"),
-                });
-                if let Err(error) = write_response(&mut writer, &response).await {
-                    let _ = writeln!(io::stderr(), "Failed to reject oversized request: {error}");
-                }
-                break;
-            }
             Ok(_) => {}
         }
         let Ok(line) = std::str::from_utf8(&line) else {

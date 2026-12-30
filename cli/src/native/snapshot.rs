@@ -1847,21 +1847,15 @@ async fn call_on_batch_or_fallback(
             .map(|value| (pos, idx, value))
     }
 
-    let mut item_iter = chunk.iter();
-    let mut in_flight = futures_util::stream::FuturesUnordered::new();
-    for entry in item_iter.by_ref().take(MAX_CONCURRENT_NODE_CALLS) {
-        in_flight.push(call_entry(client, session_id, entry, function));
-    }
-    let mut results = Vec::new();
-    while let Some(res) = in_flight.next().await {
-        if let Some(entry) = res {
-            results.push(entry);
-        }
-        if let Some(next_entry) = item_iter.next() {
-            in_flight.push(call_entry(client, session_id, next_entry, function));
-        }
-    }
-    results
+    let fallback_calls: Vec<_> = chunk
+        .iter()
+        .map(|entry| call_entry(client, session_id, entry, function))
+        .collect();
+    futures_util::stream::iter(fallback_calls)
+        .buffer_unordered(MAX_CONCURRENT_NODE_CALLS)
+        .filter_map(std::future::ready)
+        .collect()
+        .await
 }
 
 struct NodeObjectGroup<'a> {
@@ -1930,39 +1924,34 @@ async fn call_on_nodes(
         runtime: tokio::runtime::Handle::current(),
         armed: true,
     };
-    let mut resolve_iter = nodes.iter().copied().enumerate();
-    let mut resolve_in_flight = futures_util::stream::FuturesUnordered::new();
     let mut resolved_slots: Vec<Option<(usize, usize, String)>> = vec![None; nodes.len()];
     let group_name = group.name.as_str();
-    let make_resolve = |(pos, (idx, bid)): (usize, (usize, i64))| async move {
-        let node = client
-            .send_command(
-                "DOM.resolveNode",
-                Some(serde_json::json!({
-                    "backendNodeId": bid,
-                    "objectGroup": group_name,
-                })),
-                Some(session_id),
-            )
-            .await
-            .ok()?;
-        let object_id = node.get("object")?.get("objectId")?.as_str()?.to_string();
-        Some((pos, idx, object_id))
-    };
-    for item in resolve_iter.by_ref().take(MAX_CONCURRENT_NODE_CALLS) {
-        resolve_in_flight.push(make_resolve(item));
-    }
-    while let Some(entry) = resolve_in_flight.next().await {
+    let mut resolve_stream = futures_util::stream::iter(nodes.iter().copied().enumerate().map(
+        |(pos, (idx, bid))| async move {
+            let node = client
+                .send_command(
+                    "DOM.resolveNode",
+                    Some(serde_json::json!({
+                        "backendNodeId": bid,
+                        "objectGroup": group_name,
+                    })),
+                    Some(session_id),
+                )
+                .await
+                .ok()?;
+            let object_id = node.get("object")?.get("objectId")?.as_str()?.to_string();
+            Some((pos, idx, object_id))
+        },
+    ))
+    .buffer_unordered(MAX_CONCURRENT_NODE_CALLS);
+    while let Some(entry) = resolve_stream.next().await {
         if let Some((pos, idx, object_id)) = entry {
             if let Some(slot) = resolved_slots.get_mut(pos) {
                 *slot = Some((pos, idx, object_id));
             }
         }
-        if let Some(next_item) = resolve_iter.next() {
-            resolve_in_flight.push(make_resolve(next_item));
-        }
     }
-    drop(resolve_in_flight);
+    drop(resolve_stream);
     let resolved: Vec<(usize, usize, String)> = resolved_slots.into_iter().flatten().collect();
 
     let ordered_results = if resolved.is_empty() {
@@ -1988,30 +1977,17 @@ async fn call_on_nodes(
             batch_chunks.push(vec![entry]);
         }
 
-        let mut chunk_iter = batch_chunks.iter();
-        let mut calls = futures_util::stream::FuturesUnordered::new();
-        for chunk in chunk_iter.by_ref().take(MAX_CONCURRENT_NODE_CALLS) {
-            calls.push(call_on_batch_or_fallback(
-                client,
-                session_id,
-                chunk.as_slice(),
-                function,
-            ));
-        }
         let mut ordered: Vec<Option<(usize, Value)>> = vec![None; nodes.len()];
+        let mut calls =
+            futures_util::stream::iter(batch_chunks.into_iter().map(|chunk| async move {
+                call_on_batch_or_fallback(client, session_id, &chunk, function).await
+            }))
+            .buffer_unordered(MAX_CONCURRENT_NODE_CALLS);
         while let Some(results) = calls.next().await {
             for (pos, idx, value) in results {
                 if let Some(slot) = ordered.get_mut(pos) {
                     *slot = Some((idx, value));
                 }
-            }
-            if let Some(next_chunk) = chunk_iter.next() {
-                calls.push(call_on_batch_or_fallback(
-                    client,
-                    session_id,
-                    next_chunk.as_slice(),
-                    function,
-                ));
             }
         }
         ordered.into_iter().flatten().collect()
