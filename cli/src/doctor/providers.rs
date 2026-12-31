@@ -211,7 +211,7 @@ mod tests {
     }
 
     #[test]
-    fn hyphenated_browser_use_provider_without_key_fails() {
+    fn selected_browser_use_provider_matches_alias_and_legacy_id() {
         let checks = run_check(|env| env.set("AGENT_BROWSER_PROVIDER", "browser-use"));
         let browser_use = find(&checks, "providers.browseruse");
         assert_eq!(browser_use.status, Status::Fail);
@@ -227,19 +227,13 @@ mod tests {
         );
         // Providers that are not selected stay informational.
         assert_eq!(find(&checks, "providers.browserbase").status, Status::Info);
-    }
 
-    #[test]
-    fn hyphenated_browser_use_provider_with_key_passes() {
         let checks = run_check(|env| {
             env.set("AGENT_BROWSER_PROVIDER", "browser-use");
             env.set("BROWSER_USE_API_KEY", "bu_test");
         });
         assert_eq!(find(&checks, "providers.browseruse").status, Status::Pass);
-    }
 
-    #[test]
-    fn legacy_browser_use_id_still_matches() {
         let checks = run_check(|env| env.set("AGENT_BROWSER_PROVIDER", "BrowserUse"));
         assert_eq!(find(&checks, "providers.browseruse").status, Status::Fail);
     }
@@ -259,7 +253,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_or_blank_browser_use_key_counts_as_unset() {
+    fn blank_provider_credentials_count_as_unset() {
         for value in ["", "   "] {
             let checks = run_check(|env| {
                 env.set("AGENT_BROWSER_PROVIDER", "browser-use");
@@ -272,24 +266,7 @@ mod tests {
                 value
             );
         }
-    }
 
-    #[test]
-    fn empty_browserbase_key_is_not_present() {
-        let checks = run_check(|env| {
-            env.set("AGENT_BROWSER_PROVIDER", "browserbase");
-            env.set("BROWSERBASE_API_KEY", "");
-        });
-        let browserbase = find(&checks, "providers.browserbase");
-        assert_eq!(browserbase.status, Status::Fail);
-        assert_eq!(
-            browserbase.message,
-            "Browserbase: BROWSERBASE_API_KEY not set"
-        );
-    }
-
-    #[test]
-    fn blank_aws_and_chat_keys_count_as_unset() {
         let checks = run_check(|env| {
             env.set("AGENT_BROWSER_PROVIDER", "agentcore");
             env.set("AWS_PROFILE", " ");

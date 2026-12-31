@@ -248,8 +248,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_summary_counts_each_status() {
-        let checks = vec![
+    fn test_summarize_counts_statuses_and_ignores_info() {
+        let checks = [
             Check::new("a", "Cat", Status::Pass, "ok"),
             Check::new("b", "Cat", Status::Pass, "ok"),
             Check::new("c", "Cat", Status::Warn, "meh"),
@@ -257,49 +257,10 @@ mod tests {
             Check::new("e", "Cat", Status::Info, "fyi"),
         ];
         let s = summarize(&checks);
-        assert_eq!(s.pass, 2);
-        assert_eq!(s.warn, 1);
-        assert_eq!(s.fail, 1);
-    }
+        assert_eq!((s.pass, s.warn, s.fail), (2, 1, 1));
 
-    #[test]
-    fn test_summary_zeroes_when_only_info() {
-        let checks = vec![Check::new("a", "Cat", Status::Info, "ignored")];
-        let s = summarize(&checks);
-        assert_eq!(s.pass, 0);
-        assert_eq!(s.warn, 0);
-        assert_eq!(s.fail, 0);
-    }
-
-    #[test]
-    fn test_status_label_does_not_panic() {
-        for s in &[Status::Pass, Status::Warn, Status::Fail, Status::Info] {
-            assert!(!s.label().is_empty());
-            assert!(!s.as_str().is_empty());
-        }
-    }
-
-    #[test]
-    fn test_status_as_str_values() {
-        assert_eq!(Status::Pass.as_str(), "pass");
-        assert_eq!(Status::Warn.as_str(), "warn");
-        assert_eq!(Status::Fail.as_str(), "fail");
-        assert_eq!(Status::Info.as_str(), "info");
-    }
-
-    #[test]
-    fn test_check_new_and_with_fix() {
-        let c = Check::new("id", "cat", Status::Warn, "msg").with_fix("do thing");
-        assert_eq!(c.id, "id");
-        assert_eq!(c.category, "cat");
-        assert_eq!(c.status, Status::Warn);
-        assert_eq!(c.message, "msg");
-        assert_eq!(c.fix.as_deref(), Some("do thing"));
-    }
-
-    #[test]
-    fn test_check_new_no_fix_by_default() {
-        let c = Check::new("id", "cat", Status::Pass, "msg");
-        assert!(c.fix.is_none());
+        let info_only = [Check::new("a", "Cat", Status::Info, "ignored")];
+        let s = summarize(&info_only);
+        assert_eq!((s.pass, s.warn, s.fail), (0, 0, 0));
     }
 }

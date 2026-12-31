@@ -160,62 +160,44 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn test_create_encryption_key_at_writes_64_char_hex_key() {
+    fn test_create_encryption_key_at_creates_private_hex_key_once() {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path().join("state");
 
         assert!(create_encryption_key_at(&dir));
 
         let key = dir.join(".encryption-key");
-        assert!(key.exists(), "key file should be created");
-
-        let contents = fs::read_to_string(&key).unwrap();
-        let trimmed = contents.trim();
+        let original = fs::read_to_string(&key).unwrap();
+        let trimmed = original.trim();
         assert_eq!(trimmed.len(), 64, "key should be 64 hex chars");
         assert!(
             trimmed.chars().all(|c| c.is_ascii_hexdigit()),
             "key should be all hex digits"
         );
-    }
 
-    #[test]
-    fn test_create_encryption_key_at_is_idempotent() {
-        let tmp = TempDir::new().unwrap();
-        let dir = tmp.path().join("state");
-        assert!(create_encryption_key_at(&dir));
-
-        let original = fs::read_to_string(dir.join(".encryption-key")).unwrap();
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&key).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "key file should be 0600, got {:o}", mode);
+        }
 
         // Second call returns false and must not overwrite the existing key.
         assert!(!create_encryption_key_at(&dir));
-        let after = fs::read_to_string(dir.join(".encryption-key")).unwrap();
-        assert_eq!(original, after);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_create_encryption_key_at_sets_0600_perms() {
-        let tmp = TempDir::new().unwrap();
-        let dir = tmp.path().join("state");
-
-        assert!(create_encryption_key_at(&dir));
-
-        let key = dir.join(".encryption-key");
-        let mode = fs::metadata(&key).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "key file should be 0600, got {:o}", mode);
+        assert_eq!(fs::read_to_string(&key).unwrap(), original);
     }
 
     #[cfg(unix)]
     #[test]
     fn test_run_fixes_generates_missing_encryption_key() {
         // Reaches the Info-status arm in run_fixes that was previously
-        // unreachable due to an early-continue guard. Overrides HOME so
-        // get_state_dir() resolves under a temp dir.
-        let guard = crate::test_utils::EnvGuard::new(&["HOME"]);
+        // unreachable due to an early-continue guard. Overrides HOME and clears
+        // AGENT_BROWSER_NAMESPACE so get_state_dir() resolves under a temp dir.
+        let guard = crate::test_utils::EnvGuard::new(&["HOME", "AGENT_BROWSER_NAMESPACE"]);
         let tmp = TempDir::new().unwrap();
         guard.set("HOME", tmp.path().to_str().unwrap());
+        guard.remove("AGENT_BROWSER_NAMESPACE");
 
-        let mut checks = vec![Check::new(
+        let mut checks = [Check::new(
             "security.encryption_key",
             "Security",
             Status::Info,

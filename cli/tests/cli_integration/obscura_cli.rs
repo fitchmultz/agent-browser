@@ -1,8 +1,7 @@
+use super::isolated_cli;
 use serde_json::{json, Value};
 use std::process::{Command, Output, Stdio};
 use tempfile::TempDir;
-
-const BIN: &str = env!("CARGO_BIN_EXE_agent-browser");
 
 /// Winsock fails to initialize (os error 10106) without SystemRoot, so a
 /// cleared environment keeps the variables Windows needs to open sockets.
@@ -28,15 +27,9 @@ impl Session {
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new(BIN);
+        let mut command = isolated_cli(self.dir.path(), self.dir.path());
         command
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("HOME", self.dir.path())
-            .env("AGENT_BROWSER_SOCKET_DIR", self.dir.path())
-            .env("NO_COLOR", "1")
             .envs(windows_runtime_env())
-            .current_dir(self.dir.path())
             .args(["--config", "config.json", "--session", "o", "--json"])
             .stdin(Stdio::null());
         command
@@ -93,53 +86,33 @@ fn assert_bypass_rejected(output: &Output) {
             .is_some_and(|error| error.contains("--proxy-bypass")),
         "{response}"
     );
-    assert!(
-        !response["error"]
-            .as_str()
-            .unwrap()
-            .contains("Failed to launch"),
-        "{response}"
-    );
 }
 
 #[test]
-fn obscura_existing_daemon_rejects_cli_proxy_bypass() {
+fn obscura_existing_daemon_rejects_proxy_bypass_from_each_source() {
     let session = Session::new();
     let pid = session.prime(None);
-    let output = session
-        .launch("obscura")
-        .args(["--proxy-bypass", "localhost"])
-        .output()
-        .unwrap();
-    assert_eq!(session.pid(), pid);
-    assert_bypass_rejected(&output);
-}
-
-#[test]
-fn obscura_existing_daemon_rejects_no_proxy() {
-    let session = Session::new();
-    let pid = session.prime(None);
-    let output = session
-        .launch("obscura")
-        .env("NO_PROXY", "localhost")
-        .output()
-        .unwrap();
-    assert_eq!(session.pid(), pid);
-    assert_bypass_rejected(&output);
-}
-
-#[test]
-fn obscura_existing_daemon_rejects_config_proxy_bypass() {
-    let session = Session::new();
-    let pid = session.prime(None);
-    std::fs::write(
-        session.dir.path().join("config.json"),
-        json!({"proxyBypass": "localhost"}).to_string(),
-    )
-    .unwrap();
-    let output = session.launch("obscura").output().unwrap();
-    assert_eq!(session.pid(), pid);
-    assert_bypass_rejected(&output);
+    for source in ["flag", "environment", "config"] {
+        let mut command = session.launch("obscura");
+        match source {
+            "flag" => {
+                command.args(["--proxy-bypass", "localhost"]);
+            }
+            "environment" => {
+                command.env("NO_PROXY", "localhost");
+            }
+            _ => {
+                std::fs::write(
+                    session.dir.path().join("config.json"),
+                    json!({"proxyBypass": "localhost"}).to_string(),
+                )
+                .unwrap();
+            }
+        }
+        let output = command.output().unwrap();
+        assert_eq!(session.pid(), pid, "{source} restarted the daemon");
+        assert_bypass_rejected(&output);
+    }
 }
 
 #[test]

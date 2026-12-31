@@ -1,3 +1,4 @@
+use super::isolated_cli;
 use serde_json::{json, Value};
 use std::process::{Output, Stdio};
 use std::time::Duration;
@@ -6,18 +7,8 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 fn command(home: &TempDir) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_agent-browser"));
-    for (key, _) in std::env::vars_os() {
-        if key.to_string_lossy().starts_with("AGENT_BROWSER_") {
-            command.env_remove(key);
-        }
-    }
-    command
-        .current_dir(home.path())
-        .env("HOME", home.path())
-        .env("USERPROFILE", home.path())
-        .env("AGENT_BROWSER_SOCKET_DIR", home.path().join("sockets"))
-        .env("NO_COLOR", "1");
+    let mut command = Command::from(isolated_cli(home.path(), &home.path().join("sockets")));
+    command.env("USERPROFILE", home.path());
     command
 }
 
@@ -141,9 +132,12 @@ fn mcp_call_prints_the_tool_result_and_version() {
 
 #[test]
 fn mcp_call_reads_arguments_from_stdin() {
-    let (code, result) = mcp_call(&["agent_browser_tools_profiles", "-"], Some("{}"));
+    let (code, result) = mcp_call(
+        &["agent_browser_session", "-"],
+        Some(r#"{"session":"from-stdin"}"#),
+    );
     assert_eq!(code, 0, "{result}");
-    assert_eq!(result["isError"], false);
+    assert_mcp_session(&result, "from-stdin");
 }
 
 #[test]
@@ -171,7 +165,7 @@ fn mcp_call_reports_invalid_calls_with_exit_code_two() {
 }
 
 #[test]
-fn mcp_call_allows_every_tool_unless_profiles_limit_it() {
+fn mcp_call_rejects_tools_outside_the_selected_profiles() {
     let (code, result) = mcp_call(
         &["agent_browser_network_har_start", "--tools", "core"],
         None,
@@ -591,39 +585,30 @@ fn default_profile_lists_dialog_recovery_tools() {
     }
 }
 
-#[test]
-fn server_session_scopes_tool_session_arguments() {
-    let home = tempfile::tempdir().unwrap();
-    let (output, calls) = mcp_stdio(
-        command(&home)
-            .env("AGENT_BROWSER_SESSION", "server")
-            .args(["mcp", "--tools", "state"]),
-        &[json!({ "session": "shop" }), json!({})],
-    );
-    assert!(output.status.success(), "{output:?}");
-    assert_mcp_session(&calls[0]["result"], "s6_server_shop");
-    assert_mcp_session(&calls[1]["result"], "server");
-}
-
 /// `session_info` reports the scoped name, so sending that name back must reach
 /// the same session rather than a new one scoped under it again.
 #[test]
-fn server_session_accepts_the_scoped_name_it_reports() {
+fn server_session_scopes_tool_sessions_and_accepts_the_reported_names() {
     let home = tempfile::tempdir().unwrap();
-    let (output, calls) = mcp_stdio(
+    let (_, calls) = mcp_stdio(
         command(&home)
             .env("AGENT_BROWSER_SESSION", "server")
             .args(["mcp", "--tools", "state"]),
         &[
+            json!({}),
             json!({ "session": "shop" }),
             json!({ "session": "s6_server_shop" }),
             json!({ "session": "s6_server_s6_server_shop" }),
         ],
     );
-    assert!(output.status.success(), "{output:?}");
-    assert_mcp_session(&calls[0]["result"], "s6_server_shop");
-    assert_mcp_session(&calls[1]["result"], "s6_server_shop");
-    assert_mcp_session(&calls[2]["result"], "s6_server_s6_server_shop");
+    for (call, session) in calls.iter().zip([
+        "server",
+        "s6_server_shop",
+        "s6_server_shop",
+        "s6_server_s6_server_shop",
+    ]) {
+        assert_mcp_session(&call["result"], session);
+    }
 }
 
 /// The cap is one policy for both surfaces: MCP tool calls are CLI

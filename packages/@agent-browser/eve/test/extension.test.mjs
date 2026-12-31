@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { readdirSync } from "node:fs";
-import test from "node:test";
+import { readdirSync, readFileSync } from "node:fs";
+import test, { beforeEach } from "node:test";
 
 // Since eve 0.25, extension config is bound in a scope-keyed registry instead of
 // on the handle itself. The eve runtime sets this ambient scope global while it
@@ -41,10 +41,10 @@ function fakeSandbox({ respond } = {}) {
       commands.push(command);
       if (command.endsWith(" --version 2>/dev/null")) {
         return {
-        exitCode: 0,
-        stdout: `agent-browser ${AGENT_BROWSER_SANDBOX_VERSION}\n`,
-        stderr: "",
-      };
+          exitCode: 0,
+          stdout: `agent-browser ${AGENT_BROWSER_SANDBOX_VERSION}\n`,
+          stderr: "",
+        };
       }
       const result = respond?.(command);
       return { exitCode: 0, stdout: OK({}), stderr: "", ...result };
@@ -56,9 +56,9 @@ function fakeCtx(sandbox) {
   return { getSandbox: async () => sandbox };
 }
 
-function resetConfig(overrides = {}) {
-  extension(overrides);
-}
+beforeEach(() => {
+  extension({});
+});
 
 /** Splits `[ENV=...] agent-browser mcp call <tool> '<json>'` into its tool and arguments. */
 function parseCall(command) {
@@ -81,14 +81,12 @@ test("ships one tool file per catalog tool it exposes", () => {
 
 test("close cannot reach other sessions", async () => {
   assert.ok(!("all" in tools.close.inputSchema.properties));
-  resetConfig();
   const sandbox = fakeSandbox();
   await tools.close.execute({ all: true }, fakeCtx(sandbox));
   assert.equal(parseCall(sandbox.commands.at(-1)).args.all, undefined);
 });
 
-test("instructions name only tools the extension ships", async () => {
-  const { readFileSync } = await import("node:fs");
+test("instructions name only tools the extension ships", () => {
   const text = readFileSync(new URL("../extension/instructions.md", import.meta.url), "utf8");
   for (const [, name] of text.matchAll(/`([a-z_]+)`/g)) {
     if (name === "networkidle" || name === "eve__search" || name.endsWith("_")) continue;
@@ -115,7 +113,6 @@ test("takes descriptions and schemas from the catalog, minus app-owned arguments
 });
 
 test("runs one mcp call per tool call with the default session", async () => {
-  resetConfig();
   const sandbox = fakeSandbox({
     respond: () => ({ stdout: OK({ title: "Example", url: "https://example.com/" }) }),
   });
@@ -127,19 +124,17 @@ test("runs one mcp call per tool call with the default session", async () => {
 });
 
 test("auto-installs when the binary is missing", async () => {
-  resetConfig({ installSystemDependencies: false });
+  extension({ installSystemDependencies: false });
   const sandbox = versionSandbox([undefined, AGENT_BROWSER_SANDBOX_VERSION]);
   await tools.close.execute({}, fakeCtx(sandbox));
   assert.ok(sandbox.commands.some((command) => command.includes("npm install -g agent-browser@")));
-  resetConfig();
 });
 
 test("reinstalls when the sandbox has another agent-browser minor", async () => {
-  resetConfig({ installSystemDependencies: false });
+  extension({ installSystemDependencies: false });
   const sandbox = versionSandbox(["0.1.0", AGENT_BROWSER_SANDBOX_VERSION]);
   await tools.close.execute({}, fakeCtx(sandbox));
   assert.ok(sandbox.commands.some((command) => command.includes("npm install -g agent-browser@")));
-  resetConfig();
 });
 
 function versionSandbox(versions) {
@@ -160,33 +155,30 @@ function versionSandbox(versions) {
 }
 
 test("fails with a config error when the install still has another minor", async () => {
-  resetConfig({ installSystemDependencies: false });
+  extension({ installSystemDependencies: false });
   const sandbox = versionSandbox(["0.1.0", "0.1.0"]);
   await assert.rejects(
     () => tools.close.execute({}, fakeCtx(sandbox)),
     /agent-browser 0\.1\.0 in the sandbox does not match/,
   );
   assert.ok(!sandbox.commands.some((command) => command.includes(" mcp call ")));
-  resetConfig();
 });
 
 test("does not reinstall a custom installSpec on a version mismatch", async () => {
-  resetConfig({ installSpec: "agent-browser@0.1.0", installSystemDependencies: false });
+  extension({ installSpec: "agent-browser@0.1.0", installSystemDependencies: false });
   const sandbox = versionSandbox(["0.1.0"]);
   await assert.rejects(
     () => tools.close.execute({}, fakeCtx(sandbox)),
     /agent-browser 0\.1\.0 in the sandbox does not match/,
   );
   assert.ok(!sandbox.commands.some((command) => command.includes("npm install -g")));
-  resetConfig();
 });
 
 test("skips the install probe when autoInstall is false", async () => {
-  resetConfig({ autoInstall: false });
+  extension({ autoInstall: false });
   const sandbox = fakeSandbox();
   await tools.close.execute({}, fakeCtx(sandbox));
   assert.ok(!sandbox.commands.some((command) => command.endsWith(" --version 2>/dev/null")));
-  resetConfig();
 });
 
 /** A context for one eve session. eve builds a fresh sandbox proxy per `getSandbox()` call. */
@@ -199,7 +191,6 @@ const probes = (sandbox) =>
 const calls = (sandbox) => sandbox.commands.filter((command) => command.includes(" mcp call "));
 
 test("probes the install once per eve session", async () => {
-  resetConfig();
   const sandbox = fakeSandbox();
   const ctx = sessionCtx(sandbox, "cache-probe-once");
   await tools.close.execute({}, ctx);
@@ -209,7 +200,6 @@ test("probes the install once per eve session", async () => {
 });
 
 test("probes the install again in another eve session", async () => {
-  resetConfig();
   const sandbox = fakeSandbox();
   await tools.close.execute({}, sessionCtx(sandbox, "cache-session-a"));
   await tools.close.execute({}, sessionCtx(sandbox, "cache-session-b"));
@@ -217,7 +207,6 @@ test("probes the install again in another eve session", async () => {
 });
 
 test("probes the install on every call when the context has no session", async () => {
-  resetConfig();
   const sandbox = fakeSandbox();
   await tools.close.execute({}, fakeCtx(sandbox));
   await tools.close.execute({}, fakeCtx(sandbox));
@@ -225,7 +214,6 @@ test("probes the install on every call when the context has no session", async (
 });
 
 test("still checks the version of every result after a cached probe", async () => {
-  resetConfig();
   let results = 0;
   const sandbox = fakeSandbox({
     respond: () => {
@@ -246,45 +234,41 @@ test("still checks the version of every result after a cached probe", async () =
   assert.equal(calls(sandbox).length, 3);
 });
 
-test("re-probes when a cached call reports no version", async () => {
-  resetConfig();
-  let results = 0;
-  const sandbox = fakeSandbox({
-    respond: () => {
-      results += 1;
-      if (results !== 2) return { stdout: OK({}) };
-      const { _meta: _unused, ...withoutVersion } = JSON.parse(OK({}));
-      return { stdout: JSON.stringify(withoutVersion) };
-    },
-  });
-  const ctx = sessionCtx(sandbox, "cache-missing-version");
-  await tools.close.execute({}, ctx);
-  await assert.rejects(() => tools.close.execute({}, ctx), /without a usable version/);
-  await tools.close.execute({}, ctx);
-  assert.equal(probes(sandbox).length, 2);
-});
+test("re-probes without replaying when a cached call reports no usable version", async () => {
+  const { _meta: _unused, ...withoutMeta } = JSON.parse(OK({}));
+  const malformed = JSON.parse(OK({}));
+  malformed._meta.agentBrowserVersion = 45;
 
-test("re-probes when a cached call reports a malformed version", async () => {
-  resetConfig();
-  let results = 0;
-  const sandbox = fakeSandbox({
-    respond: () => {
-      results += 1;
-      if (results !== 2) return { stdout: OK({}) };
-      const malformed = JSON.parse(OK({}));
-      malformed._meta.agentBrowserVersion = 45;
-      return { stdout: JSON.stringify(malformed) };
-    },
-  });
-  const ctx = sessionCtx(sandbox, "cache-malformed-version");
-  await tools.close.execute({}, ctx);
-  await assert.rejects(() => tools.close.execute({}, ctx), /without a usable version/);
-  await tools.close.execute({}, ctx);
-  assert.equal(probes(sandbox).length, 2);
+  for (const [sessionId, badStdout] of [
+    ["cache-missing-version", JSON.stringify(withoutMeta)],
+    ["cache-malformed-version", JSON.stringify(malformed)],
+  ]) {
+    let results = 0;
+    const sandbox = fakeSandbox({
+      respond: () => {
+        results += 1;
+        return { stdout: results === 2 ? badStdout : OK({}) };
+      },
+    });
+    const ctx = sessionCtx(sandbox, sessionId);
+    await tools.close.execute({}, ctx);
+    await assert.rejects(
+      () => tools.close.execute({}, ctx),
+      (error) => {
+        assert.match(error.message, /without a usable version/);
+        assert.match(error.message, /the next call probes the sandbox install again/);
+        assert.doesNotMatch(error.message, /retry/i);
+        return true;
+      },
+    );
+    // The call that already ran is never repeated.
+    assert.equal(calls(sandbox).length, 2);
+    await tools.close.execute({}, ctx);
+    assert.equal(probes(sandbox).length, 2);
+  }
 });
 
 test("re-probes after the sandbox is lost", async () => {
-  resetConfig();
   const sandbox = fakeSandbox();
   let lost = false;
   const ctx = {
@@ -300,7 +284,6 @@ test("re-probes after the sandbox is lost", async () => {
 });
 
 test("accepts a result without a version when this call probed the install", async () => {
-  resetConfig();
   const sandbox = fakeSandbox({
     respond: () => ({
       stdout: JSON.stringify({ content: [{ type: "text", text: "ok" }], structuredContent: { response: { data: {} } } }),
@@ -312,7 +295,6 @@ test("accepts a result without a version when this call probed the install", asy
 });
 
 test("coalesces concurrent cold probes in one session", async () => {
-  resetConfig();
   const sandbox = fakeSandbox();
   const ctx = sessionCtx(sandbox, "cache-concurrent");
   await Promise.all([
@@ -324,7 +306,7 @@ test("coalesces concurrent cold probes in one session", async () => {
 });
 
 test("re-probes and reinstalls after the sandbox drops the CLI", async () => {
-  resetConfig({ installSystemDependencies: false });
+  extension({ installSystemDependencies: false });
   const commands = [];
   let version = AGENT_BROWSER_SANDBOX_VERSION;
   const run = async ({ command }) => {
@@ -351,55 +333,32 @@ test("re-probes and reinstalls after the sandbox drops the CLI", async () => {
   await assert.rejects(() => tools.close.execute({}, ctx), /does not support `mcp call`/);
   await tools.close.execute({}, ctx);
   assert.ok(commands.some((command) => command.includes("npm install -g agent-browser@")));
-  resetConfig();
 });
 
-/** A sandbox whose `run` can be told to reject with an error that is not a version mismatch. */
-function failingSandbox() {
-  const commands = [];
-  let failure;
-  const run = async ({ command }) => {
-    commands.push(command);
-    if (command.endsWith(" --version 2>/dev/null")) {
-      return {
-        exitCode: 0,
-        stdout: `agent-browser ${AGENT_BROWSER_SANDBOX_VERSION}\n`,
-        stderr: "",
-      };
-    }
-    if (failure !== undefined) throw failure;
-    return { exitCode: 0, stdout: OK({}), stderr: "" };
-  };
-  return {
-    commands,
-    sandbox: { run },
-    failWith(error) {
-      failure = error;
-    },
-  };
-}
-
 test("re-probes after a cached call rejects with an unrelated error", async () => {
-  resetConfig();
-  const sandbox = failingSandbox();
-  const ctx = { getSandbox: async () => sandbox.sandbox, session: { id: "cache-unrelated-error" } };
+  let failure;
+  const sandbox = fakeSandbox({
+    respond: () => {
+      if (failure !== undefined) throw failure;
+    },
+  });
+  const ctx = sessionCtx(sandbox, "cache-unrelated-error");
   await tools.close.execute({}, ctx);
-  sandbox.failWith(new Error("sandbox transport closed"));
+  failure = new Error("sandbox transport closed");
   await assert.rejects(() => tools.close.execute({}, ctx), /sandbox transport closed/);
-  sandbox.failWith(undefined);
+  failure = undefined;
   await tools.close.execute({}, ctx);
   // A rejection that was not a version mismatch still left the install unconfirmed.
   assert.equal(probes(sandbox).length, 2);
 });
 
 test("re-probes after the sandbox session cannot be opened", async () => {
-  resetConfig();
-  const sandbox = failingSandbox();
+  const sandbox = fakeSandbox();
   let failure;
   const ctx = {
     getSandbox: async () => {
       if (failure !== undefined) throw failure;
-      return sandbox.sandbox;
+      return sandbox;
     },
     session: { id: "cache-session-open-fails" },
   };
@@ -412,7 +371,6 @@ test("re-probes after the sandbox session cannot be opened", async () => {
 });
 
 test("keeps the cached check when the tool itself reports an error", async () => {
-  resetConfig();
   let results = 0;
   const sandbox = fakeSandbox({
     respond: () => {
@@ -428,31 +386,6 @@ test("keeps the cached check when the tool itself reports an error", async () =>
   await tools.close.execute({}, ctx);
   // The failed tool still proved which CLI ran, so the check still holds.
   assert.equal(probes(sandbox).length, 1);
-});
-
-test("tells the caller the next call probes instead of asking for a replay", async () => {
-  resetConfig();
-  let results = 0;
-  const sandbox = fakeSandbox({
-    respond: () => {
-      results += 1;
-      if (results !== 2) return { stdout: OK({}) };
-      const { _meta: _unused, ...withoutVersion } = JSON.parse(OK({}));
-      return { stdout: JSON.stringify(withoutVersion) };
-    },
-  });
-  const ctx = sessionCtx(sandbox, "cache-no-replay-hint");
-  await tools.close.execute({}, ctx);
-  await assert.rejects(
-    () => tools.close.execute({}, ctx),
-    (error) => {
-      assert.match(error.message, /the next call probes the sandbox install again/);
-      assert.doesNotMatch(error.message, /retry/i);
-      return true;
-    },
-  );
-  // The call that already ran is never repeated.
-  assert.equal(calls(sandbox).length, 2);
 });
 
 /** A sandbox whose `--version` prints `stdout` and whose installs succeed. */
@@ -478,7 +411,7 @@ const unreadableVersion = (error) => {
 };
 
 test("reports a custom install it cannot read instead of reinstalling on every call", async () => {
-  resetConfig({ installSpec: "agent-browser@0.45.1", installSystemDependencies: false });
+  extension({ installSpec: "agent-browser@0.45.1", installSystemDependencies: false });
   const { commands, sandbox } = printingSandbox(
     `agent-browser v${AGENT_BROWSER_SANDBOX_VERSION}\n`,
   );
@@ -500,11 +433,10 @@ test("reports a custom install it cannot read instead of reinstalling on every c
   assert.equal(probes({ commands }).length, 2);
   assert.ok(!commands.some((command) => command.includes("npm install -g")));
   assert.equal(calls({ commands }).length, 0);
-  resetConfig();
 });
 
 test("reports a custom binary it cannot read", async () => {
-  resetConfig({ binary: "/opt/agent-browser", installSystemDependencies: false });
+  extension({ binary: "/opt/agent-browser", installSystemDependencies: false });
   const { commands, sandbox } = printingSandbox(
     `agent-browser v${AGENT_BROWSER_SANDBOX_VERSION}\n`,
   );
@@ -518,11 +450,10 @@ test("reports a custom binary it cannot read", async () => {
     },
   );
   assert.ok(!commands.some((command) => command.includes("npm install -g")));
-  resetConfig();
 });
 
 test("does not call an unreadable version missing after a reinstall", async () => {
-  resetConfig({ installSystemDependencies: false });
+  extension({ installSystemDependencies: false });
   const { commands, sandbox } = printingSandbox(
     `agent-browser v${AGENT_BROWSER_SANDBOX_VERSION}\n`,
   );
@@ -531,11 +462,9 @@ test("does not call an unreadable version missing after a reinstall", async () =
   // The default install is repaired once, then probed again: still unreadable.
   assert.equal(probes({ commands }).length, 2);
   assert.ok(commands.some((command) => command.includes("npm install -g agent-browser@")));
-  resetConfig();
 });
 
 test("evicts the least recently verified session", async () => {
-  resetConfig();
   const sandbox = fakeSandbox();
   const run = (id) => tools.close.execute({}, sessionCtx(sandbox, id));
   for (let index = 0; index < 256; index += 1) await run(`cache-evict-${index}`);
@@ -559,7 +488,7 @@ test("evicts the least recently verified session", async () => {
 });
 
 test("passes access config as arguments and server settings as environment", async () => {
-  resetConfig({
+  extension({
     allowedDomains: ["example.com", "*.example.com"],
     caCert: "/etc/ssl/certs/proxy-ca.pem",
     contentBoundaries: true,
@@ -579,45 +508,39 @@ test("passes access config as arguments and server settings as environment", asy
     caCert: "/etc/ssl/certs/proxy-ca.pem",
     useSystemCa: true,
   });
-  resetConfig();
 });
 
 test("model input cannot override app-owned arguments", async () => {
-  resetConfig({ session: "shared" });
+  extension({ session: "shared" });
   const sandbox = fakeSandbox();
   await tools.close.execute({ session: "other", allowedDomains: [] }, fakeCtx(sandbox));
   const { args } = parseCall(sandbox.commands.at(-1));
   assert.equal(args.session, "shared");
   assert.equal(args.allowedDomains, undefined);
-  resetConfig();
 });
 
 test("can explicitly clear retained CA trust", async () => {
-  resetConfig({ clearCaCert: true });
+  extension({ clearCaCert: true });
   const sandbox = fakeSandbox();
   await tools.close.execute({}, fakeCtx(sandbox));
   assert.equal(parseCall(sandbox.commands.at(-1)).args.clearCaCert, true);
-  resetConfig();
 });
 
 test("rejects config CA selection with a simultaneous clear", async () => {
-  resetConfig({ caCert: "/etc/ssl/certs/proxy-ca.pem", clearCaCert: true });
+  extension({ caCert: "/etc/ssl/certs/proxy-ca.pem", clearCaCert: true });
   await assert.rejects(
     tools.close.execute({}, fakeCtx(fakeSandbox())),
     /Cannot use caCert with clearCaCert/,
   );
-  resetConfig();
 });
 
 test("quotes arguments for the shell", async () => {
-  resetConfig();
   const sandbox = fakeSandbox();
   await tools.fill.execute({ selector: "#q", text: "it's $HOME" }, fakeCtx(sandbox));
   assert.equal(parseCall(sandbox.commands.at(-1)).args.text, "it's $HOME");
 });
 
 test("surfaces tool errors from the CLI", async () => {
-  resetConfig();
   const sandbox = fakeSandbox({ respond: () => ({ exitCode: 1, stdout: FAILED("Element not found") }) });
   await assert.rejects(
     () => tools.click.execute({ selector: "#nope" }, fakeCtx(sandbox)),
@@ -626,7 +549,6 @@ test("surfaces tool errors from the CLI", async () => {
 });
 
 test("surfaces invalid calls from the CLI", async () => {
-  resetConfig();
   const sandbox = fakeSandbox({
     respond: () => ({ exitCode: 2, stdout: JSON.stringify({ error: { code: -32602, message: "bad" } }) }),
   });
@@ -634,7 +556,6 @@ test("surfaces invalid calls from the CLI", async () => {
 });
 
 test("fails loudly when the sandbox runs another agent-browser minor", async () => {
-  resetConfig();
   const sandbox = fakeSandbox({ respond: () => ({ stdout: OK({}, "9.9.0") }) });
   await assert.rejects(
     () => tools.close.execute({}, fakeCtx(sandbox)),
@@ -643,7 +564,6 @@ test("fails loudly when the sandbox runs another agent-browser minor", async () 
 });
 
 test("shows the install hint when another minor rejects the call", async () => {
-  resetConfig();
   const sandbox = fakeSandbox({
     respond: () => ({
       exitCode: 2,
@@ -660,7 +580,6 @@ test("shows the install hint when another minor rejects the call", async () => {
 });
 
 test("explains when the sandbox CLI predates mcp call", async () => {
-  resetConfig();
   const sandbox = fakeSandbox({
     respond: () => ({ exitCode: 1, stdout: "", stderr: "Unknown mcp option: call" }),
   });
@@ -671,7 +590,6 @@ test("explains when the sandbox CLI predates mcp call", async () => {
 });
 
 test("throws a helpful error when no sandbox is available", async () => {
-  resetConfig();
   await assert.rejects(
     () => tools.close.execute({}, { getSandbox: async () => null }),
     /require an eve sandbox/,
@@ -679,7 +597,6 @@ test("throws a helpful error when no sandbox is available", async () => {
 });
 
 test("snapshot retries once on a transient CDP error", async () => {
-  resetConfig();
   let calls = 0;
   const sandbox = fakeSandbox({
     respond: () => {
@@ -695,7 +612,6 @@ test("snapshot retries once on a transient CDP error", async () => {
 });
 
 test("snapshot does not retry non-CDP errors", async () => {
-  resetConfig();
   let calls = 0;
   const sandbox = fakeSandbox({
     respond: () => {
@@ -708,7 +624,6 @@ test("snapshot does not retry non-CDP errors", async () => {
 });
 
 test("screenshot inlines the image and hides it from the model", async () => {
-  resetConfig();
   const sandbox = fakeSandbox({ respond: () => ({ stdout: OK({ path: "/workspace/shot.png" }) }) });
   sandbox.readBinaryFile = async ({ path }) => {
     assert.equal(path, "/workspace/shot.png");
@@ -727,7 +642,6 @@ test("screenshot inlines the image and hides it from the model", async () => {
 });
 
 test("screenshot still works when the sandbox cannot read files back", async () => {
-  resetConfig();
   const sandbox = fakeSandbox({ respond: () => ({ stdout: OK({ path: "/workspace/shot.png" }) }) });
   const output = await tools.screenshot.execute({}, fakeCtx(sandbox));
   assert.equal(output.path, "/workspace/shot.png");
@@ -739,17 +653,16 @@ test("screenshot still works when the sandbox cannot read files back", async () 
 });
 
 test("screenshot skips inlining when disabled in config", async () => {
-  resetConfig({ inlineScreenshots: false });
+  extension({ inlineScreenshots: false });
   const sandbox = fakeSandbox({ respond: () => ({ stdout: OK({ path: "/workspace/shot.png" }) }) });
   sandbox.readBinaryFile = async () => new Uint8Array([1]);
   const output = await tools.screenshot.execute({}, fakeCtx(sandbox));
   assert.equal(output.imageDataUrl, undefined);
-  resetConfig();
 });
 
 test("errors instead of hanging when the sandbox stops responding", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  resetConfig({ autoInstall: false });
+  extension({ autoInstall: false });
   const sandbox = { run: () => new Promise(() => {}) };
   const rejection = assert.rejects(
     () => tools.close.execute({}, fakeCtx(sandbox)),
@@ -763,7 +676,6 @@ test("errors instead of hanging when the sandbox stops responding", async (t) =>
 
 test("errors instead of hanging when the install probe stops responding", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  resetConfig();
   const sandbox = { run: () => new Promise(() => {}) };
   const rejection = assert.rejects(
     () => tools.close.execute({}, fakeCtx(sandbox)),
@@ -777,5 +689,4 @@ test("errors instead of hanging when the install probe stops responding", async 
 
 test("mount factory validates config", () => {
   assert.throws(() => extension({ maxOutputChars: -1 }));
-  resetConfig();
 });

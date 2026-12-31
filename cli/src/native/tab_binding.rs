@@ -195,278 +195,171 @@ pub fn clear(session: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{env, path::Path, process::Command};
 
-    fn with_socket_dir<F: FnOnce()>(f: F) {
-        let guard = crate::test_utils::EnvGuard::new(&[
-            "AGENT_BROWSER_SOCKET_DIR",
-            "XDG_RUNTIME_DIR",
-            "AGENT_BROWSER_NAMESPACE",
-        ]);
+    fn with_socket_dir(test: &str, f: impl FnOnce(&Path)) {
+        const CHILD_DIR: &str = "AGENT_BROWSER_TEST_TAB_BINDING_DIR";
+        if let Some(dir) = env::var_os(CHILD_DIR) {
+            let dir = PathBuf::from(dir);
+            assert_eq!(crate::connection::get_socket_dir(), dir);
+            f(&dir);
+            return;
+        }
+
+        // Set the directory in a child so concurrent daemon tests never see it.
         let dir = tempfile::tempdir().unwrap();
-        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
-        guard.remove("XDG_RUNTIME_DIR");
-        guard.remove("AGENT_BROWSER_NAMESPACE");
-        f();
+        let socket_dir = dir.path().join("run");
+        let module = module_path!().split_once("::").unwrap().1;
+        let name = format!("{module}::{test}");
+        let output = Command::new(env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env_clear()
+            .env("PATH", env::var_os("PATH").unwrap_or_default())
+            .env("AGENT_BROWSER_SOCKET_DIR", &socket_dir)
+            .env(CHILD_DIR, &socket_dir)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{name}:\n{stdout}\n{stderr}"
+        );
     }
 
     #[test]
-    fn test_binding_round_trip() {
-        with_socket_dir(|| {
-            let binding = TabBinding {
-                target_id: "4A0B7C4E1F2D3A4B5C6D7E8F90A1B2C3".to_string(),
-                url: "https://example.com/checkout".to_string(),
+    fn bindings_are_private_and_persist_per_session() {
+        with_socket_dir("bindings_are_private_and_persist_per_session", |dir| {
+            let a = TabBinding {
+                target_id: "AAAA".into(),
+                url: "https://example.com/checkout".into(),
+                pinned: false,
+            };
+            let mut b = TabBinding {
+                target_id: "BBBB".into(),
+                url: "data:text/html,persisted-secret".into(),
                 pinned: true,
             };
-            save("agent-1", &binding).unwrap();
-            assert_eq!(load("agent-1"), Ok(Some(binding)));
-            clear("agent-1");
-            assert_eq!(load("agent-1"), Ok(None));
-        });
-    }
+            assert_eq!(load("a"), Ok(None));
+            save("a", &a).unwrap();
+            save("b", &b).unwrap();
+            b.url.clear();
 
-    #[test]
-    fn test_save_drops_opaque_url_payload() {
-        with_socket_dir(|| {
-            let binding = TabBinding {
-                target_id: "AAAA".to_string(),
-                url: "data:text/html,persisted-secret".to_string(),
-                pinned: true,
-            };
-
-            save("opaque", &binding).unwrap();
-
-            let saved = load("opaque").unwrap().unwrap();
-            assert_eq!(saved.target_id, binding.target_id);
-            assert!(saved.pinned);
-            assert_eq!(saved.url, "");
-            assert!(!fs::read_to_string(binding_path("opaque"))
+            assert_eq!(load("a"), Ok(Some(a)));
+            assert!(!fs::read_to_string(binding_path("b"))
                 .unwrap()
                 .contains("persisted-secret"));
-        });
-    }
-
-    #[test]
-    fn test_load_missing_returns_none() {
-        with_socket_dir(|| {
-            assert_eq!(load("no-such-session"), Ok(None));
-        });
-    }
-
-    #[test]
-    fn test_load_invalid_json_returns_error() {
-        with_socket_dir(|| {
-            let path = binding_path("bad");
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(&path, "not json").unwrap();
-            let err = load("bad").unwrap_err();
-            assert!(err.contains("corrupt"), "unexpected error: {}", err);
-        });
-    }
-
-    #[test]
-    fn test_load_truncated_json_returns_error() {
-        with_socket_dir(|| {
-            let path = binding_path("truncated");
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            // A partial write of a valid document (e.g. a crash mid-write
-            // with a non-atomic writer).
-            fs::write(&path, "{\"targetId\":\"AAAA\",\"pin").unwrap();
-            assert!(load("truncated").is_err());
-        });
-    }
-
-    #[test]
-    fn test_save_unwritable_dir_returns_error() {
-        let guard = crate::test_utils::EnvGuard::new(&[
-            "AGENT_BROWSER_SOCKET_DIR",
-            "XDG_RUNTIME_DIR",
-            "AGENT_BROWSER_NAMESPACE",
-        ]);
-        let dir = tempfile::tempdir().unwrap();
-        // Point the socket dir below a regular file so create_dir_all fails.
-        let blocker = dir.path().join("blocker");
-        fs::write(&blocker, "x").unwrap();
-        guard.set(
-            "AGENT_BROWSER_SOCKET_DIR",
-            blocker.join("sub").to_str().unwrap(),
-        );
-        guard.remove("XDG_RUNTIME_DIR");
-        guard.remove("AGENT_BROWSER_NAMESPACE");
-        let binding = TabBinding {
-            target_id: "AAAA".to_string(),
-            url: String::new(),
-            pinned: true,
-        };
-        assert!(save("blocked", &binding).is_err());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_save_sets_owner_only_permissions() {
-        use std::os::unix::fs::PermissionsExt;
-        with_socket_dir(|| {
-            let binding = TabBinding {
-                target_id: "AAAA".to_string(),
-                url: String::new(),
-                pinned: false,
-            };
-            save("perms", &binding).unwrap();
-            let mode = fs::metadata(binding_path("perms"))
+            let mut files: Vec<_> = fs::read_dir(dir)
                 .unwrap()
-                .permissions()
-                .mode();
-            assert_eq!(mode & 0o777, 0o600);
-        });
-    }
-
-    #[test]
-    fn test_save_leaves_no_temp_file() {
-        with_socket_dir(|| {
-            let binding = TabBinding {
-                target_id: "AAAA".to_string(),
-                url: String::new(),
-                pinned: false,
-            };
-            save("tmpcheck", &binding).unwrap();
-            let dir = binding_path("tmpcheck").parent().unwrap().to_path_buf();
-            let leftovers: Vec<_> = fs::read_dir(dir)
-                .unwrap()
-                .filter_map(|e| e.ok())
-                .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+                .map(|entry| entry.unwrap().file_name())
                 .collect();
-            assert!(leftovers.is_empty(), "temp files left: {:?}", leftovers);
+            files.sort();
+            assert_eq!(
+                files,
+                ["a.target", "b.target"].map(std::ffi::OsString::from)
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(binding_path("b"))
+                    .unwrap()
+                    .permissions()
+                    .mode();
+                assert_eq!(mode & 0o777, 0o600);
+            }
+
+            clear("a");
+            assert_eq!(load("a"), Ok(None));
+            assert_eq!(load("b"), Ok(Some(b)));
         });
     }
 
     #[test]
-    fn test_bindings_are_per_session() {
-        with_socket_dir(|| {
-            let a = TabBinding {
-                target_id: "AAAA".to_string(),
-                url: String::new(),
-                pinned: false,
-            };
-            let b = TabBinding {
-                target_id: "BBBB".to_string(),
+    fn corrupt_bindings_are_rejected_without_rewriting() {
+        with_socket_dir("corrupt_bindings_are_rejected_without_rewriting", |dir| {
+            fs::create_dir(dir).unwrap();
+            let path = binding_path("bad");
+            for raw in ["not json", r#"{"targetId":"AAAA","pin"#] {
+                fs::write(&path, raw).unwrap();
+                let err = load("bad").unwrap_err();
+                assert!(err.contains("corrupt"), "unexpected error: {err}");
+                assert!(release_pin("bad").is_err());
+                assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+            }
+        });
+    }
+
+    #[test]
+    fn save_reports_unusable_socket_directory() {
+        with_socket_dir("save_reports_unusable_socket_directory", |dir| {
+            // A regular file cannot be used as a directory, even as root.
+            fs::write(dir, "not a directory").unwrap();
+            let binding = TabBinding {
+                target_id: "AAAA".into(),
                 url: String::new(),
                 pinned: true,
             };
-            save("session-a", &a).unwrap();
-            save("session-b", &b).unwrap();
-            assert_eq!(load("session-a"), Ok(Some(a)));
-            assert_eq!(load("session-b"), Ok(Some(b)));
+            assert!(save("blocked", &binding).is_err());
         });
     }
 
     #[test]
-    fn test_sanitize_url_strips_sensitive_components() {
-        assert_eq!(
-            sanitize_url("https://user:secret@example.com/reset?token=abc123#code=xyz"),
-            "https://example.com/reset"
-        );
-        assert_eq!(
-            sanitize_url("https://example.com/cb?code=4/0AX4XfWh&state=s"),
-            "https://example.com/cb"
-        );
-        assert_eq!(
-            sanitize_url("https://example.com/checkout"),
-            "https://example.com/checkout"
-        );
-        assert_eq!(
-            sanitize_url("https://example.com:8443/checkout?token=x#receipt"),
-            "https://example.com:8443/checkout"
-        );
-        assert_eq!(sanitize_url("about:blank"), "about:blank");
-        assert_eq!(sanitize_url("ABOUT:blank"), "");
-        assert_eq!(sanitize_url("about:blank#secret"), "");
-        assert_eq!(sanitize_url("about:config"), "");
-        assert_eq!(sanitize_url("data:text/html,secret"), "");
-        assert_eq!(sanitize_url("blob:https://example.com/secret"), "");
-        assert_eq!(sanitize_url("javascript:secret()"), "");
-        assert_eq!(sanitize_url("file:///tmp/secret"), "");
-        assert_eq!(sanitize_url("not a url"), "");
-        assert_eq!(sanitize_url(""), "");
-    }
-
-    fn write_pin(session: &str, target: &str, pinned: bool, pid: Option<u32>) {
-        save(
-            session,
-            &TabBinding {
-                target_id: target.to_string(),
-                url: String::new(),
-                pinned,
-            },
-        )
-        .unwrap();
-        if let Some(pid) = pid {
-            fs::write(
-                crate::connection::get_socket_dir().join(format!("{}.pid", session)),
-                pid.to_string(),
-            )
-            .unwrap();
+    fn sanitize_url_strips_sensitive_components() {
+        for (raw, expected) in [
+            (
+                "http://user:secret@example.com:8443/reset?token=abc123#code=xyz",
+                "http://example.com:8443/reset",
+            ),
+            (
+                "https://example.com/checkout",
+                "https://example.com/checkout",
+            ),
+            ("about:blank", "about:blank"),
+            ("ABOUT:blank", ""),
+            ("about:blank#secret", ""),
+            ("about:config", ""),
+            ("data:text/html,secret", ""),
+            ("blob:https://example.com/secret", ""),
+            ("javascript:secret()", ""),
+            ("file:///tmp/secret", ""),
+            ("not a url", ""),
+        ] {
+            assert_eq!(sanitize_url(raw), expected, "{raw}");
         }
     }
 
     #[test]
-    fn test_pinned_owner_alive_pin_locks() {
-        with_socket_dir(|| {
-            write_pin("a", "TARGET1", true, Some(std::process::id()));
-            assert_eq!(pinned_owner("TARGET1", "b"), Some("a".to_string()));
-            assert_eq!(pinned_owner("OTHER", "b"), None);
-        });
-    }
+    fn only_live_pins_on_matching_targets_lock_other_sessions() {
+        with_socket_dir(
+            "only_live_pins_on_matching_targets_lock_other_sessions",
+            |dir| {
+                let mut binding = TabBinding {
+                    target_id: "TARGET".into(),
+                    url: "https://example.com/checkout".into(),
+                    pinned: true,
+                };
+                let pid_file = dir.join("a.pid");
+                save("a", &binding).unwrap();
+                assert_eq!(pinned_owner("TARGET", "b"), None);
 
-    #[test]
-    fn test_pinned_owner_unpinned_is_free() {
-        with_socket_dir(|| {
-            write_pin("a", "TARGET1", false, Some(std::process::id()));
-            assert_eq!(pinned_owner("TARGET1", "b"), None);
-        });
-    }
+                let mut child = Command::new("true").spawn().unwrap();
+                let dead_pid = child.id();
+                child.wait().unwrap();
+                fs::write(&pid_file, dead_pid.to_string()).unwrap();
+                assert_eq!(pinned_owner("TARGET", "b"), None);
 
-    #[test]
-    fn test_pinned_owner_ignores_own_session() {
-        with_socket_dir(|| {
-            write_pin("a", "TARGET1", true, Some(std::process::id()));
-            assert_eq!(pinned_owner("TARGET1", "a"), None);
-        });
-    }
+                fs::write(&pid_file, std::process::id().to_string()).unwrap();
+                assert_eq!(pinned_owner("target", "b").as_deref(), Some("a"));
+                assert_eq!(pinned_owner("OTHER", "b"), None);
+                assert_eq!(pinned_owner("TARGET", "a"), None);
 
-    #[test]
-    fn test_pinned_owner_dead_or_missing_pid_is_free() {
-        with_socket_dir(|| {
-            write_pin("nopid", "TARGET1", true, None);
-            assert_eq!(pinned_owner("TARGET1", "b"), None);
-            let mut child = std::process::Command::new("true").spawn().unwrap();
-            let pid = child.id();
-            child.wait().unwrap();
-            write_pin("dead", "TARGET1", true, Some(pid));
-            assert_eq!(pinned_owner("TARGET1", "b"), None);
-        });
-    }
-
-    #[test]
-    fn test_release_pin_unlocks_even_with_live_pid() {
-        with_socket_dir(|| {
-            write_pin("a", "TARGET1", true, Some(std::process::id()));
-            assert_eq!(pinned_owner("TARGET1", "b"), Some("a".to_string()));
-            let released = release_pin("a").unwrap().unwrap();
-            assert!(!released.pinned);
-            assert_eq!(released.target_id, "TARGET1");
-            assert_eq!(pinned_owner("TARGET1", "b"), None);
-            assert_eq!(load("a").unwrap().unwrap().pinned, false);
-            assert_eq!(release_pin("a"), Ok(None));
-            assert_eq!(release_pin("missing"), Ok(None));
-        });
-    }
-
-    #[test]
-    fn test_release_pin_corrupt_file_errors_and_is_untouched() {
-        with_socket_dir(|| {
-            let path = binding_path("bad");
-            fs::write(&path, "{not json").unwrap();
-            assert!(release_pin("bad").is_err());
-            assert_eq!(fs::read_to_string(&path).unwrap(), "{not json");
-        });
+                binding.pinned = false;
+                assert_eq!(release_pin("a"), Ok(Some(binding.clone())));
+                assert_eq!(load("a"), Ok(Some(binding)));
+                assert_eq!(pinned_owner("TARGET", "b"), None);
+                assert_eq!(release_pin("a"), Ok(None));
+                assert_eq!(release_pin("missing"), Ok(None));
+            },
+        );
     }
 }

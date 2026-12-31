@@ -170,7 +170,7 @@ mod tests {
     }
 
     #[test]
-    fn claims_a_download_that_finished_before_the_wait() {
+    fn claims_once_and_reclaims_after_release() {
         let mut ledger = DownloadLedger::default();
         completed(&mut ledger, "a", "/dl/a.bin");
         let record = ledger.claim_finished().expect("finished download");
@@ -179,13 +179,7 @@ mod tests {
             ledger.claim_finished().is_none(),
             "a download is claimed once"
         );
-    }
 
-    #[test]
-    fn a_released_download_can_be_claimed_again() {
-        let mut ledger = DownloadLedger::default();
-        completed(&mut ledger, "a", "/dl/a.bin");
-        let record = ledger.claim_finished().expect("finished download");
         ledger.release(&record.guid);
         let again = ledger.claim_finished().expect("released download");
         assert_eq!(again.guid, "a");
@@ -206,7 +200,7 @@ mod tests {
     }
 
     #[test]
-    fn skips_downloads_still_in_progress() {
+    fn skips_in_progress_and_reports_canceled() {
         let mut ledger = DownloadLedger::default();
         ledger.observe("Browser.downloadWillBegin", &json!({ "guid": "slow" }));
         ledger.observe(
@@ -214,14 +208,10 @@ mod tests {
             &json!({ "guid": "slow", "state": "inProgress" }),
         );
         assert!(ledger.claim_finished().is_none());
-    }
 
-    #[test]
-    fn reports_canceled_downloads() {
-        let mut ledger = DownloadLedger::default();
         ledger.observe(
             "Browser.downloadProgress",
-            &json!({ "guid": "x", "state": "canceled" }),
+            &json!({ "guid": "slow", "state": "canceled" }),
         );
         assert_eq!(
             ledger.claim_finished().unwrap().state,
@@ -230,13 +220,17 @@ mod tests {
     }
 
     #[test]
-    fn merges_page_and_browser_events_for_one_download() {
+    fn waits_for_browser_completion_when_page_and_browser_events_both_arrive() {
         let mut ledger = DownloadLedger::default();
         ledger.observe("Page.downloadWillBegin", &json!({ "guid": "g" }));
         ledger.observe("Browser.downloadWillBegin", &json!({ "guid": "g" }));
         ledger.observe(
             "Page.downloadProgress",
             &json!({ "guid": "g", "state": "completed" }),
+        );
+        assert!(
+            ledger.claim_finished().is_none(),
+            "Page completion arrives before the path is known"
         );
         ledger.observe(
             "Browser.downloadProgress",
@@ -250,53 +244,41 @@ mod tests {
     }
 
     #[test]
-    fn keeps_metadata_when_a_later_event_omits_it() {
+    fn will_begin_preserves_omitted_and_updates_provided_metadata() {
         let mut ledger = DownloadLedger::default();
         ledger.observe(
             "Page.downloadWillBegin",
-            &json!({ "guid": "g", "suggestedFilename": "report.pdf", "context": "ctx-1" }),
+            &json!({ "guid": "keep", "suggestedFilename": "report.pdf", "context": "ctx-1" }),
         );
-        ledger.observe("Browser.downloadWillBegin", &json!({ "guid": "g" }));
+        ledger.observe("Browser.downloadWillBegin", &json!({ "guid": "keep" }));
         ledger.observe(
             "Browser.downloadProgress",
-            &json!({ "guid": "g", "state": "completed", "filePath": "/dl/report.pdf" }),
+            &json!({ "guid": "keep", "state": "completed", "filePath": "/dl/report.pdf" }),
         );
-        let record = ledger
+        let kept = ledger
             .claim_finished_since(0, &["ctx-1"])
             .expect("download should keep its context");
-        assert_eq!(record.suggested_filename.as_deref(), Some("report.pdf"));
-        assert_eq!(record.context.as_deref(), Some("ctx-1"));
-    }
+        assert_eq!(kept.suggested_filename.as_deref(), Some("report.pdf"));
+        assert_eq!(kept.context.as_deref(), Some("ctx-1"));
 
-    #[test]
-    fn later_events_still_update_provided_metadata() {
-        let mut ledger = DownloadLedger::default();
         ledger.observe(
             "Page.downloadWillBegin",
-            &json!({ "guid": "g", "suggestedFilename": "first.pdf", "context": "ctx-1" }),
+            &json!({ "guid": "update", "suggestedFilename": "first.pdf", "context": "ctx-1" }),
         );
         ledger.observe(
             "Browser.downloadWillBegin",
-            &json!({ "guid": "g", "suggestedFilename": "second.pdf", "context": "ctx-2" }),
+            &json!({ "guid": "update", "suggestedFilename": "second.pdf", "context": "ctx-2" }),
         );
-        let record = ledger.record_mut("g").clone();
-        assert_eq!(record.suggested_filename.as_deref(), Some("second.pdf"));
-        assert_eq!(record.context.as_deref(), Some("ctx-2"));
-    }
-
-    #[test]
-    fn waits_for_the_browser_event_that_carries_the_path() {
-        let mut ledger = DownloadLedger::default();
-        ledger.observe("Page.downloadWillBegin", &json!({ "guid": "g" }));
-        ledger.observe("Browser.downloadWillBegin", &json!({ "guid": "g" }));
         ledger.observe(
-            "Page.downloadProgress",
-            &json!({ "guid": "g", "state": "completed" }),
+            "Browser.downloadProgress",
+            &json!({ "guid": "update", "state": "completed", "filePath": "/dl/second.pdf" }),
         );
-        assert!(
-            ledger.claim_finished().is_none(),
-            "Page completion arrives before the path is known"
-        );
+        assert!(ledger.claim_finished_since(0, &["ctx-1"]).is_none());
+        let updated = ledger
+            .claim_finished_since(0, &["ctx-2"])
+            .expect("download should update its context");
+        assert_eq!(updated.suggested_filename.as_deref(), Some("second.pdf"));
+        assert_eq!(updated.context.as_deref(), Some("ctx-2"));
     }
 
     #[test]

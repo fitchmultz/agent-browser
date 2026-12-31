@@ -87,16 +87,16 @@
       "reason": "Tier 3 patched upstream file; preserving upstream module layout keeps merge diffs minimal."
     },
     {
-      "path": "cli/src/native/bidi/firefox.rs",
-      "maxBytes": 49152,
-      "maxLines": 1178,
-      "reason": "Tier 3 patched upstream file; preserving upstream module layout keeps merge diffs minimal."
-    },
-    {
       "path": "cli/src/native/bidi/interact.rs",
       "maxBytes": 56497,
       "maxLines": 1578,
       "reason": "Tier 3 patched upstream file; preserving upstream module layout keeps merge diffs minimal."
+    },
+    {
+      "path": "cli/src/native/bidi/network.rs",
+      "maxBytes": 58732,
+      "maxLines": 1674,
+      "reason": "Tier 3: only the test module moved. The remaining upstream production code sets the ceiling."
     },
     {
       "path": "cli/src/native/bidi/session.rs",
@@ -135,16 +135,58 @@
       "reason": "Tier 3 patched upstream file; preserving upstream module layout keeps merge diffs minimal."
     },
     {
+      "path": "cli/src/native/element.rs",
+      "maxBytes": 85186,
+      "maxLines": 2340,
+      "reason": "Tier 3: only the test module moved. The remaining upstream production code sets the ceiling."
+    },
+    {
+      "path": "cli/src/native/flow/mod.rs",
+      "maxBytes": 117812,
+      "maxLines": 3136,
+      "reason": "Tier 3: only the test module moved. The remaining upstream production code sets the ceiling."
+    },
+    {
+      "path": "cli/src/native/flow/replay.rs",
+      "maxBytes": 44039,
+      "maxLines": 1163,
+      "reason": "Tier 3: only the test module moved. The remaining upstream production code sets the ceiling."
+    },
+    {
       "path": "cli/src/native/interaction.rs",
-      "maxBytes": 95690,
-      "maxLines": 2605,
+      "maxBytes": 64512,
+      "maxLines": 1817,
       "reason": "Tier 3 patched upstream file; preserving upstream module layout keeps merge diffs minimal."
     },
     {
+      "path": "cli/src/native/network.rs",
+      "maxBytes": 46642,
+      "maxLines": 1297,
+      "reason": "Tier 3: only the test module moved. The remaining upstream production code sets the ceiling."
+    },
+    {
+      "path": "cli/src/native/observe.rs",
+      "maxBytes": 47734,
+      "maxLines": 1268,
+      "reason": "Tier 3: only the test module moved. The remaining upstream production code sets the ceiling."
+    },
+    {
       "path": "cli/src/native/poppy.rs",
-      "maxBytes": 116334,
-      "maxLines": 2960,
+      "maxBytes": 85844,
+      "maxLines": 2207,
       "reason": "Tier 3 patched upstream file; preserving upstream module layout keeps merge diffs minimal."
+    },
+    {
+      "path": "cli/src/native/providers.rs",
+      "maxBytes": 38090,
+      "maxLines": 1117,
+      "reason": "Tier 3: only the test module moved. The remaining upstream production code sets the ceiling."
+    },
+    {
+      "path": "cli/src/native/recording.rs",
+      "maxBytes": 87984,
+      "maxLines": 2411,
+      "reason": "Tier 3: only the test module moved. The remaining upstream production code sets the ceiling."
     },
     {
       "path": "cli/src/native/snapshot.rs",
@@ -177,16 +219,16 @@
       "reason": "Tier 3 patched upstream file; preserving upstream module layout keeps merge diffs minimal."
     },
     {
-      "path": "cli/src/native/stream/mod.rs",
-      "maxBytes": 63749,
-      "maxLines": 1740,
-      "reason": "Tier 3 patched upstream file; preserving upstream module layout keeps merge diffs minimal."
-    },
-    {
       "path": "cli/src/native/stream/websocket.rs",
       "maxBytes": 63262,
       "maxLines": 1745,
       "reason": "Tier 3 patched upstream file; preserving upstream module layout keeps merge diffs minimal."
+    },
+    {
+      "path": "cli/src/native/webdriver/actions.rs",
+      "maxBytes": 101865,
+      "maxLines": 2712,
+      "reason": "Tier 3: only the test module moved. The remaining upstream production code sets the ceiling."
     },
     {
       "path": "cli/src/native/webdriver/backend.rs",
@@ -205,6 +247,12 @@
       "maxBytes": 58896,
       "maxLines": 1710,
       "reason": "Tier 3 shell fixture fix only. Keep upstream production and test layout together until upstream fixes the executable race, the module fits, or ownership changes."
+    },
+    {
+      "path": "cli/src/read.rs",
+      "maxBytes": 47428,
+      "maxLines": 1477,
+      "reason": "Tier 3: only the test module moved. The remaining upstream production code sets the ceiling."
     }
   ]
 }

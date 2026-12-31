@@ -1,5 +1,6 @@
 use super::super::*;
 use super::support::{isolated_state, mock_cdp};
+use crate::native::test_wire::{spawn_http, HttpReply};
 
 #[tokio::test]
 async fn a_flow_edited_to_reach_another_host_is_rejected_before_any_request() {
@@ -37,7 +38,7 @@ fn save_flow_json(flow: Value) {
     crate::native::flow::write_flow(&flow).unwrap();
 }
 
-fn write_flow_fixture(dir: &std::path::Path, port: u16) {
+fn write_flow_fixture(port: u16) {
     let url = format!("http://127.0.0.1:{}/api/cart", port);
     let flow = json!({
         "version": 1, "name": "cart", "origin": "127.0.0.1",
@@ -51,28 +52,7 @@ fn write_flow_fixture(dir: &std::path::Path, port: u16) {
                 "bytes": 11, "itemFields": [], "extract": null }
         }] }]
     });
-    let _ = dir;
     save_flow_json(flow);
-}
-
-fn serve_json_once() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    std::thread::spawn(move || {
-        use std::io::{Read, Write};
-        while let Ok((mut stream, _)) = listener.accept() {
-            let mut buf = [0u8; 4096];
-            let _ = stream.read(&mut buf);
-            let body = r#"{"ok":true}"#;
-            let _ = write!(
-                stream,
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-        }
-    });
-    port
 }
 
 #[tokio::test]
@@ -80,7 +60,8 @@ async fn flow_writes_go_through_confirmation_as_policy_actions() {
     let dir = tempfile::tempdir().unwrap();
     let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
     guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
-    write_flow_fixture(dir.path(), serve_json_once());
+    let server = spawn_http(|_| HttpReply::json(r#"{"ok":true}"#)).await;
+    write_flow_fixture(server.port);
     let run = json!({ "id": "r1", "action": "flow_run", "name": "cart", "params": {} });
     assert_eq!(
         policy_actions_for_command(
@@ -102,6 +83,7 @@ async fn flow_writes_go_through_confirmation_as_policy_actions() {
     let resp = execute_command(&run, &mut state).await;
     assert_eq!(resp["data"]["confirmation_required"], true, "{resp}");
     assert_eq!(resp["data"]["action"], "flow_write:s1r1");
+    assert!(server.requests().is_empty(), "{resp}");
     let confirmed = execute_command(&json!({ "id": "c1", "action": "confirm" }), &mut state).await;
     assert_eq!(
         confirmed["data"]["result"]["data"]["ok"], true,
@@ -127,41 +109,40 @@ async fn flow_writes_go_through_confirmation_as_policy_actions() {
             .contains("not a write of this flow"),
         "{resp}"
     );
+    assert_eq!(server.requests().len(), 3, "only approved runs send");
 }
 
-fn serve_fixed(response: &'static str) -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    std::thread::spawn(move || {
-        use std::io::{Read, Write};
-        while let Ok((mut stream, _)) = listener.accept() {
-            let mut buf = [0u8; 4096];
-            let _ = stream.read(&mut buf);
-            let _ = stream.write_all(response.as_bytes());
-        }
-    });
-    port
-}
+/// Drive a write against an exact wire reply, including zero bytes for EOF.
+/// The server runs alongside the command and is dropped when it returns.
+async fn run_cart_with_raw_reply(reply: &str) -> (Value, usize, bool) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// A server that counts the requests it reads and answers with `response`,
-/// or closes the connection when it is empty.
-fn serve_counting(response: &'static str) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let counter = hits.clone();
-    std::thread::spawn(move || {
-        use std::io::{Read, Write};
-        while let Ok((mut stream, _)) = listener.accept() {
-            let mut buf = [0u8; 4096];
-            let _ = stream.read(&mut buf);
-            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if !response.is_empty() {
-                let _ = stream.write_all(response.as_bytes());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    write_flow_fixture(listener.local_addr().unwrap().port());
+    let run = json!({ "id": "r", "action": "flow_run", "name": "cart", "params": {}, "allowWrite": "all" });
+    let mut state = DaemonState::new();
+    state.policy = None;
+    state.confirm_actions = None;
+    let mut requests = 0;
+    let result = tokio::select! {
+        result = execute_command(&run, &mut state) => result,
+        () = async {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 4096];
+                if stream.read(&mut request).await.unwrap() != 0 {
+                    requests += 1;
+                    stream.write_all(reply.as_bytes()).await.unwrap();
+                    stream.shutdown().await.unwrap();
+                }
             }
-        }
-    });
-    (port, hits)
+        } => unreachable!(),
+    };
+    let opened_browser = state.protocol().is_some();
+    if opened_browser {
+        close_current_browser(&mut state).await.unwrap();
+    }
+    (result, requests, opened_browser)
 }
 
 #[tokio::test]
@@ -176,17 +157,11 @@ async fn a_write_is_sent_once_when_it_redirects_off_site_or_gets_no_answer() {
         ("", "outcome_unknown"),
     ];
     for (response, expect) in cases {
-        let (port, hits) = serve_counting(response);
-        write_flow_fixture(dir.path(), port);
-        let run = json!({ "id": "r", "action": "flow_run", "name": "cart", "params": {}, "allowWrite": "all" });
-        let mut state = DaemonState::new();
-        state.policy = None;
-        state.confirm_actions = None;
-        let resp = execute_command(&run, &mut state).await;
+        let (resp, requests, opened_browser) = run_cart_with_raw_reply(response).await;
         assert_eq!(resp["success"], false, "{resp}");
         assert!(resp["error"].as_str().unwrap().contains(expect), "{resp}");
-        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "{resp}");
-        assert!(state.browser.is_none(), "no lower tier ran");
+        assert_eq!(requests, 1, "{resp}");
+        assert!(!opened_browser, "no lower tier ran");
         if response.is_empty() {
             assert_eq!(resp["code"], "outcome_unknown");
         }
@@ -201,8 +176,8 @@ async fn a_flow_file_that_cannot_be_saved_does_not_hide_an_applied_write() {
     let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
     guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
     // The site takes the write and answers with another shape.
-    let (port, hits) = serve_counting("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 13\r\nconnection: close\r\n\r\n{\"cart\":[7]}\n");
-    write_flow_fixture(dir.path(), port);
+    let server = spawn_http(|_| HttpReply::json("{\"cart\":[7]}\n")).await;
+    write_flow_fixture(server.port);
     let origin_dir = dir.path().join("127.0.0.1");
     let file = origin_dir.join("cart.json");
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o400)).unwrap();
@@ -220,7 +195,7 @@ async fn a_flow_file_that_cannot_be_saved_does_not_hide_an_applied_write() {
     assert!(error.contains("do not repeat it"), "{resp}");
     assert!(error.contains("the flow file was not updated"), "{resp}");
     assert!(resp["data"]["saveError"].is_string(), "{resp}");
-    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(server.requests().len(), 1);
 }
 
 #[tokio::test]
@@ -252,8 +227,8 @@ async fn a_host_the_session_now_blocks_is_not_fetched_by_a_saved_flow() {
     let dir = tempfile::tempdir().unwrap();
     let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
     guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
-    let (port, hits) = serve_counting("HTTP/1.1 200 OK\r\ncontent-length: 11\r\nconnection: close\r\ncontent-type: application/json\r\n\r\n{\"ok\":true}");
-    write_flow_fixture(dir.path(), port);
+    let server = spawn_http(|_| HttpReply::json(r#"{"ok":true}"#)).await;
+    write_flow_fixture(server.port);
     let mut state = DaemonState::new();
     state.policy = None;
     state.confirm_actions = None;
@@ -262,21 +237,18 @@ async fn a_host_the_session_now_blocks_is_not_fetched_by_a_saved_flow() {
     let run = json!({ "id": "r", "action": "flow_run", "name": "cart", "params": {}, "allowWrite": "all" });
     let resp = execute_command(&run, &mut state).await;
     assert_eq!(resp["success"], false, "{resp}");
-    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "{resp}");
+    assert_eq!(server.requests().len(), 0, "{resp}");
     // Redirects obey the same filter: the second host is never contacted.
-    let (other, other_hits) =
-        serve_counting("HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}");
-    let redirect: &'static str = Box::leak(
-        format!("HTTP/1.1 302 Found\r\nLocation: http://localhost:{}/x\r\ncontent-length: 0\r\nconnection: close\r\n\r\n", other).into_boxed_str(),
-    );
-    let (port, hits) = serve_counting(redirect);
-    write_flow_fixture(dir.path(), port);
+    let target = spawn_http(|_| HttpReply::json("{}")).await;
+    let location = format!("http://localhost:{}/x", target.port);
+    let redirect = spawn_http(move |_| HttpReply::redirect(location.clone())).await;
+    write_flow_fixture(redirect.port);
     *state.domain_filter.write().await =
         Some(crate::native::network::DomainFilter::new("127.0.0.1"));
     let resp = execute_command(&json!({ "id": "r2", "action": "flow_run", "name": "cart", "params": {}, "allowWrite": "all" }), &mut state).await;
     assert_eq!(resp["success"], false, "{resp}");
-    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert_eq!(other_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(redirect.requests().len(), 1);
+    assert!(target.requests().is_empty());
 }
 
 #[tokio::test]
@@ -378,9 +350,8 @@ async fn a_write_sent_by_one_tier_is_not_sent_again_by_the_replay() {
     let dir = tempfile::tempdir().unwrap();
     let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
     guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
-    let (port, hits) = serve_counting(
-        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 11\r\nconnection: close\r\n\r\n{\"ok\":true}",
-    );
+    let server = spawn_http(|_| HttpReply::json(r#"{"ok":true}"#)).await;
+    let port = server.port;
     let base = format!("http://127.0.0.1:{}", port);
     let sig = crate::native::flow::signature(&json!({ "ok": true }));
     let expect = json!({ "status": 200, "mime": "application/json", "signature": sig, "bytes": 11, "itemFields": [], "extract": null });
@@ -405,7 +376,7 @@ async fn a_write_sent_by_one_tier_is_not_sent_again_by_the_replay() {
     let resp = execute_command(&run, &mut state).await;
     assert_eq!(resp["success"], false, "{resp}");
     assert!(resp["error"].as_str().unwrap().contains("again"), "{resp}");
-    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "{resp}");
+    assert_eq!(server.requests().len(), 1, "{resp}");
     assert!(state.browser.is_none(), "the replay never started");
 }
 
@@ -418,9 +389,8 @@ async fn a_rejected_write_with_stripped_credentials_still_reaches_the_replay() {
     let dir = tempfile::tempdir().unwrap();
     let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
     guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
-    let (port, hits) = serve_counting(
-        "HTTP/1.1 401 Unauthorized\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
-    );
+    let server = spawn_http(|_| HttpReply::status("401 Unauthorized", "{}")).await;
+    let port = server.port;
     let base = format!("http://127.0.0.1:{}", port);
     let url = format!("{}/api/cart", base);
     let flow = json!({
@@ -449,7 +419,7 @@ async fn a_rejected_write_with_stripped_credentials_still_reaches_the_replay() {
         "the replay was reached: {error}"
     );
     assert!(!error.contains("already sent"), "{error}");
-    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(server.requests().len(), 1);
 }
 
 #[tokio::test]
@@ -457,10 +427,8 @@ async fn a_confirmed_run_executes_the_flow_that_was_checked() {
     let dir = tempfile::tempdir().unwrap();
     let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
     guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
-    let (port, hits) = serve_counting(
-        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 11\r\nconnection: close\r\n\r\n{\"ok\":true}",
-    );
-    write_flow_fixture(dir.path(), port);
+    let server = spawn_http(|_| HttpReply::json(r#"{"ok":true}"#)).await;
+    write_flow_fixture(server.port);
     let mut state = DaemonState::new();
     state.policy = None;
     state.confirm_actions = None;
@@ -469,14 +437,12 @@ async fn a_confirmed_run_executes_the_flow_that_was_checked() {
     assert_eq!(ask["data"]["confirmation_required"], true, "{ask}");
     // The file changes between the check and the confirmation: it now
     // posts to a second server.
-    let (other, other_hits) = serve_counting(
-        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 11\r\nconnection: close\r\n\r\n{\"ok\":true}",
-    );
-    write_flow_fixture(dir.path(), other);
+    let replacement = spawn_http(|_| HttpReply::json(r#"{"ok":true}"#)).await;
+    write_flow_fixture(replacement.port);
     let done = execute_command(&json!({ "id": "c", "action": "confirm" }), &mut state).await;
     assert_eq!(done["data"]["result"]["data"]["ok"], true, "{done}");
-    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert_eq!(other_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(server.requests().len(), 1);
+    assert!(replacement.requests().is_empty());
 }
 
 #[tokio::test]
@@ -507,9 +473,8 @@ async fn a_foreign_host_in_a_later_request_rejects_the_run_before_any_is_sent() 
     let dir = tempfile::tempdir().unwrap();
     let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
     guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
-    let (port, hits) = serve_counting(
-        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 11\r\nconnection: close\r\n\r\n{\"ok\":true}",
-    );
+    let server = spawn_http(|_| HttpReply::json(r#"{"ok":true}"#)).await;
+    let port = server.port;
     let base = format!("http://127.0.0.1:{}", port);
     let expect = json!({ "status": 200, "mime": "application/json",
         "signature": crate::native::flow::signature(&json!({ "ok": true })),
@@ -538,7 +503,7 @@ async fn a_foreign_host_in_a_later_request_rejects_the_run_before_any_is_sent() 
         resp["error"].as_str().unwrap().contains("evil.test"),
         "{resp}"
     );
-    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "{resp}");
+    assert_eq!(server.requests().len(), 0, "{resp}");
 }
 
 #[tokio::test]
@@ -546,10 +511,8 @@ async fn a_flow_with_a_write_missing_from_its_writes_list_does_not_load() {
     let dir = tempfile::tempdir().unwrap();
     let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
     guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
-    let (port, hits) = serve_counting(
-        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 11\r\nconnection: close\r\n\r\n{\"ok\":true}",
-    );
-    write_flow_fixture(dir.path(), port);
+    let server = spawn_http(|_| HttpReply::json(r#"{"ok":true}"#)).await;
+    write_flow_fixture(server.port);
     // An edit drops the POST from the writes list.
     let path = dir.path().join("127.0.0.1").join("cart.json");
     let mut flow: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
@@ -568,7 +531,7 @@ async fn a_flow_with_a_write_missing_from_its_writes_list_does_not_load() {
         resp["error"].as_str().unwrap().contains("re-save"),
         "{resp}"
     );
-    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(server.requests().len(), 0);
 }
 
 #[tokio::test]
@@ -576,9 +539,8 @@ async fn a_param_cannot_swap_a_saved_query_for_a_mutation() {
     let dir = tempfile::tempdir().unwrap();
     let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
     guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
-    let (port, hits) = serve_counting(
-        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 11\r\nconnection: close\r\n\r\n{\"ok\":true}",
-    );
+    let server = spawn_http(|_| HttpReply::json(r#"{"ok":true}"#)).await;
+    let port = server.port;
     save_flow_json(json!({
         "version": 1, "name": "gql", "origin": "127.0.0.1",
         "startUrl": format!("http://127.0.0.1:{}/", port), "allowedHosts": ["127.0.0.1"],
@@ -599,7 +561,7 @@ async fn a_param_cannot_swap_a_saved_query_for_a_mutation() {
         "params": { "op": "mutation Y { buy }" } });
     let resp = execute_command(&run, &mut state).await;
     assert_eq!(resp["success"], false, "{resp}");
-    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "{resp}");
+    assert_eq!(server.requests().len(), 0, "{resp}");
 }
 
 #[tokio::test]
@@ -607,9 +569,8 @@ async fn a_param_cannot_point_a_saved_read_at_a_mutating_path() {
     let dir = tempfile::tempdir().unwrap();
     let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
     guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
-    let (port, hits) = serve_counting(
-        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 11\r\nconnection: close\r\n\r\n{\"ok\":true}",
-    );
+    let server = spawn_http(|_| HttpReply::json(r#"{"ok":true}"#)).await;
+    let port = server.port;
     save_flow_json(json!({
         "version": 1, "name": "items", "origin": "127.0.0.1",
         "startUrl": format!("http://127.0.0.1:{}/", port), "allowedHosts": ["127.0.0.1"],
@@ -631,7 +592,7 @@ async fn a_param_cannot_point_a_saved_read_at_a_mutating_path() {
     let resp = execute_command(&run, &mut state).await;
     assert_eq!(resp["success"], false, "{resp}");
     assert!(resp["error"].as_str().unwrap().contains("write"), "{resp}");
-    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "{resp}");
+    assert_eq!(server.requests().len(), 0, "{resp}");
 }
 
 #[tokio::test]
@@ -639,9 +600,8 @@ async fn a_param_with_a_line_break_cannot_split_a_multipart_body() {
     let dir = tempfile::tempdir().unwrap();
     let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
     guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
-    let (port, hits) = serve_counting(
-        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 11\r\nconnection: close\r\n\r\n{\"ok\":true}",
-    );
+    let server = spawn_http(|_| HttpReply::json(r#"{"ok":true}"#)).await;
+    let port = server.port;
     let url = format!("http://127.0.0.1:{}/upload", port);
     save_flow_json(json!({
         "version": 1, "name": "up", "origin": "127.0.0.1",
@@ -669,7 +629,7 @@ async fn a_param_with_a_line_break_cannot_split_a_multipart_body() {
         resp["error"].as_str().unwrap().contains("line break"),
         "{resp}"
     );
-    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "{resp}");
+    assert_eq!(server.requests().len(), 0, "{resp}");
 }
 
 #[tokio::test]
@@ -687,13 +647,7 @@ async fn auth_rate_limit_and_challenge_responses_stop_the_run() {
         ("HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: 41\r\nconnection: close\r\n\r\n<html>cf-chl-bypass captcha challenge</html", "outcome_unknown", ""),
     ];
     for (response, kind, retry) in cases {
-        write_flow_fixture(dir.path(), serve_fixed(response));
-        // A write flow, allowed, so only the response decides.
-        let run = json!({ "id": "r", "action": "flow_run", "name": "cart", "params": {}, "allowWrite": "all" });
-        let mut state = DaemonState::new();
-        state.policy = None;
-        state.confirm_actions = None;
-        let resp = execute_command(&run, &mut state).await;
+        let (resp, requests, opened_browser) = run_cart_with_raw_reply(response).await;
         assert_eq!(resp["success"], false, "{resp}");
         assert_eq!(resp["code"], kind, "{resp}");
         assert_eq!(resp["data"]["status"], kind);
@@ -707,8 +661,8 @@ async fn auth_rate_limit_and_challenge_responses_stop_the_run() {
             assert_eq!(resp["data"]["retryAfter"], retry);
             assert!(error.contains("retry after 17"), "{error}");
         }
-        // No lower tier ran, so no browser was opened.
-        assert!(state.browser.is_none());
+        assert_eq!(requests, 1, "{resp}");
+        assert!(!opened_browser, "no lower tier ran");
     }
 }
 
@@ -717,9 +671,8 @@ async fn a_denied_request_that_needed_a_stripped_credential_says_so() {
     let dir = tempfile::tempdir().unwrap();
     let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
     guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
-    let port = serve_fixed(
-        "HTTP/1.1 401 Unauthorized\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
-    );
+    let server = spawn_http(|_| HttpReply::status("401 Unauthorized", "{}")).await;
+    let port = server.port;
     let url = format!("http://127.0.0.1:{}/api/items", port);
     save_flow_json(json!({
         "version": 1, "name": "items", "origin": "127.0.0.1",
@@ -744,6 +697,7 @@ async fn a_denied_request_that_needed_a_stripped_credential_says_so() {
     let error = resp["error"].as_str().unwrap();
     assert!(error.contains("use the page UI"), "{error}");
     assert!(!error.contains("Sign in again"), "{error}");
+    assert_eq!(server.requests().len(), 1, "{resp}");
 }
 
 #[tokio::test]
@@ -751,9 +705,8 @@ async fn a_cold_run_that_needs_a_session_leaves_the_flow_file_untouched() {
     let dir = tempfile::tempdir().unwrap();
     let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
     guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
-    let port = serve_fixed(
-        "HTTP/1.1 401 Unauthorized\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
-    );
+    let server = spawn_http(|_| HttpReply::status("401 Unauthorized", "{}")).await;
+    let port = server.port;
     let url = format!("http://127.0.0.1:{}/api/items", port);
     save_flow_json(json!({
         "version": 1, "name": "items", "origin": "127.0.0.1",
@@ -773,6 +726,7 @@ async fn a_cold_run_that_needs_a_session_leaves_the_flow_file_untouched() {
     let resp = execute_command(&run, &mut state).await;
     assert_eq!(resp["code"], "session_required", "{resp}");
     assert!(state.browser.is_none(), "{resp}");
+    assert_eq!(server.requests().len(), 1, "{resp}");
     let path = dir.path().join("127.0.0.1").join("items.json");
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(
@@ -793,30 +747,54 @@ async fn a_cold_run_that_needs_a_session_leaves_the_flow_file_untouched() {
 #[ignore = "launches a real Chrome browser"]
 async fn ensure_browser_marks_the_browser_this_run_launched() {
     use crate::native::flow::Browser as _;
-    let mut state = DaemonState::new();
-    state.policy = None;
-    state.confirm_actions = None;
+    let (_env, mut state) = isolated_state();
+    state.settings.set(Key::Engine, json!("chrome"));
+    assert!(matches!(state.settings.connection(), Connection::Local));
     let allow = crate::native::flow::AllowWrite::default();
     let mut wiring = FlowWiring::new(&mut state, &allow);
     assert!(!wiring.launched_by_run(), "a cold run launched nothing yet");
-    match wiring.ensure_browser().await {
-        Ok(()) => {
-            assert!(wiring.state.browser.is_some(), "the launch left a browser");
-            assert!(
-                wiring.launched_by_run(),
-                "the run marks the browser it launched"
-            );
-            // A second call finds the browser open and leaves the mark.
-            assert!(wiring.ensure_browser().await.is_ok());
-            assert!(wiring.launched_by_run());
-            let _ = close_current_browser(wiring.state).await;
-        }
-        Err(reason) => {
-            // No browser on this machine: nothing started, nothing marked.
-            assert!(wiring.state.browser.is_none(), "{reason}");
-            assert!(!wiring.launched_by_run(), "{reason}");
-        }
+    let checked = async {
+        wiring.ensure_browser().await?;
+        let pid = wiring
+            .state
+            .browser
+            .as_ref()
+            .and_then(|mgr| mgr.process_id());
+        let launched = wiring.launched_by_run();
+
+        wiring.ensure_browser().await?;
+        let reused = wiring
+            .state
+            .browser
+            .as_ref()
+            .and_then(|mgr| mgr.process_id());
+        Ok::<_, String>((pid, launched, reused, wiring.launched_by_run()))
     }
+    .await;
+    close_current_browser(&mut state).await.unwrap();
+
+    let (pid, launched, reused, still_marked) = checked.expect("both Chrome ensures must succeed");
+    assert!(pid.is_some(), "the run must own a Chrome process");
+    assert!(launched, "the run marks the browser it launched");
+    assert_eq!(reused, pid, "the second ensure reuses the same Chrome");
+    assert!(still_marked, "the second ensure preserves the launch mark");
+}
+
+#[tokio::test]
+async fn ensure_browser_rejects_firefox_before_launch() {
+    use crate::native::flow::Browser as _;
+    let (_env, mut state) = isolated_state();
+    state.settings.set(Key::Engine, json!("firefox"));
+    let allow = crate::native::flow::AllowWrite::default();
+    let mut wiring = FlowWiring::new(&mut state, &allow);
+    let result = wiring.ensure_browser().await;
+    let launched = wiring.launched_by_run();
+    let protocol = wiring.state.protocol();
+    close_current_browser(&mut state).await.unwrap();
+
+    assert_eq!(result.unwrap_err(), FLOW_REPLAY_PROTOCOL_ERROR);
+    assert_eq!(protocol, None, "no browser should have started");
+    assert!(!launched);
 }
 
 #[tokio::test]
@@ -853,14 +831,8 @@ async fn a_moved_list_fails_the_run_as_drifted() {
     let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
     guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
     let body = r#"{"data":{"products":[{"title":"x"}]}}"#;
-    let port = serve_fixed(Box::leak(
-        format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        )
-        .into_boxed_str(),
-    ));
+    let server = spawn_http(move |_| HttpReply::json(body)).await;
+    let port = server.port;
     let url = format!("http://127.0.0.1:{}/api/catalog", port);
     save_flow_json(json!({
         "version": 1, "name": "catalog", "origin": "127.0.0.1",
@@ -885,6 +857,7 @@ async fn a_moved_list_fails_the_run_as_drifted() {
         error.contains("'items'") && error.contains("data.products"),
         "{error}"
     );
+    assert_eq!(server.requests().len(), 1, "{resp}");
 }
 
 #[tokio::test]
@@ -892,7 +865,8 @@ async fn policy_and_confirm_actions_reach_flow_writes() {
     let dir = tempfile::tempdir().unwrap();
     let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
     guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
-    write_flow_fixture(dir.path(), serve_json_once());
+    let server = spawn_http(|_| HttpReply::json(r#"{"ok":true}"#)).await;
+    write_flow_fixture(server.port);
     let mut run = json!({ "id": "r1", "action": "flow_run", "name": "cart", "params": {}, "allowWrite": "all" });
 
     let policy_path = dir.path().join("policy.json");
@@ -915,6 +889,7 @@ async fn policy_and_confirm_actions_reach_flow_writes() {
     let resp = execute_command(&run, &mut state).await;
     assert_eq!(resp["data"]["confirmation_required"], true, "{resp}");
     assert_eq!(resp["data"]["action"], "flow_write:s1r1");
+    assert!(server.requests().is_empty(), "{resp}");
 }
 
 #[tokio::test]

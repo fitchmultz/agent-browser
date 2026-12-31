@@ -290,17 +290,26 @@ pub(super) fn puppeteer_cache_dir() -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
-    fn test_puppeteer_cache_dir_returns_sensible_default() {
-        // When PUPPETEER_CACHE_DIR is unset, we fall back to
-        // ~/.cache/puppeteer. Mutating env vars here would race with other
-        // tests, so just verify the fallback path is shaped correctly.
-        if env::var("PUPPETEER_CACHE_DIR").is_err() {
-            let dir = puppeteer_cache_dir().expect("home dir should resolve in tests");
-            let s = dir.to_string_lossy();
-            assert!(s.contains(".cache"));
-            assert!(s.ends_with("puppeteer"));
-        }
+    fn test_puppeteer_cache_dir_uses_env_override_or_home_fallback() {
+        let guard = crate::test_utils::EnvGuard::new(&["PUPPETEER_CACHE_DIR", "HOME"]);
+        guard.set("HOME", "/tmp/agent-browser-home");
+        guard.remove("PUPPETEER_CACHE_DIR");
+        assert_eq!(
+            puppeteer_cache_dir(),
+            Some(
+                PathBuf::from("/tmp/agent-browser-home")
+                    .join(".cache")
+                    .join("puppeteer")
+            )
+        );
+
+        guard.set("PUPPETEER_CACHE_DIR", "/tmp/custom-puppeteer-cache");
+        assert_eq!(
+            puppeteer_cache_dir(),
+            Some(PathBuf::from("/tmp/custom-puppeteer-cache"))
+        );
     }
 
     #[cfg(not(windows))]
@@ -309,7 +318,7 @@ mod tests {
         use std::time::{Duration, Instant};
 
         let mut cmd = std::process::Command::new("/bin/sh");
-        cmd.arg("-c").arg("sleep 60");
+        cmd.arg("-c").arg("exec sleep 60");
 
         let started = Instant::now();
         let result = run_version_command(cmd, Duration::from_millis(300));
@@ -325,13 +334,22 @@ mod tests {
 
     #[cfg(not(windows))]
     #[test]
-    fn version_query_returns_trimmed_stdout() {
-        let mut cmd = std::process::Command::new("/bin/sh");
-        cmd.arg("-c").arg("echo '  Google Chrome 150.0.0.0  '");
+    fn version_query_returns_trimmed_stdout_on_success() {
+        let timeout = std::time::Duration::from_secs(5);
 
+        let mut ok = std::process::Command::new("/bin/sh");
+        ok.arg("-c").arg("echo '  Google Chrome 150.0.0.0  '");
         assert_eq!(
-            run_version_command(cmd, std::time::Duration::from_secs(5)).as_deref(),
+            run_version_command(ok, timeout).as_deref(),
             Some("Google Chrome 150.0.0.0")
         );
+
+        let mut blank = std::process::Command::new("/bin/sh");
+        blank.arg("-c").arg("printf '   \\n'");
+        assert_eq!(run_version_command(blank, timeout), None);
+
+        let mut failed = std::process::Command::new("/bin/sh");
+        failed.arg("-c").arg("echo nope; exit 1");
+        assert_eq!(run_version_command(failed, timeout), None);
     }
 }

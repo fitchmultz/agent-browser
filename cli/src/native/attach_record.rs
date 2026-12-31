@@ -297,16 +297,6 @@ mod tests {
     }
 
     #[test]
-    fn test_record_keeps_no_endpoint_or_headers() {
-        with_socket_dir(|| {
-            save("secret", &AttachVia::Cdp).unwrap();
-            let raw = fs::read_to_string(record_path("secret")).unwrap();
-            assert!(!raw.contains("ws://"), "{raw}");
-            assert!(!raw.contains("127.0.0.1"), "{raw}");
-        });
-    }
-
-    #[test]
     fn test_random_record_is_an_error_not_a_local_session() {
         with_socket_dir(|| {
             let path = record_path("broken");
@@ -387,7 +377,7 @@ mod tests {
     }
 
     #[test]
-    fn test_launch_is_allowed_only_without_an_attachment() {
+    fn test_launch_keeps_attachment_unless_explicitly_reset_or_cleared() {
         with_socket_dir(|| {
             assert!(
                 ensure_launch_keeps_attachment("s", &Connection::Local, LocalLaunch::Fallback)
@@ -413,6 +403,15 @@ mod tests {
             assert!(err.starts_with(ATTACH_REQUIRED_PREFIX), "{err}");
             assert!(err.contains("--cdp <endpoint>"), "{err}");
             assert!(err.contains("--session s close"), "{err}");
+            // An explicit reset back to a local browser is allowed, and keeps
+            // the record in place until the launch succeeds and clears it.
+            assert!(ensure_launch_keeps_attachment(
+                "s",
+                &Connection::Local,
+                LocalLaunch::Requested
+            )
+            .is_ok());
+            assert_eq!(load("s"), Ok(Some(AttachVia::Cdp)));
             // A close leaves the session free to launch a local browser.
             clear("s");
             assert!(
@@ -422,36 +421,20 @@ mod tests {
         });
     }
 
-    /// A command that names no target after a daemon restart is refused, so it
-    /// cannot drive a fresh local browser instead of the one it attached to.
-    /// The documented way back to a local browser is an explicit reset, which
-    /// is a switch the caller asked for and keeps the record's protection out
-    /// of the way.
     #[test]
-    fn a_requested_switch_to_local_is_not_refused_like_a_fallback() {
+    fn test_record_connection_strips_endpoint_and_clears_on_local() {
         with_socket_dir(|| {
-            save("s", &AttachVia::AutoConnect).unwrap();
-            let err =
-                ensure_launch_keeps_attachment("s", &Connection::Local, LocalLaunch::Fallback)
-                    .unwrap_err();
-            assert!(err.starts_with(ATTACH_REQUIRED_PREFIX), "{err}");
+            record_connection("s", &Connection::Cdp("ws://127.0.0.1:9222/secret".into())).unwrap();
+            assert_eq!(load("s"), Ok(Some(AttachVia::Cdp)));
+            let raw = fs::read_to_string(record_path("s")).unwrap();
             assert!(
-                ensure_launch_keeps_attachment("s", &Connection::Local, LocalLaunch::Requested)
-                    .is_ok(),
-                "an explicit reset back to a local browser is allowed"
+                !raw.contains("ws://") && !raw.contains("127.0.0.1") && !raw.contains("secret"),
+                "{raw}"
             );
-            // The record still protects the session until the switch's launch
-            // succeeds and clears it, so a failed switch keeps it.
-            assert_eq!(load("s"), Ok(Some(AttachVia::AutoConnect)));
-        });
-    }
 
-    #[test]
-    fn test_recording_a_local_connection_forgets_the_attachment() {
-        with_socket_dir(|| {
-            save("s", &AttachVia::Cdp).unwrap();
             record_connection("s", &Connection::Local).unwrap();
             assert_eq!(load("s"), Ok(None));
+
             record_connection("s", &Connection::Provider("browserbase".into())).unwrap();
             assert_eq!(
                 load("s"),

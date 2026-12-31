@@ -1,11 +1,11 @@
 //! The opt-in ceiling on concurrent session daemons.
 //!
 //! `stream status` starts a daemon without launching a browser, so these run
-//! without Chrome. Each test owns a socket directory and a HOME, and clears the
-//! inherited `AGENT_BROWSER_*` variables, so the cap comes only from what the
-//! test passes.
+//! without Chrome. Each test owns a socket directory and a HOME and starts
+//! with a clean environment, so the cap comes only from what the test passes.
 #![cfg(unix)]
 
+use super::{isolated_cli, shutdown_daemons, OwnedChild};
 use serde_json::Value;
 use std::fs;
 use std::os::unix::net::UnixStream;
@@ -16,7 +16,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::{Builder, TempDir};
 
-const BIN: &str = env!("CARGO_BIN_EXE_agent-browser");
 const TIMEOUT: Duration = Duration::from_secs(20);
 const LIMIT_PREFIX: &str = "Session limit reached";
 
@@ -39,17 +38,8 @@ impl Dir {
     /// A loaded round must not outlast its admitted daemons and see them idle
     /// out before the check. The fixture closes them; this limit is a backstop.
     fn command(&self, session: &str) -> Command {
-        let mut cmd = Command::new(BIN);
-        for (key, _) in std::env::vars_os() {
-            if key.to_string_lossy().starts_with("AGENT_BROWSER_") {
-                cmd.env_remove(key);
-            }
-        }
-        cmd.current_dir(self.tmp.path())
-            .env("HOME", self.tmp.path())
-            .env("AGENT_BROWSER_SOCKET_DIR", self.sockets())
-            .env("AGENT_BROWSER_IDLE_TIMEOUT_MS", "600000")
-            .env("NO_COLOR", "1")
+        let mut cmd = isolated_cli(self.home(), &self.sockets());
+        cmd.env("AGENT_BROWSER_IDLE_TIMEOUT_MS", "600000")
             .args(["--session", session]);
         cmd
     }
@@ -60,11 +50,7 @@ impl Dir {
 
     /// Starts (or reuses) a daemon without launching a browser.
     fn start(&self, session: &str) -> Output {
-        self.command(session)
-            .args(["stream", "status"])
-            .stdin(Stdio::null())
-            .output()
-            .unwrap()
+        self.start_with(session, &[])
     }
 
     fn start_with(&self, session: &str, extra: &[&str]) -> Output {
@@ -88,6 +74,21 @@ impl Dir {
             .stdin(Stdio::null())
             .output()
             .unwrap()
+    }
+
+    /// Signal tests own the actual daemon child, rather than signaling a PID
+    /// read from a file after the CLI has detached it.
+    fn capped_daemon(&self, session: &str, policy: Option<&Path>) -> OwnedChild {
+        let mut cmd = self.command(session);
+        cmd.env("AGENT_BROWSER_DAEMON", "1")
+            .env("AGENT_BROWSER_SESSION", session)
+            .env("AGENT_BROWSER_MAX_SESSIONS", "1");
+        if let Some(policy) = policy {
+            cmd.env("AGENT_BROWSER_ACTION_POLICY", policy);
+        }
+        let mut daemon = OwnedChild::spawn(&mut cmd);
+        daemon.wait_for_socket(&self.sockets().join(format!("{session}.sock")), TIMEOUT);
+        daemon
     }
 
     fn pid(&self, session: &str) -> Option<u32> {
@@ -114,8 +115,17 @@ impl Dir {
 
 impl Drop for Dir {
     fn drop(&mut self) {
-        let _ = self.close_all();
+        shutdown_daemons(&self.sockets());
     }
+}
+
+fn terminate_daemon(mut daemon: OwnedChild) {
+    let pid = i32::try_from(daemon.0.id()).unwrap();
+    assert!(pid > 0);
+    // SAFETY: This positive PID belongs to our own unreaped daemon child.
+    // No other code has its handle or can reap it while we send SIGTERM.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    wait_for(|| daemon.0.try_wait().unwrap().is_some());
 }
 
 fn read_pid(dir: &Path, session: &str) -> Option<u32> {
@@ -124,7 +134,7 @@ fn read_pid(dir: &Path, session: &str) -> Option<u32> {
         .and_then(|s| s.trim().parse().ok())
 }
 
-fn wait_for(cond: impl Fn() -> bool) {
+fn wait_for(mut cond: impl FnMut() -> bool) {
     let start = Instant::now();
     while !cond() {
         assert!(
@@ -152,10 +162,6 @@ fn assert_refused(output: &Output, quota: &str) {
         !dumped.contains("Daemon process exited during startup"),
         "an admission refusal is reported whole: {dumped}"
     );
-}
-
-fn kill(pid: u32, signal: i32) {
-    assert_eq!(unsafe { libc::kill(pid as i32, signal) }, 0);
 }
 
 #[test]
@@ -300,20 +306,16 @@ fn over_cap_replacement_is_refused_without_stopping() {
     assert!(dumped.contains("was left as is"), "{dumped}");
     assert_eq!(dir.pid("alpha"), Some(pid));
     assert!(dir.socket_accepts("alpha"));
-    assert!(
-        unsafe { libc::kill(pid as i32, 0) } == 0,
-        "the running daemon must not be stopped"
-    );
 }
 
 #[test]
 fn crashed_daemon_slot_is_reclaimed() {
     let dir = Dir::new();
-    assert!(dir.capped_start("alpha", "1").status.success());
-    let pid = dir.wait_for_pid("alpha");
-    // A killed daemon can linger unreaped; admission judges it by the image
-    // name and the socket, not by the pid alone, so it is already dead here.
-    kill(pid, libc::SIGKILL);
+    dir.capped_daemon("alpha", None).crash();
+    assert!(
+        dir.pid("alpha").is_some(),
+        "expected a stale PID record after the crash"
+    );
 
     let out = dir.capped_start("beta", "1");
 
@@ -331,12 +333,14 @@ fn crashed_daemon_slot_is_reclaimed() {
 fn reused_pid_record_is_not_counted() {
     let dir = Dir::new();
     fs::create_dir_all(dir.sockets()).unwrap();
-    let mut sleeper = Command::new("sleep")
-        .arg("30")
-        .stdin(Stdio::null())
-        .spawn()
-        .unwrap();
-    fs::write(dir.sockets().join("ghost.pid"), sleeper.id().to_string()).unwrap();
+    let mut sleeper = OwnedChild::spawn(
+        Command::new("sleep")
+            .env_clear()
+            .current_dir(dir.home())
+            .env("HOME", dir.home())
+            .arg("30"),
+    );
+    fs::write(dir.sockets().join("ghost.pid"), sleeper.0.id().to_string()).unwrap();
     fs::write(
         dir.sockets().join("ghost.version"),
         env!("CARGO_PKG_VERSION"),
@@ -346,8 +350,7 @@ fn reused_pid_record_is_not_counted() {
     let out = dir.capped_start("alpha", "1");
 
     assert!(out.status.success(), "{}", text(&out));
-    let _ = sleeper.kill();
-    let _ = sleeper.wait();
+    assert!(sleeper.0.try_wait().unwrap().is_none());
 }
 
 /// A socket that accepts counts even without a pid record, the way a daemon in
@@ -412,19 +415,8 @@ fn teardown_frees_slot() {
     wait_for(|| dir.pid("four").is_none());
 
     // SIGTERM
-    assert!(dir.capped_start("five", "1").status.success());
-    let pid = dir.wait_for_pid("five");
-    kill(pid, libc::SIGTERM);
-    // A daemon that the signal ends before it installs its handler exits
-    // without the cleanup that removes its files, so the pid file can outlive
-    // the process. Either way the next start reclaims what is left.
-    wait_for(|| dir.pid("five").is_none() || !pid_is_running(pid));
+    terminate_daemon(dir.capped_daemon("five", None));
     assert!(dir.capped_start("six", "1").status.success());
-}
-
-/// Whether a pid still names a running process.
-fn pid_is_running(pid: u32) -> bool {
-    unsafe { libc::kill(pid as i32, 0) == 0 }
 }
 
 /// A close is exempt from the cap: refusing it would block the cleanup a user
@@ -434,16 +426,12 @@ fn close_is_exempt_at_cap() {
     let dir = Dir::new();
     let policy = dir.home().join("deny-close.json");
     fs::write(&policy, r#"{"deny":["close"]}"#).unwrap();
-    assert!(dir
-        .capped_start_with("kept", "1", &["--action-policy", policy.to_str().unwrap()])
-        .status
-        .success());
-    let kept_pid = dir.wait_for_pid("kept");
+    let mut kept = dir.capped_daemon("kept", Some(&policy));
     let settings = dir.sockets().join("kept.settings");
     let stored = fs::read_to_string(&settings).unwrap();
     // The policy survives only the stored settings, so stop the daemon the way
     // a crash would.
-    kill(kept_pid, libc::SIGKILL);
+    kept.crash();
 
     assert!(dir.capped_start("working", "1").status.success());
 
@@ -466,23 +454,44 @@ fn close_all_processes_orphaned_settings_at_cap() {
     let dir = Dir::new();
     let policy = dir.home().join("deny-close.json");
     fs::write(&policy, r#"{"deny":["close"]}"#).unwrap();
-    assert!(dir
-        .capped_start_with("kept", "1", &["--action-policy", policy.to_str().unwrap()])
-        .status
-        .success());
-    let pid = dir.wait_for_pid("kept");
-    kill(pid, libc::SIGKILL);
-    assert!(dir.capped_start("working", "1").status.success());
+    dir.capped_daemon("kept", Some(&policy)).crash();
+    let settings = dir.sockets().join("kept.settings");
+    let stored = fs::read(&settings).unwrap();
+    // The live session is visited before orphans. Its close must park so
+    // that it still holds the only slot when close reaches "kept".
+    let out = dir.capped_start_with("working", "1", &["--confirm-actions", "close"]);
+    assert!(out.status.success(), "{}", text(&out));
 
-    let out = dir.close_all();
+    let out = dir
+        .command("cleanup")
+        .env("AGENT_BROWSER_MAX_SESSIONS", "1")
+        .args(["--json", "close", "--all"])
+        .output()
+        .unwrap();
 
     let dumped = text(&out);
-    assert!(dumped.contains("kept"), "{dumped}");
+    assert!(!out.status.success(), "{dumped}");
     assert!(!dumped.contains(LIMIT_PREFIX), "{dumped}");
+    let response: Value = serde_json::from_slice(&out.stdout).expect("json response");
+    assert_eq!(response["success"], false, "{response}");
+    let failed = response["data"]["failed"].as_array().expect("failed list");
     assert!(
-        dir.sockets().join("kept.settings").exists(),
-        "a denied close clears nothing"
+        failed.iter().any(|result| {
+            result["session"] == "kept"
+                && result["error"]
+                    .as_str()
+                    .is_some_and(|error| error.starts_with("Action 'close' denied by policy:"))
+        }),
+        "{response}"
     );
+    assert!(
+        failed.iter().any(|result| {
+            result["session"] == "working" && result["error"] == "close is waiting for confirmation"
+        }),
+        "{response}"
+    );
+    assert!(dir.socket_accepts("working"));
+    assert_eq!(fs::read(&settings).unwrap(), stored);
 }
 
 #[test]
@@ -670,7 +679,6 @@ fn close_exemption_is_refused_at_the_cap() {
         dir.sockets().join("parked.exempt").exists(),
         "a refused command clears nothing"
     );
-    stop_parked(&dir, "parked");
 }
 
 /// The exemption ends as soon as the session fits under the cap again.
@@ -689,7 +697,6 @@ fn close_exemption_is_cleared_when_the_session_fits() {
     );
     // The session is capped again: it holds the only slot.
     assert_refused(&dir.capped_start("other", "1"), "1 of 1");
-    stop_parked(&dir, "parked");
 }
 
 /// A close parked for a confirmation must always be completable: the `confirm`
@@ -759,7 +766,6 @@ fn parked_close_denial_completes_at_the_cap() {
         dir.socket_accepts("parked"),
         "a denied close leaves the session running"
     );
-    stop_parked(&dir, "parked");
 }
 
 /// While a session is replaced its daemon files are gone for a moment and its
@@ -828,23 +834,4 @@ fn parked_close(dir: &Dir) -> Output {
         .stdin(Stdio::null())
         .output()
         .unwrap()
-}
-
-/// Stops a session whose stored settings park every close, so the test leaves
-/// no daemon behind. Cleanup only: it never fails the test.
-fn stop_parked(dir: &Dir, session: &str) {
-    let Some(pid) = dir.pid(session) else {
-        return;
-    };
-    for signal in [libc::SIGTERM, libc::SIGKILL] {
-        unsafe {
-            libc::kill(pid as i32, signal);
-        }
-        for _ in 0..6 {
-            if dir.pid(session).is_none() {
-                return;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-    }
 }

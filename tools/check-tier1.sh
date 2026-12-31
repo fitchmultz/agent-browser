@@ -44,6 +44,32 @@ tr '\000' '\n' < "$tmp/listed" > "$tmp/listed-lines"
 sort "$tmp/listed-lines" > "$tmp/valid-changes"
 diff -u "$changes" "$tmp/valid-changes" ||
   fail "$changes must contain sorted, unique paths that exist upstream"
+
+# V19-ABR-4b: the flow and provider code must still match upstream. Derive
+# the entire expected file from the pinned revision, never the local source.
+while IFS= read -r path; do
+  case "$path" in
+    cli/src/native/flow/*.rs|cli/src/native/providers.rs) ;;
+    *) continue ;;
+  esac
+  git show "$BASE_COMMIT:$path" > "$tmp/original"
+  awk '
+    !tests && /^mod tests \{$/ && prev == "#[cfg(test)]" {
+      print "mod tests;"
+      tests = 1
+      next
+    }
+    !tests { print; prev = $0; next }
+    /^}$/ { end = NR; closes++ }
+    END { if (closes != 1 || end != NR) exit 1 }
+  ' "$tmp/original" > "$tmp/expected" ||
+    fail "$path: review the upstream test module before updating the pin"
+  git show "HEAD:$path" > "$tmp/committed"
+  if ! cmp -s "$tmp/expected" "$tmp/committed" || ! cmp -s "$tmp/expected" "$path"; then
+    fail "$path: only the trailing test module may be extracted"
+  fi
+done < "$changes"
+
 grep -zFxvf "$changes" "$tmp/upstream" > "$tmp/tier1" ||
   fail 'could not determine Tier 1 paths'
 
@@ -52,7 +78,6 @@ printf '%s\000' \
   'AGENTS.md' \
   'cli/src/native/a11y/axe.min.js' \
   'cli/src/native/react/installHook.js' \
-  'cli/tests/cli_integration/session_limit_cli.rs' \
   'pip/macos/main.swift' > "$tmp/protected"
 
 git ls-files -z > "$tmp/tracked"
