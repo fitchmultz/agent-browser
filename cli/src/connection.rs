@@ -1249,20 +1249,21 @@ pub(crate) fn open_lock_file(path: &Path) -> Result<fs::File, String> {
     Ok(file)
 }
 
-/// Whether a `close` has nothing to do: the session has no daemon to answer it
-/// and keeps no stored settings, which only a daemon can enforce. Holding the
-/// spawn lock makes the answer final, so a daemon another command starts at the
-/// same moment is not missed (issue #2709).
-///
-/// `cleanup` runs while that lock is still held, for callers that end the
-/// session in place. A daemon cannot start between the decision and the cleanup,
-/// so it never finds the tab binding and attach record already gone.
+/// Close in place only if no daemon or stored settings require a response.
+/// Hold both locks across cleanup so a publisher can't lose its binding or
+/// attach record. An empty session needs no cleanup or publication lock.
 pub fn close_without_daemon<F>(session: &str, cleanup: F) -> Result<bool, String>
 where
     F: FnOnce(),
 {
     let _lock = SpawnLock::acquire(session)?;
     let dir = get_socket_dir();
+    if SessionFile::ALL.iter().all(|file| {
+        *file == SessionFile::Lock || matches!(file.path_in(&dir, session).try_exists(), Ok(false))
+    }) && session_endpoint_stale(session)
+    {
+        return Ok(true);
+    }
     let _publication = SpawnLock::acquire_in(&dir, &publication_lock_name(session))?;
     if daemon_ready(session) {
         return Ok(false);
@@ -3359,6 +3360,7 @@ mod tests {
         let cleaned = std::cell::Cell::new(0);
         let cleanup = || cleaned.set(cleaned.get() + 1);
 
+        fs::write(SessionFile::Attach.path("idle"), "{}").unwrap();
         assert_eq!(close_without_daemon("idle", cleanup), Ok(true));
         assert_eq!(cleaned.get(), 1, "an idle close cleans up");
 

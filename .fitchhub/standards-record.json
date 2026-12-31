@@ -207,6 +207,12 @@
       "reason": "Tier 3 patched upstream file; preserving upstream module layout keeps merge diffs minimal."
     },
     {
+      "path": "cli/src/plugins.rs",
+      "maxBytes": 58896,
+      "maxLines": 1710,
+      "reason": "Tier 3 shell fixture fix only. Keep upstream production and test layout together until upstream fixes the executable race, the module fits, or ownership changes."
+    },
+    {
       "path": "cli/src/session_settings/tests.rs",
       "maxBytes": 101222,
       "maxLines": 2697,

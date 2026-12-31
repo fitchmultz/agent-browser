@@ -51,6 +51,7 @@ cli/src/native/webdriver/backend.rs
 cli/src/native/webdriver/driver.rs
 cli/src/output.rs
 cli/src/pip.rs
+cli/src/plugins.rs
 cli/src/session_settings/attach.rs
 cli/src/session_settings/plan.rs
 cli/src/session_settings/running.rs

@@ -43,7 +43,6 @@ cli/src/native/scroll_settle.rs size-exempt
 cli/src/native/webdriver/actions.rs size-exempt
 cli/src/native/webdriver/client.rs size-exempt
 cli/src/native/webmcp.rs size-exempt
-cli/src/plugins.rs size-exempt
 cli/src/poppy.rs size-exempt
 cli/src/read.rs size-exempt
 examples/eve/components/ai-elements/prompt-input.tsx size-exempt

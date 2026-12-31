@@ -1295,10 +1295,11 @@ mod tests {
     #[tokio::test]
     async fn resolve_credential_uses_configured_stdio_plugin() {
         use crate::test_utils::EnvGuard;
-        use std::os::unix::fs::PermissionsExt;
 
         let _guard = EnvGuard::new(&["AGENT_BROWSER_PLUGINS"]);
         let dir = tempfile::tempdir().unwrap();
+        // Run each fixture through sh. A concurrent fork can inherit the
+        // writer briefly, making direct execution fail with ETXTBSY on Linux.
         let plugin_path = dir.path().join("mock-credential-plugin");
         std::fs::write(
             &plugin_path,
@@ -1308,13 +1309,11 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"credential":{
 "#,
         )
         .unwrap();
-        let mut perms = std::fs::metadata(&plugin_path).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&plugin_path, perms).unwrap();
 
         let registry = serde_json::to_string(&vec![PluginConfig {
             name: "mock".to_string(),
-            command: plugin_path.to_string_lossy().to_string(),
+            command: "/bin/sh".to_string(),
+            args: vec![plugin_path.to_string_lossy().into_owned()],
             capabilities: vec![CAPABILITY_CREDENTIAL_READ.to_string()],
             ..PluginConfig::default()
         }])
@@ -1342,8 +1341,6 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"credential":{
     #[cfg(unix)]
     #[tokio::test]
     async fn credential_plugin_failure_does_not_echo_plugin_error() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let plugin_path = dir.path().join("mock-failing-credential-plugin");
         std::fs::write(
@@ -1354,13 +1351,11 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":false,"error":"secr
 "#,
         )
         .unwrap();
-        let mut perms = std::fs::metadata(&plugin_path).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&plugin_path, perms).unwrap();
 
         let plugins = vec![PluginConfig {
             name: "mock".to_string(),
-            command: plugin_path.to_string_lossy().to_string(),
+            command: "/bin/sh".to_string(),
+            args: vec![plugin_path.to_string_lossy().into_owned()],
             capabilities: vec![CAPABILITY_CREDENTIAL_READ.to_string()],
             ..PluginConfig::default()
         }];
@@ -1388,8 +1383,6 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":false,"error":"secr
         capability: &str,
         response: &str,
     ) -> PluginConfig {
-        use std::os::unix::fs::PermissionsExt;
-
         let response_path = dir.join(format!("{name}.json"));
         std::fs::write(&response_path, response).unwrap();
         let plugin_path = dir.join(name);
@@ -1401,13 +1394,11 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":false,"error":"secr
             ),
         )
         .unwrap();
-        let mut perms = std::fs::metadata(&plugin_path).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&plugin_path, perms).unwrap();
 
         PluginConfig {
             name: name.to_string(),
-            command: plugin_path.to_string_lossy().to_string(),
+            command: "/bin/sh".to_string(),
+            args: vec![plugin_path.to_string_lossy().into_owned()],
             capabilities: vec![capability.to_string()],
             ..PluginConfig::default()
         }
@@ -1571,8 +1562,6 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":false,"error":"secr
     #[cfg(unix)]
     #[tokio::test]
     async fn plugin_protocol_error_obeys_redaction_setting() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let plugin_path = dir.path().join("fixture-plugin");
         std::fs::write(
@@ -1583,13 +1572,11 @@ printf '%s' '{"protocol":"fixture-invalid-v0","success":false,"error":"fixture d
 "#,
         )
         .unwrap();
-        let mut perms = std::fs::metadata(&plugin_path).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&plugin_path, perms).unwrap();
 
         let plugin = PluginConfig {
             name: "fixture".to_string(),
-            command: plugin_path.to_string_lossy().to_string(),
+            command: "/bin/sh".to_string(),
+            args: vec![plugin_path.to_string_lossy().into_owned()],
             ..PluginConfig::default()
         };
         let redacted = invoke_plugin_process(&plugin, json!({}), 5, PluginErrorPolicy::Redacted)
@@ -1609,8 +1596,6 @@ printf '%s' '{"protocol":"fixture-invalid-v0","success":false,"error":"fixture d
     #[cfg(unix)]
     #[tokio::test]
     async fn browser_provider_plugin_returns_cdp_connection() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let plugin_path = dir.path().join("mock-browser-plugin");
         std::fs::write(
@@ -1621,13 +1606,11 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
 "#,
         )
         .unwrap();
-        let mut perms = std::fs::metadata(&plugin_path).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&plugin_path, perms).unwrap();
 
         let plugins = vec![PluginConfig {
             name: "browserbox".to_string(),
-            command: plugin_path.to_string_lossy().to_string(),
+            command: "/bin/sh".to_string(),
+            args: vec![plugin_path.to_string_lossy().into_owned()],
             capabilities: vec![CAPABILITY_BROWSER_PROVIDER.to_string()],
             ..PluginConfig::default()
         }];
@@ -1648,8 +1631,6 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
     #[cfg(unix)]
     #[tokio::test]
     async fn launch_mutator_plugin_returns_launch_changes() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let plugin_path = dir.path().join("mock-launch-plugin");
         std::fs::write(
@@ -1660,13 +1641,11 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"launch":{"arg
 "#,
         )
         .unwrap();
-        let mut perms = std::fs::metadata(&plugin_path).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&plugin_path, perms).unwrap();
 
         let plugins = vec![PluginConfig {
             name: "stealth".to_string(),
-            command: plugin_path.to_string_lossy().to_string(),
+            command: "/bin/sh".to_string(),
+            args: vec![plugin_path.to_string_lossy().into_owned()],
             capabilities: vec![CAPABILITY_LAUNCH_MUTATE.to_string()],
             ..PluginConfig::default()
         }];
@@ -1688,8 +1667,6 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"launch":{"arg
     #[cfg(unix)]
     #[tokio::test]
     async fn timed_out_plugin_is_killed() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let marker_path = dir.path().join("plugin-finished");
         let plugin_path = dir.path().join("mock-slow-plugin");
@@ -1703,14 +1680,14 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
 "#,
         )
         .unwrap();
-        let mut perms = std::fs::metadata(&plugin_path).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&plugin_path, perms).unwrap();
 
         let plugin = PluginConfig {
             name: "slow".to_string(),
-            command: plugin_path.to_string_lossy().to_string(),
-            args: vec![marker_path.to_string_lossy().to_string()],
+            command: "/bin/sh".to_string(),
+            args: vec![
+                plugin_path.to_string_lossy().into_owned(),
+                marker_path.to_string_lossy().into_owned(),
+            ],
             capabilities: vec![CAPABILITY_COMMAND_RUN.to_string()],
             ..PluginConfig::default()
         };
