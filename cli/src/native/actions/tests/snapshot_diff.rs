@@ -1,5 +1,4 @@
 use super::super::*;
-use crate::native::cdp::types::{AXNode, AXValue};
 use tokio::net::TcpListener;
 
 #[tokio::test]

@@ -125,20 +125,32 @@ fn closed_stderr_does_not_replace_the_runtime_reactor() {
 }
 
 #[cfg(unix)]
+fn run_signal_test_in_child(test: &str) -> bool {
+    const CHILD: &str = "TEST_DAEMON_SIGNAL_CHILD";
+    if env::var_os(CHILD).is_some() {
+        return false;
+    }
+    let (_, module) = module_path!().split_once("::").unwrap();
+    let name = format!("{module}::{test}");
+    let output = process::Command::new(env::current_exe().unwrap())
+        .args(["--exact", &name])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{name}:\n{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
+}
+
+#[cfg(unix)]
 #[test]
 fn sigterm_survives_concurrent_daemon_activity() {
     // Never deliver a real shutdown signal to a shared test process.
-    const CHILD: &str = "TEST_DAEMON_SIGNAL_CHILD";
-    if env::var_os(CHILD).is_none() {
-        let status = process::Command::new(env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "native::daemon::tests::sigterm_survives_concurrent_daemon_activity",
-            ])
-            .env(CHILD, "1")
-            .status()
-            .unwrap();
-        assert!(status.success());
+    if run_signal_test_in_child("sigterm_survives_concurrent_daemon_activity") {
         return;
     }
     crate::build_daemon_runtime().block_on(async {
@@ -177,17 +189,7 @@ fn sigterm_survives_concurrent_daemon_activity() {
 #[test]
 fn sigchld_leaves_unrelated_child_status_for_its_owner() {
     // Isolate SIGCHLD from other tests' child processes.
-    const CHILD: &str = "TEST_DAEMON_REAP_CHILD";
-    if env::var_os(CHILD).is_none() {
-        let status = process::Command::new(env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "native::daemon::tests::sigchld_leaves_unrelated_child_status_for_its_owner",
-            ])
-            .env(CHILD, "1")
-            .status()
-            .unwrap();
-        assert!(status.success());
+    if run_signal_test_in_child("sigchld_leaves_unrelated_child_status_for_its_owner") {
         return;
     }
 

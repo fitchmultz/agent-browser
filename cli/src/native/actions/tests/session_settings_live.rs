@@ -2,9 +2,7 @@ use super::super::*;
 use super::support::{
     attached_firefox_state, isolated_state, patch_with, provider_plugins, set_to,
 };
-use crate::native::bidi::session::tests::fake_session;
 use crate::test_utils::EnvGuard;
-use tokio::net::TcpListener;
 
 #[test]
 fn test_launch_envelope_patch_names_what_the_command_sets() {

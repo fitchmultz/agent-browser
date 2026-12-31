@@ -1,6 +1,5 @@
 use super::super::*;
 use super::support::{bare_cdp_server, isolated_state, pending_browser_use_session, IsolatedEnv};
-use crate::native::bidi::session::tests::fake_session;
 use crate::test_utils::EnvGuard;
 use tokio::net::TcpListener;
 

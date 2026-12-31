@@ -357,7 +357,8 @@ async fn background_creation_and_switch_only_focus_on_request() {
 #[tokio::test]
 async fn background_discarded_tab_error_preserves_selection() {
     let (url, activations) =
-        start_mock_cdp_connect(vec![("LIVE", true), ("DISCARDED", false)], true).await;
+        super::attach::start_mock_cdp_connect(vec![("LIVE", true), ("DISCARDED", false)], true)
+            .await;
     let mut mgr = BrowserManager::connect_cdp_with_tls(&url, &Default::default(), true)
         .await
         .unwrap();

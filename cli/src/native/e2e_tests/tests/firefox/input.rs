@@ -8,6 +8,7 @@ use super::{
     firefox_data_url, firefox_eval, firefox_fixture, firefox_frame_page, firefox_log, firefox_ok,
     firefox_open, firefox_ref, firefox_reflow_page, firefox_scaled_frame_box,
     firefox_test_environment, launch_firefox, required_firefox_binary, REFLOW_FRAME_STYLE,
+    SCALED_FRAME_COVER, SCALED_FRAME_STYLE,
 };
 
 #[tokio::test]

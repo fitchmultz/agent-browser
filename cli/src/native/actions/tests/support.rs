@@ -1,5 +1,4 @@
 use super::super::*;
-use crate::native::bidi::session::tests::fake_session;
 use crate::test_utils::EnvGuard;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;

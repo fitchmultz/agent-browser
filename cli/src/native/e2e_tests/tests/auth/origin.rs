@@ -3,7 +3,7 @@ use serde_json::json;
 use crate::native::actions::{execute_command, DaemonState};
 
 use super::super::super::{assert_success, get_data};
-use super::super::{current_url, isolated_browser_home};
+use super::super::isolated_browser_home;
 use super::start_auth_login_origin_guard_server;
 
 #[tokio::test]

@@ -1,5 +1,5 @@
 use super::{args, argv, default_flags};
-use crate::commands::{parse_command, ParseError};
+use crate::commands::{is_top_level_command, parse_command, ParseError};
 use crate::flags::Flags;
 use serde_json::{json, Value};
 

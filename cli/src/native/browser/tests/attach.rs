@@ -949,7 +949,7 @@ async fn cdp_attach_live_low_index_returns_before_a_silent_high_index() {
 /// it (only when `revive_on_activate`). Returns the ws URL and a counter of
 /// `Target.activateTarget` calls, so a test can assert a discarded tab is
 /// only reactivated when there is no live tab to fall back to.
-async fn start_mock_cdp_connect(
+pub(super) async fn start_mock_cdp_connect(
     targets: Vec<(&'static str, bool)>,
     revive_on_activate: bool,
 ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {

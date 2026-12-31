@@ -524,42 +524,50 @@ fn auth_profile_names_are_validated() {
     }
 }
 
-#[tokio::test]
-async fn test_auth_save_and_show() {
+#[test]
+fn saved_profile_keeps_the_password_out_of_public_metadata() {
     use super::auth;
     let _key_guard = TestKeyGuard::new();
-    let result = auth::auth_save(
+    auth::auth_save(
         "parity-roundtrip",
         "https://example.com",
         "user",
-        "pass",
+        "private-password",
         Some("input#user"),
         None,
         None,
-    );
-    assert!(result.is_ok());
-
-    let show = auth::auth_show("parity-roundtrip");
-    assert!(show.is_ok());
-    let data = show.unwrap();
+    )
+    .unwrap();
+    let data = auth::auth_show("parity-roundtrip").unwrap();
     assert_eq!(data["profile"]["username"], "user");
     assert_eq!(data["profile"]["usernameSelector"], "input#user");
 
-    let full = auth::credentials_get_full("parity-roundtrip");
-    assert!(full.is_ok());
-    assert_eq!(full.unwrap().password, "pass");
-
-    // Cleanup
-    let _ = auth::credentials_delete("parity-roundtrip");
+    assert!(!data.to_string().contains("private-password"));
+    let full = auth::credentials_get_full("parity-roundtrip").unwrap();
+    assert_eq!(full.password, "private-password");
 }
 
 #[tokio::test]
-async fn test_state_clean_action() {
+async fn state_clean_only_removes_expired_session_files() {
     let _guard = TestKeyGuard::new();
+    let dir = super::state::get_sessions_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 86_400);
+    for file in ["expired.json.enc", "unrelated.txt"] {
+        std::fs::File::create(dir.join(file))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+    std::fs::write(dir.join("recent.json"), "{}").unwrap();
     let mut state = DaemonState::new();
-    let cmd = json!({ "action": "state_clean", "id": "clean-1", "days": 30 });
+    let cmd = json!({ "action": "state_clean", "id": "clean-1", "days": 1 });
     let result = execute_command(&cmd, &mut state).await;
-    assert_eq!(result["success"], true);
+    assert_eq!(result["data"]["cleaned"], 1, "{result}");
+    assert_eq!(result["data"]["keptCount"], 1);
+    assert!(!dir.join("expired.json.enc").exists());
+    assert!(dir.join("recent.json").exists());
+    assert!(dir.join("unrelated.txt").exists());
 }
 
 #[test]
