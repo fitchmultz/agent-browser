@@ -10,7 +10,7 @@ This fork applies [Agentic Engineering Baseline v1.8](https://fitchhub.com/stand
 
 ## Fork-owned JavaScript
 
-The pin verifier (`tools/check-pins.mjs`), its tests (`test/check-pins.test.mjs`), and the compiler-comment rule (`tools/oxlint-compiler-comments.mjs`) use Oxfmt, type-aware Oxlint with tsrs, and TypeScript with `checkJs` and `strict` enabled. The compiler-comment rule catches TypeScript directives that disable checks in JavaScript. The checks select these files explicitly, so upstream packages, scripts, and tests keep their own configuration. The Baseline v1.8 waiver validator (`tools/check-waivers.mjs`) remains a verbatim copy of the published tool and runs as a separate CI check.
+The pin verifier (`tools/check-pins.mjs`), its tests (`test/check-pins.test.mjs`), and the compiler-comment rule (`tools/oxlint-compiler-comments.mjs`) use Oxfmt, type-aware Oxlint with tsrs, and TypeScript with `checkJs` and `strict` enabled. The compiler-comment rule catches TypeScript directives that disable checks in JavaScript. The checks select these files explicitly, and Oxfmt also checks the three configuration files for this gate. Upstream packages, scripts, and tests keep their own configuration. The Baseline v1.8 waiver validator (`tools/check-waivers.mjs`) remains a verbatim copy of the published tool and runs as a separate CI check.
 
 From the repo root, run `pnpm install --frozen-lockfile --ignore-scripts --filter .` to install the verifier dependencies. Run `pnpm run check:fork-js` for the same static checks as CI, `sh tools/check-pins.sh` to verify the repository pins, and `node --test test/check-pins.test.mjs` to exercise the verifier tests.
 

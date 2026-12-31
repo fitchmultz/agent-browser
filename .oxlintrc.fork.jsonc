@@ -298,7 +298,9 @@
             "checkThenables": true,
             "ignoreIIFE": false,
             "ignoreVoid": false,
-            "allowForKnownSafeCalls": [{ "from": "package", "package": "node:test", "name": "nodeTest" }],
+            "allowForKnownSafeCalls": [
+              { "from": "package", "package": "node:test", "name": "nodeTest" },
+            ],
             "allowForKnownSafePromises": [],
           },
         ],

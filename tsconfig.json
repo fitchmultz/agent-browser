@@ -26,5 +26,9 @@
     "noCheck": false,
     "lib": ["ES2025", "ESNext.Disposable"]
   },
-  "files": ["tools/check-pins.mjs", "tools/oxlint-compiler-comments.mjs", "test/check-pins.test.mjs"]
+  "files": [
+    "tools/check-pins.mjs",
+    "tools/oxlint-compiler-comments.mjs",
+    "test/check-pins.test.mjs"
+  ]
 }
