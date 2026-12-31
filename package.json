@@ -29,6 +29,7 @@
     "build:docker": "docker build --platform linux/amd64 -t agent-browser-builder -f docker/Dockerfile.build .",
     "release": "npm run version:sync && npm run build:all-platforms && npm publish",
     "postinstall": "node scripts/postinstall.js",
+    "check:fork-js": "oxfmt -c .oxfmtrc.fork.json --check tools/check-pins.mjs tools/oxlint-compiler-comments.mjs test/check-pins.test.mjs && oxlint -c .oxlintrc.fork.jsonc tools/check-pins.mjs tools/oxlint-compiler-comments.mjs test/check-pins.test.mjs && tsc -p tsconfig.json",
     "test:launcher": "node --test test/launcher.test.mjs test/install.test.mjs test/react-renders.test.mjs",
     "build:dashboard": "cd packages/dashboard && pnpm build",
     "build:pip": "bash scripts/build-pip.sh",
@@ -60,7 +61,13 @@
     "@agent-browser/cli-linux-arm64-musl": "workspace:*"
   },
   "devDependencies": {
+    "@oxlint/plugins": "1.100.0",
+    "@types/node": "26.6.12",
     "dockerfile-ast": "0.7.1",
+    "oxfmt": "0.85.0",
+    "oxlint": "1.100.0",
+    "tsrs": "7.1.0",
+    "typescript": "7.1.2",
     "yaml": "2.9.1"
   }
 }
