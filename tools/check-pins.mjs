@@ -2,20 +2,28 @@
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { DockerfileParser } from "dockerfile-ast";
-import { isAlias, isMap, isScalar, isSeq, LineCounter, parseDocument } from "yaml";
+import { isAlias, isMap, isNode, isScalar, isSeq, LineCounter, parseDocument } from "yaml";
 
 const COMMIT_SHA_RE = /^[0-9a-f]{40}$/;
 const IMAGE_DIGEST_RE = /@sha256:[0-9a-f]{64}$/;
 const SHA256_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 
+/**
+ * @param {unknown} node
+ * @param {LineCounter} lineCounter
+ */
 function lineOf(node, lineCounter) {
-  const offset = node?.range?.[0];
+  const offset = isNode(node) ? node.range?.[0] : undefined;
   if (typeof offset === "number") {
     return lineCounter.linePos(offset).line;
   }
   return 1;
 }
 
+/**
+ * @param {unknown} node
+ * @param {import("yaml").Document} doc
+ */
 function resolveNode(node, doc) {
   let current = node;
   const seen = new Set();
@@ -29,6 +37,13 @@ function resolveNode(node, doc) {
   return current;
 }
 
+/**
+ * @param {string} filePath
+ * @param {unknown} node
+ * @param {import("yaml").Document} doc
+ * @param {LineCounter} lineCounter
+ * @param {string[]} errors
+ */
 function checkUsesValue(filePath, node, doc, lineCounter, errors) {
   const resolved = resolveNode(node, doc);
   const line = lineOf(node, lineCounter);
@@ -61,6 +76,14 @@ function checkUsesValue(filePath, node, doc, lineCounter, errors) {
   }
 }
 
+/**
+ * @param {string} filePath
+ * @param {string} label
+ * @param {unknown} node
+ * @param {import("yaml").Document} doc
+ * @param {LineCounter} lineCounter
+ * @param {string[]} errors
+ */
 function checkContainerImage(filePath, label, node, doc, lineCounter, errors) {
   const resolved = resolveNode(node, doc);
   const line = lineOf(node, lineCounter);
@@ -96,16 +119,59 @@ function checkContainerImage(filePath, label, node, doc, lineCounter, errors) {
   errors.push(`${filePath}:${line}: invalid ${label} definition`);
 }
 
+/**
+ * @param {string} filePath
+ * @param {import("yaml").YAMLMap} job
+ * @param {import("yaml").Document} doc
+ * @param {LineCounter} lineCounter
+ * @param {string[]} errors
+ */
+function checkWorkflowJob(filePath, job, doc, lineCounter, errors) {
+  const jobUses = job.get("uses", true);
+  if (jobUses) {
+    checkUsesValue(filePath, jobUses, doc, lineCounter, errors);
+  }
+
+  const container = job.get("container", true);
+  if (container) {
+    checkContainerImage(filePath, "container", container, doc, lineCounter, errors);
+  }
+
+  const services = resolveNode(job.get("services", true), doc);
+  if (isMap(services)) {
+    for (const svcPair of services.items) {
+      const svcName = isScalar(svcPair.key) ? String(svcPair.key.value) : "service";
+      checkContainerImage(filePath, `service ${svcName}`, svcPair.value, doc, lineCounter, errors);
+    }
+  }
+
+  const steps = resolveNode(job.get("steps", true), doc);
+  if (isSeq(steps)) {
+    for (const stepItem of steps.items) {
+      const step = resolveNode(stepItem, doc);
+      if (!isMap(step)) {
+        continue;
+      }
+      const stepUses = step.get("uses", true);
+      if (stepUses) {
+        checkUsesValue(filePath, stepUses, doc, lineCounter, errors);
+      }
+    }
+  }
+}
+
+/**
+ * @param {string} filePath
+ * @param {string} content
+ * @returns {string[]}
+ */
 export function checkWorkflowContent(filePath, content) {
-  const errors = [];
   const lineCounter = new LineCounter();
   const doc = parseDocument(content, { lineCounter });
-
-  for (const err of doc.errors) {
-    const pos = err.pos?.[0];
-    const line = typeof pos === "number" ? lineCounter.linePos(pos).line : 1;
-    errors.push(`${filePath}:${line}: YAML parse error: ${err.message}`);
-  }
+  const errors = doc.errors.map((err) => {
+    const line = lineCounter.linePos(err.pos[0]).line;
+    return `${filePath}:${line}: YAML parse error: ${err.message}`;
+  });
   if (errors.length > 0) {
     return errors;
   }
@@ -123,46 +189,19 @@ export function checkWorkflowContent(filePath, content) {
 
   for (const pair of jobs.items) {
     const job = resolveNode(pair.value, doc);
-    if (!isMap(job)) {
-      continue;
-    }
-
-    const jobUses = job.get("uses", true);
-    if (jobUses) {
-      checkUsesValue(filePath, jobUses, doc, lineCounter, errors);
-    }
-
-    const container = job.get("container", true);
-    if (container) {
-      checkContainerImage(filePath, "container", container, doc, lineCounter, errors);
-    }
-
-    const services = resolveNode(job.get("services", true), doc);
-    if (isMap(services)) {
-      for (const svcPair of services.items) {
-        const svcName = isScalar(svcPair.key) ? String(svcPair.key.value) : "service";
-        checkContainerImage(filePath, `service ${svcName}`, svcPair.value, doc, lineCounter, errors);
-      }
-    }
-
-    const steps = resolveNode(job.get("steps", true), doc);
-    if (isSeq(steps)) {
-      for (const stepItem of steps.items) {
-        const step = resolveNode(stepItem, doc);
-        if (!isMap(step)) {
-          continue;
-        }
-        const stepUses = step.get("uses", true);
-        if (stepUses) {
-          checkUsesValue(filePath, stepUses, doc, lineCounter, errors);
-        }
-      }
+    if (isMap(job)) {
+      checkWorkflowJob(filePath, job, doc, lineCounter, errors);
     }
   }
 
   return errors;
 }
 
+/**
+ * @param {string} filePath
+ * @param {string} content
+ * @returns {string[]}
+ */
 export function checkDockerfileContent(filePath, content) {
   const errors = [];
   const dockerfile = DockerfileParser.parse(content);
@@ -171,14 +210,14 @@ export function checkDockerfileContent(filePath, content) {
   for (const from of dockerfile.getFROMs()) {
     const line = from.getRange().start.line + 1;
     const image = from.getImage();
-    if (!image) {
+    if (image === null || image === "") {
       errors.push(`${filePath}:${line}: malformed FROM instruction`);
       continue;
     }
     const lower = image.toLowerCase();
     if (lower !== "scratch" && !stages.has(lower)) {
       const digest = from.getImageDigest();
-      if (!digest) {
+      if (digest === null || digest === "") {
         errors.push(
           `${filePath}:${line}: unpinned FROM image: ${image} (expected @sha256:<64-hex-digest>)`,
         );
@@ -187,7 +226,7 @@ export function checkDockerfileContent(filePath, content) {
       }
     }
     const stage = from.getBuildStage();
-    if (stage) {
+    if (stage !== null && stage !== "") {
       stages.add(stage.toLowerCase());
     }
   }
@@ -195,12 +234,16 @@ export function checkDockerfileContent(filePath, content) {
   return errors;
 }
 
+/**
+ * @param {string} dir
+ * @param {(name: string) => boolean} predicate
+ */
 function listMatchingFiles(dir, predicate) {
   let entries;
   try {
     entries = readdirSync(dir, { withFileTypes: true });
   } catch (err) {
-    if (err && err.code === "ENOENT") {
+    if (err instanceof Error && "code" in err && err.code === "ENOENT") {
       return [];
     }
     throw err;
@@ -211,6 +254,10 @@ function listMatchingFiles(dir, predicate) {
     .sort();
 }
 
+/**
+ * @param {string} rootDir
+ * @returns {string[]}
+ */
 export function checkRepository(rootDir) {
   const errors = [];
 
@@ -244,18 +291,19 @@ export function checkRepository(rootDir) {
   return errors;
 }
 
+/** @param {string[]} argv */
 function parseArgs(argv) {
   let rootDir = path.resolve(import.meta.dirname, "..");
-  for (let i = 0; i < argv.length; i += 1) {
-    if (argv[i] === "--root") {
-      if (i + 1 >= argv.length) {
-        throw new Error("Option --root requires a value.");
-      }
-      rootDir = path.resolve(argv[i + 1]);
-      i += 1;
-    } else {
-      throw new Error(`Unknown argument: ${argv[i]}`);
+  const args = argv.values();
+  for (const arg of args) {
+    if (arg !== "--root") {
+      throw new Error(`Unknown argument: ${arg}`);
     }
+    const next = args.next();
+    if (next.done) {
+      throw new Error("Option --root requires a value.");
+    }
+    rootDir = path.resolve(next.value);
   }
   return rootDir;
 }

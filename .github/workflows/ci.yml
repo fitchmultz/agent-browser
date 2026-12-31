@@ -34,6 +34,9 @@ jobs:
       - name: Install root verifier dependencies
         run: pnpm install --frozen-lockfile --ignore-scripts --filter .
 
+      - name: Check fork-owned JavaScript
+        run: pnpm run check:fork-js
+
       - name: Verify and run actionlint and ShellCheck
         run: |
           set -euo pipefail
