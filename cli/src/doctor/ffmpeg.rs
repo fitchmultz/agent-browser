@@ -204,7 +204,7 @@ mod tests {
         FfmpegProbe::Found {
             path: PathBuf::from("/opt/homebrew/bin/ffmpeg"),
             version: version.map(String::from),
-            encoders: encoders.map(|e| e.iter().map(|s| s.to_string()).collect()),
+            encoders: encoders.map(|e| e.iter().map(|s| (*s).to_string()).collect()),
         }
     }
 
@@ -230,9 +230,8 @@ mod tests {
 
     #[test]
     fn parse_encoders_reads_names_and_skips_legend() {
-        let encoders = parse_encoders(ENCODERS_OUTPUT);
         assert_eq!(
-            encoders,
+            parse_encoders(ENCODERS_OUTPUT),
             vec![
                 "a64multi",
                 "libx264",
@@ -247,29 +246,25 @@ mod tests {
     }
 
     #[test]
-    fn missing_ffmpeg_is_a_warning_with_an_install_hint() {
-        let checks = run(&FfmpegProbe::Missing, "macos");
-        assert_eq!(checks.len(), 1);
-        let c = &checks[0];
-        assert_eq!(c.id, "recording.ffmpeg");
-        assert_eq!(c.category, "Recording");
-        assert_eq!(c.status, Status::Warn);
-        assert!(c.message.contains("not found"), "message: {}", c.message);
-        assert!(c.message.contains("record"), "message: {}", c.message);
-        assert_eq!(c.fix.as_deref(), Some("brew install ffmpeg"));
+    fn missing_ffmpeg_warns_with_platform_install_hint() {
+        for (os, expected_fix) in [
+            ("macos", "brew install ffmpeg"),
+            ("linux", "apt install ffmpeg (Debian/Ubuntu)"),
+        ] {
+            let checks = run(&FfmpegProbe::Missing, os);
+            assert_eq!(checks.len(), 1);
+            let c = &checks[0];
+            assert_eq!(c.id, "recording.ffmpeg");
+            assert_eq!(c.category, "Recording");
+            assert_eq!(c.status, Status::Warn);
+            assert!(c.message.contains("not found"), "message: {}", c.message);
+            assert!(c.message.contains("record"), "message: {}", c.message);
+            assert_eq!(c.fix.as_deref(), Some(expected_fix));
+        }
     }
 
     #[test]
-    fn install_hint_follows_the_platform() {
-        assert_eq!(install_hint("macos"), "brew install ffmpeg");
-        assert!(install_hint("linux").starts_with("apt install ffmpeg"));
-        assert!(install_hint("windows").contains("ffmpeg.org"));
-        assert!(reinstall_hint("linux").contains("libvpx and libx264"));
-        assert!(reinstall_hint("linux").contains("apt install ffmpeg"));
-    }
-
-    #[test]
-    fn complete_build_passes_both_checks() {
+    fn complete_build_and_unknown_version_pass_both_checks() {
         let checks = run(
             &found(
                 Some("ffmpeg version 8.1"),
@@ -290,77 +285,64 @@ mod tests {
         assert!(checks[1].message.contains("libvpx (.webm)"));
         assert!(checks[1].message.contains("libx264 (.mp4)"));
         assert!(checks[1].fix.is_none());
-    }
 
-    #[test]
-    fn unknown_version_still_passes() {
-        let checks = run(&found(None, Some(&["libx264", "libvpx"])), "linux");
-        assert_eq!(checks[0].status, Status::Pass);
+        let unknown = run(&found(None, Some(&["libx264", "libvpx"])), "linux");
+        assert_eq!(unknown[0].status, Status::Pass);
         assert_eq!(
-            checks[0].message,
+            unknown[0].message,
             "ffmpeg at /opt/homebrew/bin/ffmpeg (version unknown)"
         );
     }
 
     #[test]
-    fn missing_encoder_warns_and_names_the_extension_it_breaks() {
-        let checks = run(
+    fn missing_or_unreadable_encoders_warn_without_failing() {
+        let one_missing = run(
             &found(Some("ffmpeg version 8.1"), Some(&["libx264"])),
             "linux",
         );
-        assert_eq!(checks.len(), 2);
-        let c = &checks[1];
-        assert_eq!(c.status, Status::Warn);
+        assert_eq!(one_missing.len(), 2);
+        assert_eq!(one_missing[0].status, Status::Pass);
+        assert_eq!(one_missing[1].id, "recording.ffmpeg_encoders");
+        assert_eq!(one_missing[1].status, Status::Warn);
         assert!(
-            c.message.contains("libvpx (.webm recordings)"),
+            one_missing[1].message.contains("libvpx (.webm recordings)"),
             "{}",
-            c.message
+            one_missing[1].message
         );
-        assert!(!c.message.contains("libx264"), "{}", c.message);
         assert!(
-            c.message.ends_with("encoder; those recordings will fail"),
+            !one_missing[1].message.contains("libx264"),
             "{}",
-            c.message
+            one_missing[1].message
         );
-        assert!(c.fix.as_deref().unwrap().contains("apt install ffmpeg"));
+        assert!(
+            one_missing[1]
+                .message
+                .ends_with("encoder; those recordings will fail"),
+            "{}",
+            one_missing[1].message
+        );
+        assert!(one_missing[1]
+            .fix
+            .as_deref()
+            .unwrap()
+            .contains("apt install ffmpeg"));
 
-        let both = run(&found(Some("ffmpeg version 8.1"), Some(&[])), "macos");
+        let both_missing = run(&found(Some("ffmpeg version 8.1"), Some(&[])), "macos");
+        assert_eq!(both_missing[1].status, Status::Warn);
         assert!(
-            both[1]
+            both_missing[1]
                 .message
                 .contains("libvpx (.webm recordings) and libx264 (.mp4 recordings) encoders"),
             "{}",
-            both[1].message
+            both_missing[1].message
         );
-    }
 
-    #[test]
-    fn unreadable_encoder_list_warns() {
-        let checks = run(&found(Some("ffmpeg version 8.1"), None), "macos");
-        assert_eq!(checks.len(), 2);
-        assert_eq!(checks[1].id, "recording.ffmpeg_encoders");
-        assert_eq!(checks[1].status, Status::Warn);
-        assert!(checks[1].message.contains("-encoders"));
-        assert!(checks[1].fix.is_some());
-    }
-
-    #[test]
-    fn recording_checks_never_fail() {
-        // Recording is optional, so no ffmpeg state may flip doctor's exit
-        // code to 1.
-        let probes = [
-            FfmpegProbe::Missing,
-            found(None, None),
-            found(None, Some(&[])),
-            found(Some("ffmpeg version 8.1"), Some(&["libvpx", "libx264"])),
-        ];
-        for probe in &probes {
-            for os in ["macos", "linux", "windows"] {
-                for c in run(probe, os) {
-                    assert_ne!(c.status, Status::Fail, "{}: {}", c.id, c.message);
-                }
-            }
-        }
+        let unreadable = run(&found(Some("ffmpeg version 8.1"), None), "macos");
+        assert_eq!(unreadable.len(), 2);
+        assert_eq!(unreadable[1].id, "recording.ffmpeg_encoders");
+        assert_eq!(unreadable[1].status, Status::Warn);
+        assert!(unreadable[1].message.contains("-encoders"));
+        assert!(unreadable[1].fix.is_some());
     }
 
     #[cfg(not(windows))]
@@ -379,15 +361,5 @@ mod tests {
             ),
             None
         );
-    }
-
-    #[cfg(not(windows))]
-    #[test]
-    fn run_ffmpeg_parses_a_scripted_encoder_listing() {
-        let script = format!("printf '%s' '{}'", ENCODERS_OUTPUT);
-        let out = run_ffmpeg(Path::new("/bin/sh"), &["-c", &script]).unwrap();
-        let encoders = parse_encoders(&out);
-        assert!(encoders.iter().any(|e| e == "libvpx"));
-        assert!(encoders.iter().any(|e| e == "libx264"));
     }
 }

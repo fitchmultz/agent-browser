@@ -1,20 +1,19 @@
 #![cfg(unix)]
 
+use super::{isolated_cli, request_shutdown, OwnedChild};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::{Builder, TempDir};
 
-const BIN: &str = env!("CARGO_BIN_EXE_agent-browser");
 const SESSION: &str = "sf";
 const TIMEOUT: Duration = Duration::from_secs(15);
 
 struct Daemon {
-    child: Child,
+    child: OwnedChild,
     dir: TempDir,
 }
 
@@ -22,28 +21,14 @@ impl Daemon {
     fn start() -> Self {
         // Keep the path short: Unix socket paths are limited to ~104 bytes.
         let dir = Builder::new().prefix("ab-sf").tempdir_in("/tmp").unwrap();
-        let child = Command::new(BIN)
-            .env("AGENT_BROWSER_DAEMON", "1")
-            .env("AGENT_BROWSER_SESSION", SESSION)
-            .env("AGENT_BROWSER_SOCKET_DIR", dir.path())
-            .env("AGENT_BROWSER_IDLE_TIMEOUT_MS", "0")
-            .env_remove("AGENT_BROWSER_CDP")
-            .env_remove("AGENT_BROWSER_AUTO_CONNECT")
-            .env_remove("AGENT_BROWSER_PROVIDER")
-            .env_remove("AGENT_BROWSER_NAMESPACE")
-            .env_remove("XDG_RUNTIME_DIR")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let daemon = Self { child, dir };
-        let start = Instant::now();
-        while !(daemon.path("sock").exists() && daemon.path("pid").exists()) {
-            assert!(start.elapsed() < TIMEOUT, "timed out waiting for daemon");
-            thread::sleep(Duration::from_millis(20));
-        }
-        daemon
+        let mut child = OwnedChild::spawn(
+            isolated_cli(dir.path(), dir.path())
+                .env("AGENT_BROWSER_DAEMON", "1")
+                .env("AGENT_BROWSER_SESSION", SESSION)
+                .env("AGENT_BROWSER_IDLE_TIMEOUT_MS", "0"),
+        );
+        child.wait_for_socket(&dir.path().join(format!("{SESSION}.sock")), TIMEOUT);
+        Self { child, dir }
     }
 
     fn path(&self, ext: &str) -> PathBuf {
@@ -51,11 +36,7 @@ impl Daemon {
     }
 
     fn close(&self) -> serde_json::Value {
-        let output = Command::new(BIN)
-            .current_dir(self.dir.path())
-            .env_clear()
-            .env("HOME", self.dir.path())
-            .env("AGENT_BROWSER_SOCKET_DIR", self.dir.path())
+        let output = isolated_cli(self.dir.path(), self.dir.path())
             .args(["--session", SESSION, "--json", "close"])
             .output()
             .unwrap();
@@ -63,29 +44,16 @@ impl Daemon {
     }
 
     fn request_shutdown(&self) {
-        let mut stream = UnixStream::connect(self.path("sock")).unwrap();
-        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
-        stream
-            .write_all(b"{\"id\":\"t\",\"action\":\"__agent_browser_internal_shutdown\"}\n")
-            .unwrap();
-        let mut line = String::new();
-        BufReader::new(stream).read_line(&mut line).unwrap();
-        assert!(line.contains("\"t\""), "unexpected response: {line}");
+        let reply = request_shutdown(&self.path("sock")).unwrap();
+        assert_eq!(reply["data"]["closed"], true, "{reply}");
     }
 
     fn wait_for_exit(&mut self) {
         let start = Instant::now();
-        while self.child.try_wait().unwrap().is_none() {
+        while self.child.0.try_wait().unwrap().is_none() {
             assert!(start.elapsed() < TIMEOUT, "daemon did not exit");
             thread::sleep(Duration::from_millis(20));
         }
-    }
-}
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 
@@ -96,8 +64,7 @@ fn read(path: &Path) -> String {
 #[test]
 fn close_removes_runtime_files_after_a_daemon_is_killed() {
     let mut d = Daemon::start();
-    d.child.kill().unwrap();
-    d.child.wait().unwrap();
+    d.child.crash();
     for ext in ["config", "engine", "stream"] {
         fs::write(d.path(ext), "stale").unwrap();
     }
@@ -113,16 +80,15 @@ fn close_removes_runtime_files_after_a_daemon_is_killed() {
 #[test]
 fn close_without_daemon_cleans_up_a_pid_reused_by_an_unrelated_process() {
     let mut d = Daemon::start();
-    d.child.kill().unwrap();
-    d.child.wait().unwrap();
-    d.child = Command::new("sleep").arg("30").spawn().unwrap();
-    fs::write(d.path("pid"), d.child.id().to_string()).unwrap();
+    d.child.crash();
+    d.child = OwnedChild::spawn(Command::new("sleep").arg("30"));
+    fs::write(d.path("pid"), d.child.0.id().to_string()).unwrap();
     for ext in ["attach", "target"] {
         fs::write(d.path(ext), "stale").unwrap();
     }
     let reply = d.close();
     assert_eq!(reply["data"]["closed"], false, "{reply}");
-    assert!(d.child.try_wait().unwrap().is_none());
+    assert!(d.child.0.try_wait().unwrap().is_none());
     for ext in ["pid", "sock", "attach", "target"] {
         assert!(!d.path(ext).exists(), "{ext} should be removed");
     }
@@ -144,7 +110,7 @@ fn close_preserves_files_when_a_live_daemon_is_unreachable() {
             .contains("socket is unreachable"),
         "{reply}"
     );
-    assert_eq!(read(&d.path("pid")), d.child.id().to_string());
+    assert_eq!(read(&d.path("pid")), d.child.0.id().to_string());
     assert_eq!(read(&d.path("target")), "binding");
 }
 

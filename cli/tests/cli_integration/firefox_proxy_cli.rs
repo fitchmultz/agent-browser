@@ -1,3 +1,4 @@
+use super::isolated_cli;
 use serde_json::{json, Value};
 use std::path::Path;
 use std::time::Duration;
@@ -5,20 +6,14 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::process::Command;
 
-const BIN: &str = env!("CARGO_BIN_EXE_agent-browser");
-const TARGET: &str = "http://example.com/";
+const TARGET: &str = "http://proxy-target.invalid/";
 
 fn cli(directory: &Path) -> Command {
-    let mut command = Command::new(BIN);
+    let mut command = Command::from(isolated_cli(directory, &directory.join("sock")));
     command
         .kill_on_drop(true)
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("HOME", directory)
         .env("TMPDIR", directory)
-        .env("AGENT_BROWSER_SOCKET_DIR", directory.join("sock"))
-        .env("AGENT_BROWSER_SESSION", "proxy")
-        .current_dir(directory);
+        .env("AGENT_BROWSER_SESSION", "proxy");
     command
 }
 
@@ -86,9 +81,9 @@ async fn e2e_firefox_authenticated_proxy_env_and_config_credentials() {
                 .output(),
         )
         .await;
-        let _ = tokio::time::timeout(
+        let closed = tokio::time::timeout(
             Duration::from_secs(10),
-            cli(directory.path()).arg("close").output(),
+            cli(directory.path()).args(["--json", "close"]).output(),
         )
         .await;
         let output = output.expect("Firefox proxy navigation timed out").unwrap();
@@ -101,6 +96,13 @@ async fn e2e_firefox_authenticated_proxy_env_and_config_credentials() {
         let response: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(
             response["data"]["title"], "proxy-auth-ok",
+            "config={use_config}: {response}"
+        );
+        let closed = closed.expect("Firefox session close timed out").unwrap();
+        assert!(closed.status.success(), "config={use_config}: {closed:?}");
+        let response: Value = serde_json::from_slice(&closed.stdout).unwrap();
+        assert_eq!(
+            response["data"]["closed"], true,
             "config={use_config}: {response}"
         );
     }

@@ -703,7 +703,7 @@ mod tests {
             .join("src/native/test_fixtures")
             .join(file_name);
         let actual = format!("{}\n", actual);
-        if std::env::var_os("AGENT_BROWSER_UPDATE_FIXTURES").is_some() {
+        if std::env::var("AGENT_BROWSER_UPDATE_FIXTURES").as_deref() == Ok("1") {
             std::fs::write(&path, &actual).expect("golden file should be writable");
             return;
         }

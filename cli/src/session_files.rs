@@ -165,13 +165,16 @@ mod tests {
     }
 
     #[test]
-    fn test_remove_daemon_files_keeps_persistent_files() {
+    fn test_remove_daemon_files_keeps_persistent_and_other_session_files() {
         let dir = tempfile::tempdir().unwrap();
         write_all_files(dir.path(), "s");
+        write_all_files(dir.path(), "other");
         remove_daemon_files(dir.path(), "s");
+
         let mut left: Vec<String> = fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("s."))
             .collect();
         left.sort();
         assert_eq!(
@@ -189,45 +192,21 @@ mod tests {
             fs::read_to_string(SessionFile::Target.path_in(dir.path(), "s")).unwrap(),
             "x"
         );
-    }
-
-    #[test]
-    fn test_settings_file_is_persistent_and_named_after_session() {
-        assert!(!SessionFile::Settings.is_daemon_file());
-        let dir = Path::new("/d");
-        assert_eq!(
-            SessionFile::Settings.path_in(dir, "work"),
-            Path::new("/d/work.settings")
-        );
-    }
-
-    #[test]
-    fn test_remove_daemon_files_leaves_other_sessions() {
-        let dir = tempfile::tempdir().unwrap();
-        write_all_files(dir.path(), "other");
-        remove_daemon_files(dir.path(), "s");
         for file in SessionFile::ALL {
             assert!(file.path_in(dir.path(), "other").exists());
         }
     }
 
     #[test]
-    fn test_owns_session_when_pid_matches() {
+    fn test_owns_session_matches_pid_file() {
         let dir = tempfile::tempdir().unwrap();
+        assert!(!owns_session(dir.path(), "s", 4242));
+
         fs::write(SessionFile::Pid.path_in(dir.path(), "s"), "4242").unwrap();
         assert!(owns_session(dir.path(), "s", 4242));
-    }
 
-    #[test]
-    fn test_owns_session_false_for_newer_daemon() {
-        let dir = tempfile::tempdir().unwrap();
         fs::write(SessionFile::Pid.path_in(dir.path(), "s"), "5151\n").unwrap();
         assert!(!owns_session(dir.path(), "s", 4242));
-    }
-
-    #[test]
-    fn test_owns_session_false_without_pid_file() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(!owns_session(dir.path(), "s", 4242));
+        assert!(owns_session(dir.path(), "s", 5151));
     }
 }

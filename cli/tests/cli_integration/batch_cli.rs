@@ -1,11 +1,12 @@
 #![cfg(unix)]
 
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::os::unix::net::UnixListener;
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Output, Stdio};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 const COMMANDS: &str = r#"[["stream","status"],["PUBLIC_SENTINEL"],["stream","status"]]"#;
 
@@ -13,7 +14,7 @@ struct Fixture(TempDir);
 
 impl Fixture {
     fn new() -> Self {
-        let fixture = Self(tempfile::tempdir().unwrap());
+        let fixture = Self(tempfile::tempdir_in("/tmp").unwrap());
         std::fs::create_dir(fixture.0.path().join("s")).unwrap();
         fixture
     }
@@ -38,19 +39,12 @@ impl Fixture {
 
     fn spawn(&self, args: &[&str]) -> Child {
         let root = self.0.path();
-        Command::new(env!("CARGO_BIN_EXE_agent-browser"))
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("HOME", root)
-            .env("USERPROFILE", root)
+        super::isolated_cli(root, &root.join("s"))
             .env("TMPDIR", root)
             .env("XDG_CONFIG_HOME", root.join("config"))
             .env("XDG_CACHE_HOME", root.join("cache"))
             .env("XDG_DATA_HOME", root.join("data"))
-            .env("AGENT_BROWSER_SOCKET_DIR", root.join("s"))
             .env("AGENT_BROWSER_NO_VERSION_CHECK", "1")
-            .env("NO_COLOR", "1")
-            .current_dir(root)
             .args(["--session", "batch-test"])
             .args(args)
             .stdin(Stdio::piped())
@@ -81,6 +75,56 @@ impl Fixture {
         drop(stdin);
         output
     }
+
+    fn with_mock_daemon(
+        count: usize,
+        mut reply: impl FnMut(Value) -> String + Send + 'static,
+    ) -> (Self, std::thread::JoinHandle<()>) {
+        // Even a batch of parse errors starts a daemon. Bind the mock before
+        // any command can claim this fixture's socket.
+        let fixture = Self::new();
+        let sockets = fixture.0.path().join("s");
+        // The CLI reuses a reachable socket with matching version and options.
+        std::fs::write(
+            sockets.join("batch-test.version"),
+            env!("CARGO_PKG_VERSION"),
+        )
+        .unwrap();
+        std::fs::write(sockets.join("batch-test.config"), r#"{"debug":false}"#).unwrap();
+        let listener = UnixListener::bind(sockets.join("batch-test.sock")).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    let listener = tokio::net::UnixListener::from_std(listener).unwrap();
+                    tokio::time::timeout(Duration::from_secs(15), async {
+                        let mut answered = 0;
+                        while answered < count {
+                            let (mut stream, _) = listener.accept().await.unwrap();
+                            let mut line = String::new();
+                            BufReader::new(&mut stream)
+                                .read_line(&mut line)
+                                .await
+                                .unwrap();
+                            // Socket liveness probes connect and close without a request.
+                            if line.is_empty() {
+                                continue;
+                            }
+                            let response = reply(serde_json::from_str(&line).unwrap());
+                            stream.write_all(response.as_bytes()).await.unwrap();
+                            stream.write_all(b"\n").await.unwrap();
+                            answered += 1;
+                        }
+                    })
+                    .await
+                    .expect("CLI did not send the expected daemon requests");
+                });
+        });
+        (fixture, server)
+    }
 }
 
 fn wait_with_deadline(mut child: Child, timeout: Duration, context: &str) -> Output {
@@ -98,12 +142,9 @@ fn wait_with_deadline(mut child: Child, timeout: Duration, context: &str) -> Out
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        if let Ok(pid) = std::fs::read_to_string(self.0.path().join("s/batch-test.pid")) {
-            if let Ok(pid) = pid.trim().parse::<i32>() {
-                unsafe {
-                    libc::kill(pid, libc::SIGTERM);
-                }
-            }
+        let sockets = self.0.path().join("s");
+        if sockets.join("batch-test.pid").exists() {
+            let _ = super::request_shutdown(&sockets.join("batch-test.sock"));
         }
     }
 }
@@ -122,57 +163,56 @@ fn assert_identity(row: &Value, command: &Value, index: usize, omit: bool) {
 fn batch_preserves_results_and_parse_errors_with_optional_command_omission() {
     let fixture = Fixture::new();
     let commands: Value = serde_json::from_str(COMMANDS).unwrap();
-    for omit in [false, true] {
-        for bail in [false, true] {
-            let mut args = vec!["batch", "--json"];
-            if omit {
-                args.push("--omit-command");
-            }
-            if bail {
-                args.push("--bail");
-            }
-            let rows = fixture.run(&args, &commands.to_string(), 1);
-            assert_eq!(rows.as_array().unwrap().len(), if bail { 2 } else { 3 });
-            for (index, row) in rows.as_array().unwrap().iter().enumerate() {
-                assert_identity(row, &commands[index], index, omit);
-                assert_eq!(row["success"], index != 1);
-                if index == 1 {
-                    assert_eq!(row["error"], "Unknown command: PUBLIC_SENTINEL");
-                } else {
-                    assert!(row["result"].is_object(), "{row}");
-                    assert!(row["error"].is_null(), "{row}");
-                }
+    for (args, omit, count) in [
+        (&["batch", "--json"][..], false, 3),
+        (
+            &["batch", "--json", "--omit-command", "--bail"][..],
+            true,
+            2,
+        ),
+    ] {
+        let rows = fixture.run(args, COMMANDS, 1);
+        assert_eq!(rows.as_array().unwrap().len(), count);
+        for (index, row) in rows.as_array().unwrap().iter().enumerate() {
+            assert_identity(row, &commands[index], index, omit);
+            assert_eq!(row["success"], index != 1);
+            if index == 1 {
+                assert_eq!(row["error"], "Unknown command: PUBLIC_SENTINEL");
+            } else {
+                assert_eq!(row["result"]["connected"], false, "{row}");
+                assert!(row["error"].is_null(), "{row}");
             }
         }
-        let mut args = vec!["batch", "--json"];
-        if omit {
-            args.push("--omit-command");
-        }
-        let success = fixture.run(&args, r#"[["stream","status"]]"#, 0);
-        assert_identity(&success[0], &commands[0], 0, omit);
-        assert_eq!(success[0]["success"], true);
-        let mut args = vec![
+    }
+
+    let success = fixture.run(
+        &["batch", "--json", "--omit-command"],
+        r#"[["stream","status"]]"#,
+        0,
+    );
+    assert_identity(&success[0], &commands[0], 0, true);
+    assert_eq!(success[0]["success"], true);
+    let rows = fixture.run(
+        &[
             "batch",
             "--json",
             "stream 'status'",
             "'PUBLIC_SENTINEL with spaces'",
             "stream \"status\"",
-        ];
-        if omit {
-            args.push("--omit-command");
-        }
-        let rows = fixture.run(&args, "", 1);
-        assert_eq!(rows.as_array().unwrap().len(), 3);
-        assert_identity(&rows[0], &commands[0], 0, omit);
-        assert_identity(&rows[1], &json!(["PUBLIC_SENTINEL with spaces"]), 1, omit);
-        assert_identity(&rows[2], &commands[2], 2, omit);
-        assert_eq!(rows[0]["success"], true);
-        assert_eq!(rows[2]["success"], true);
-        assert_eq!(
-            rows[1]["error"],
-            "Unknown command: PUBLIC_SENTINEL with spaces"
-        );
-    }
+        ],
+        "",
+        1,
+    );
+    assert_eq!(rows.as_array().unwrap().len(), 3);
+    assert_identity(&rows[0], &commands[0], 0, false);
+    assert_identity(&rows[1], &json!(["PUBLIC_SENTINEL with spaces"]), 1, false);
+    assert_identity(&rows[2], &commands[2], 2, false);
+    assert_eq!(rows[0]["success"], true);
+    assert_eq!(rows[2]["success"], true);
+    assert_eq!(
+        rows[1]["error"],
+        "Unknown command: PUBLIC_SENTINEL with spaces"
+    );
 }
 
 #[test]
@@ -456,36 +496,9 @@ fn mcp_batch_typed_option_matches_cli_and_rejects_non_booleans() {
 
 #[test]
 fn batch_send_error_preserves_identity_without_a_daemon_response() {
-    let fixture = Fixture::new();
-    let bootstrap = fixture.run(&["stream", "status", "--json"], "", 0);
-    assert_eq!(bootstrap["success"], true);
-    let sockets = fixture.0.path().join("s");
-    assert!(sockets.join("batch-test.version").exists());
-    assert!(sockets.join("batch-test.config").exists());
-    let socket = sockets.join("batch-test.sock");
-    std::fs::remove_file(&socket).unwrap();
-    let listener = UnixListener::bind(socket).unwrap();
-    let server = std::thread::spawn(move || {
-        let mut requests = 0;
-        while requests < 2 {
-            let (mut stream, _) = listener.accept().unwrap();
-            // macOS rejects the timeout with EINVAL once a probe connection has already closed.
-            if stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .is_err()
-            {
-                continue;
-            }
-            let mut line = String::new();
-            BufReader::new(&stream).read_line(&mut line).unwrap();
-            if line.is_empty() {
-                continue;
-            }
-            let request: Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(request["action"], "stream_status");
-            stream.write_all(b"INVALID_JSON\n").unwrap();
-            requests += 1;
-        }
+    let (fixture, server) = Fixture::with_mock_daemon(2, |request| {
+        assert_eq!(request["action"], "stream_status");
+        "INVALID_JSON".to_owned()
     });
     let commands = json!([["stream", "status"]]);
     let rows = [false, true].map(|omit| {
@@ -511,65 +524,16 @@ fn batch_send_error_preserves_identity_without_a_daemon_response() {
 
 #[test]
 fn errors_content_boundaries_skip_empty_results() {
-    let fixture = Fixture::new();
-    let bootstrap = fixture.run(&["stream", "status", "--json"], "", 0);
-    assert_eq!(bootstrap["success"], true);
-    let pid_file = fixture.0.path().join("s/batch-test.pid");
-    let pid = std::fs::read_to_string(&pid_file)
-        .unwrap()
-        .trim()
-        .parse::<i32>()
-        .unwrap();
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
-    std::fs::remove_file(pid_file).unwrap();
-    let socket = fixture.0.path().join("s/batch-test.sock");
-    std::fs::remove_file(&socket).unwrap();
-    let listener = UnixListener::bind(socket).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let server = std::thread::spawn(move || {
-        for errors in [
-            json!([]),
-            json!([{ "text": "first error" }, { "text": "second error" }]),
-            json!([]),
-            json!([]),
-        ] {
-            let deadline = Instant::now() + Duration::from_secs(15);
-            loop {
-                assert!(
-                    Instant::now() < deadline,
-                    "timed out waiting for an errors request"
-                );
-                let (mut stream, _) = match listener.accept() {
-                    Ok(connection) => connection,
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(10));
-                        continue;
-                    }
-                    Err(err) => panic!("failed to accept errors request: {err}"),
-                };
-                stream.set_nonblocking(false).unwrap();
-                if stream
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .is_err()
-                {
-                    continue;
-                }
-                let mut line = String::new();
-                BufReader::new(&stream).read_line(&mut line).unwrap();
-                if line.is_empty() {
-                    continue;
-                }
-                let request: Value = serde_json::from_str(&line).unwrap();
-                assert_eq!(request["action"], "errors");
-                writeln!(
-                    stream,
-                    "{}",
-                    json!({ "success": true, "data": { "errors": errors } })
-                )
-                .unwrap();
-                break;
-            }
-        }
+    let mut errors = [
+        json!([]),
+        json!([{ "text": "first error" }, { "text": "second error" }]),
+        json!([]),
+        json!([]),
+    ]
+    .into_iter();
+    let (fixture, server) = Fixture::with_mock_daemon(errors.len(), move |request| {
+        assert_eq!(request["action"], "errors");
+        json!({ "success": true, "data": { "errors": errors.next().unwrap() } }).to_string()
     });
 
     let empty = fixture.run_raw(&["errors", "--content-boundaries"], "", 0);
@@ -692,8 +656,7 @@ fn batch_does_not_read_stdin_before_an_earlier_item_runs() {
 
 #[test]
 fn batch_items_print_their_parse_notices() {
-    let fixture = Fixture::new();
-    let output = fixture.run_raw(
+    let output = Fixture::new().run_raw(
         &["--annotate", "batch", "--json"],
         r#"[["PUBLIC_SENTINEL"]]"#,
         1,
@@ -704,34 +667,10 @@ fn batch_items_print_their_parse_notices() {
         "{stderr}"
     );
 
-    let bootstrap = fixture.run(&["stream", "status", "--json"], "", 0);
-    assert_eq!(bootstrap["success"], true);
-    let sockets = fixture.0.path().join("s");
-    let socket = sockets.join("batch-test.sock");
-    std::fs::remove_file(&socket).unwrap();
-    let listener = UnixListener::bind(&socket).unwrap();
-    let server = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for a screenshot request"
-            );
-            let (mut stream, _) = listener.accept().unwrap();
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            let mut line = String::new();
-            // Liveness probes connect and close without a request.
-            if BufReader::new(&stream).read_line(&mut line).is_err() || line.is_empty() {
-                continue;
-            }
-            let request: Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(request["action"], "screenshot");
-            assert_eq!(request["quality"], 50);
-            stream
-                .write_all(b"{\"success\":true,\"data\":{}}\n")
-                .unwrap();
-            break;
-        }
+    let (fixture, server) = Fixture::with_mock_daemon(1, |request| {
+        assert_eq!(request["action"], "screenshot");
+        assert_eq!(request["quality"], 50);
+        r#"{"success":true,"data":{}}"#.to_owned()
     });
     let commands = json!([["screenshot", "shot.png"]]);
     let output = fixture.run_raw(

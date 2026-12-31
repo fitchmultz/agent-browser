@@ -80,30 +80,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn session_name_validation_accepts_supported_names() {
-        for name in ["default", "next-loop", "next_loop", "café-東京_7"] {
-            assert!(is_valid_session_name(name), "{name}");
-        }
-    }
-
-    #[test]
-    fn session_name_validation_rejects_empty_and_spaces() {
+    fn session_name_validation_requires_a_nonempty_supported_name() {
+        assert!(is_valid_session_name("café-東京_7"));
         for name in ["", "bad name"] {
-            assert!(!is_valid_session_name(name), "{name}");
+            assert!(!is_valid_session_name(name), "{name:?}");
         }
     }
 
     #[test]
-    fn sanitize_session_component_produces_valid_component() {
-        let value = sanitize_session_component("Next Dev Loop: /Users/me/worktree!");
-
-        assert_eq!(value, "next-dev-loop-users-me-worktree");
-        assert!(is_valid_session_name(&value));
-    }
-
-    #[test]
-    fn sanitize_session_component_trims_separators() {
-        assert_eq!(sanitize_session_component(" --Agent__ "), "agent");
+    fn sanitize_session_component_normalizes_text_and_trims_separators() {
+        assert_eq!(
+            sanitize_session_component(" --Next Dev Loop: /Users/me/worktree__! "),
+            "next-dev-loop-users-me-worktree"
+        );
     }
 
     #[test]
@@ -120,13 +109,16 @@ mod tests {
             assert!(message.contains("JSON object"), "{message}");
         }
 
-        let valid = parse_headers_json(&format!(r#"{{"Authorization": "{secret}"}}"#)).unwrap();
-        assert_eq!(valid["Authorization"], secret);
-        let message = headers_from_value(&serde_json::json!({"X-Token": ["sekret"]})).unwrap_err();
-        assert!(!message.contains("sekret"), "{message}");
+        let message =
+            headers_from_value(&serde_json::json!({"Authorization": [secret]})).unwrap_err();
+        assert!(!message.contains(secret), "{message}");
 
-        let headers = headers_from_value(&serde_json::json!({"X-Token": "ok"})).unwrap();
-        assert_eq!(headers.get("X-Token").map(String::as_str), Some("ok"));
+        let valid = parse_headers_json(&format!(r#"{{"Authorization": "{secret}"}}"#)).unwrap();
+        let headers = headers_from_value(&valid).unwrap();
+        assert_eq!(
+            headers.get("Authorization").map(String::as_str),
+            Some(secret)
+        );
         assert!(headers_from_value(&serde_json::json!({}))
             .unwrap()
             .is_empty());

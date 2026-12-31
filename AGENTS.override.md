@@ -8,11 +8,11 @@ Keep [AGENTS.md](AGENTS.md) identical to upstream. The fork rules below take pre
 - Follow the [Oxlint and Oxfmt standard](https://fitchhub.com/standards/oxlint-oxfmt.md) for fork-owned JavaScript. Run `pnpm run check:fork-js` for the scoped format, type-aware lint, and compiler checks.
 - Before writing new code, search the repository for existing functions that already do what you need, and call them instead of writing your own. Respect `.ignore` and reuse the existing owner of each type, schema, constant, parser, helper, and script.
 - Give every unsafe operation its own `unsafe` block with a local `SAFETY:` proof and verify the affected paths. Release owned Chrome processes, CDP connections, and daemon resources on success, error, and cancellation. Leave attached browsers running.
-- Run the fork checks below from the repository root. See the [standards record](.fitchhub/standards-record.json) for dependency waivers and [Clippy scope](FORK_STANDARDS.md#clippy-scope) for the upstream test profile. For Chrome-only verification, use the last command instead of the upstream end-to-end command.
+- Run the fork checks below from the repository root. See the [standards record](.fitchhub/standards-record.json) for dependency waivers and [Clippy scope](FORK_STANDARDS.md#clippy-scope) for checks that cover all Rust targets. For Chrome-only verification, use the last command instead of the upstream end-to-end command.
 
 ```bash
 cargo fmt --manifest-path cli/Cargo.toml -- --check
-sh tools/check-clippy.sh
+CARGO_BUILD_WARNINGS=deny cargo clippy --manifest-path cli/Cargo.toml --locked --all-targets -- -D warnings
 cargo deny --manifest-path cli/Cargo.toml --locked check
 CARGO_BUILD_WARNINGS=deny RUST_MIN_STACK=8388608 cargo nextest run --cargo-profile ci-test --manifest-path cli/Cargo.toml --locked --no-fail-fast
 ./tools/check-size.sh

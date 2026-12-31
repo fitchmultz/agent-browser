@@ -438,6 +438,20 @@ mod tests {
         f();
     }
 
+    fn sample_profile(name: &str) -> AuthProfile {
+        AuthProfile {
+            name: name.to_string(),
+            url: "https://example.com".to_string(),
+            username: "user".to_string(),
+            password: "s3cret!".to_string(),
+            username_selector: None,
+            password_selector: None,
+            submit_selector: None,
+            created_at: None,
+            last_login_at: None,
+        }
+    }
+
     #[test]
     fn test_validate_profile_name() {
         assert!(validate_profile_name("github").is_ok());
@@ -450,46 +464,27 @@ mod tests {
     }
 
     #[test]
-    fn test_auth_profile_serialization() {
-        let profile = AuthProfile {
-            name: "test".to_string(),
-            url: "https://example.com".to_string(),
-            username: "user".to_string(),
-            password: "pass".to_string(),
-            username_selector: None,
-            password_selector: None,
-            submit_selector: Some("button[type=submit]".to_string()),
-            created_at: None,
-            last_login_at: None,
-        };
-        let json = serde_json::to_string(&profile).unwrap();
-        let parsed: AuthProfile = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed.name, "test");
-        assert_eq!(
-            parsed.submit_selector,
-            Some("button[type=submit]".to_string())
-        );
-        assert!(parsed.username_selector.is_none());
-    }
-
-    #[test]
-    fn test_encrypt_decrypt_roundtrip() {
+    fn test_encrypt_decrypt_roundtrip_and_json_envelope() {
         with_test_key(|| {
-            let profile = AuthProfile {
-                name: "roundtrip".to_string(),
-                url: "https://example.com".to_string(),
-                username: "user".to_string(),
-                password: "s3cret!".to_string(),
-                username_selector: None,
-                password_selector: None,
-                submit_selector: None,
-                created_at: None,
-                last_login_at: None,
-            };
+            let mut profile = sample_profile("roundtrip");
+            profile.submit_selector = Some("button[type=submit]".to_string());
+
             let encrypted_json = encrypt_profile(&profile).unwrap();
+            let envelope: Value = serde_json::from_str(&encrypted_json).unwrap();
+            assert_eq!(envelope["version"], 1);
+            assert_eq!(envelope["encrypted"], true);
+            assert!(envelope["iv"].is_string());
+            assert!(envelope["authTag"].is_string());
+            assert!(envelope["data"].is_string());
+
             let decrypted = decrypt_profile(encrypted_json.as_bytes()).unwrap();
             assert_eq!(decrypted.name, "roundtrip");
             assert_eq!(decrypted.password, "s3cret!");
+            assert_eq!(
+                decrypted.submit_selector,
+                Some("button[type=submit]".to_string())
+            );
+            assert!(decrypted.username_selector.is_none());
         });
     }
 
@@ -517,15 +512,11 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_key_hex_valid() {
-        let hex = "ab".repeat(32);
-        let key = parse_key_hex(&hex).unwrap();
+    fn test_parse_key_hex() {
+        let key = parse_key_hex(&"ab".repeat(32)).unwrap();
         assert_eq!(key.len(), 32);
         assert!(key.iter().all(|&b| b == 0xab));
-    }
 
-    #[test]
-    fn test_parse_key_hex_invalid() {
         assert!(parse_key_hex("too_short").is_none());
         assert!(parse_key_hex(&"g".repeat(64)).is_none());
         assert!(parse_key_hex("").is_none());
@@ -535,17 +526,11 @@ mod tests {
     fn test_decrypt_json_payload_format() {
         with_test_key(|| {
             let key = get_encryption_key().unwrap();
-            let profile = AuthProfile {
-                name: "json-test".to_string(),
-                url: "https://example.com/login".to_string(),
-                username: "admin".to_string(),
-                password: "hunter2".to_string(),
-                username_selector: Some("#email".to_string()),
-                password_selector: None,
-                submit_selector: None,
-                created_at: None,
-                last_login_at: None,
-            };
+            let mut profile = sample_profile("json-test");
+            profile.url = "https://example.com/login".to_string();
+            profile.username = "admin".to_string();
+            profile.password = "hunter2".to_string();
+            profile.username_selector = Some("#email".to_string());
 
             // Encrypt with aes_gcm, then manually build the JSON payload
             // to simulate what Node.js would produce
@@ -572,30 +557,6 @@ mod tests {
             assert_eq!(decrypted.name, "json-test");
             assert_eq!(decrypted.password, "hunter2");
             assert_eq!(decrypted.username_selector, Some("#email".to_string()));
-        });
-    }
-
-    #[test]
-    fn test_encrypted_output_is_json_format() {
-        with_test_key(|| {
-            let profile = AuthProfile {
-                name: "format-check".to_string(),
-                url: "https://example.com".to_string(),
-                username: "user".to_string(),
-                password: "pass".to_string(),
-                username_selector: None,
-                password_selector: None,
-                submit_selector: None,
-                created_at: None,
-                last_login_at: None,
-            };
-            let encrypted = encrypt_profile(&profile).unwrap();
-            let parsed: Value = serde_json::from_str(&encrypted).unwrap();
-            assert_eq!(parsed["version"], 1);
-            assert_eq!(parsed["encrypted"], true);
-            assert!(parsed["iv"].is_string());
-            assert!(parsed["authTag"].is_string());
-            assert!(parsed["data"].is_string());
         });
     }
 }

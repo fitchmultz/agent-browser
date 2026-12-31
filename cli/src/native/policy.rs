@@ -435,11 +435,9 @@ mod tests {
     /// protocol dispatch match, so a new action cannot skip classification. The
     /// BiDi dispatch is a macro invocation, so its literal arms are read there.
     fn dispatched_actions() -> Vec<String> {
-        let mut actions: Vec<String> = include_str!("command_spec.rs")
-            .lines()
-            .filter_map(|line| line.trim_start().strip_prefix("command!(\""))
-            .filter_map(|rest| rest.split('"').next())
-            .map(str::to_string)
+        let mut actions: Vec<String> = crate::native::command_spec::SPECS
+            .iter()
+            .map(|spec| spec.action.to_owned())
             .collect();
         for (source, function, scrutinee) in [
             (
@@ -847,76 +845,51 @@ mod tests {
     }
 
     #[test]
-    fn test_policy_allow_whitelist() {
-        let json = r#"{"allow": ["click", "type"], "deny": [], "confirm": []}"#;
-        let policy: ActionPolicy = serde_json::from_str(json).unwrap();
-        assert_eq!(policy.check("click"), PolicyResult::Allow);
-        assert_eq!(policy.check("type"), PolicyResult::Allow);
-        assert!(matches!(policy.check("navigate"), PolicyResult::Deny(_)));
+    fn explicit_rules_take_precedence_over_allow() {
+        for rules in [
+            r#"{"deny":["click"],"confirm":["submit"]}"#,
+            r#"{"allow":["click","submit"],"deny":["click"],"confirm":["click","submit"]}"#,
+        ] {
+            let policy = parse_policy(rules);
+            assert!(
+                matches!(policy.check("click"), PolicyResult::Deny(_)),
+                "{rules}"
+            );
+            assert_eq!(
+                policy.check("submit"),
+                PolicyResult::RequiresConfirmation,
+                "{rules}"
+            );
+        }
     }
 
     #[test]
-    fn test_policy_deny() {
-        let json = r#"{"allow": [], "deny": ["delete"], "confirm": []}"#;
-        let policy: ActionPolicy = serde_json::from_str(json).unwrap();
-        assert!(matches!(policy.check("delete"), PolicyResult::Deny(_)));
-    }
-
-    #[test]
-    fn test_policy_confirm() {
-        let json = r#"{"allow": [], "deny": [], "confirm": ["submit"]}"#;
-        let policy: ActionPolicy = serde_json::from_str(json).unwrap();
-        assert_eq!(policy.check("submit"), PolicyResult::RequiresConfirmation);
-    }
-
-    #[test]
-    fn test_policy_deny_takes_precedence() {
-        let json = r#"{"allow": ["danger"], "deny": ["danger"], "confirm": []}"#;
-        let policy: ActionPolicy = serde_json::from_str(json).unwrap();
-        assert!(matches!(policy.check("danger"), PolicyResult::Deny(_)));
-    }
-
-    #[test]
-    fn test_policy_confirm_takes_precedence_over_allow() {
-        let json = r#"{"allow": ["submit"], "deny": [], "confirm": ["submit"]}"#;
-        let policy: ActionPolicy = serde_json::from_str(json).unwrap();
-        assert_eq!(policy.check("submit"), PolicyResult::RequiresConfirmation);
-    }
-
-    #[test]
-    fn test_policy_empty_allow_allows_all() {
-        let json = r#"{"allow": [], "deny": [], "confirm": []}"#;
-        let policy: ActionPolicy = serde_json::from_str(json).unwrap();
-        assert_eq!(policy.check("anything"), PolicyResult::Allow);
-    }
-
-    #[test]
-    fn test_policy_missing_allow_allows_all() {
-        let json = r#"{"deny": []}"#;
-        let policy: ActionPolicy = serde_json::from_str(json).unwrap();
-        assert_eq!(policy.check("anything"), PolicyResult::Allow);
-    }
-
-    #[test]
-    fn test_policy_default_allow() {
-        let json = r#"{"default": "allow", "deny": ["navigate"]}"#;
-        let policy: ActionPolicy = serde_json::from_str(json).unwrap();
-        assert_eq!(policy.check("click"), PolicyResult::Allow);
-        assert!(matches!(policy.check("navigate"), PolicyResult::Deny(_)));
-    }
-
-    #[test]
-    fn test_policy_default_deny() {
-        let json = r#"{"default": "deny", "allow": ["click"]}"#;
-        let policy: ActionPolicy = serde_json::from_str(json).unwrap();
-        assert_eq!(policy.check("click"), PolicyResult::Allow);
-        assert!(matches!(policy.check("navigate"), PolicyResult::Deny(_)));
-    }
-
-    #[test]
-    fn test_policy_default_deny_empty_allow_denies_all() {
-        let json = r#"{"default": "deny", "allow": []}"#;
-        let policy: ActionPolicy = serde_json::from_str(json).unwrap();
+    fn allow_list_and_default_control_unlisted_actions() {
+        for rules in [
+            r#"{}"#,
+            r#"{"allow":[]}"#,
+            r#"{"default":"allow","allow":["click"]}"#,
+        ] {
+            assert_eq!(
+                parse_policy(rules).check("navigate"),
+                PolicyResult::Allow,
+                "{rules}"
+            );
+        }
+        for rules in [
+            r#"{"allow":["click","type"]}"#,
+            r#"{"default":"deny","allow":["click","type"]}"#,
+        ] {
+            let policy = parse_policy(rules);
+            for action in ["click", "type"] {
+                assert_eq!(policy.check(action), PolicyResult::Allow, "{rules}");
+            }
+            assert!(
+                matches!(policy.check("navigate"), PolicyResult::Deny(_)),
+                "{rules}"
+            );
+        }
+        let policy = parse_policy(r#"{"default":"deny","allow":[]}"#);
         assert!(matches!(policy.check("click"), PolicyResult::Deny(_)));
     }
 

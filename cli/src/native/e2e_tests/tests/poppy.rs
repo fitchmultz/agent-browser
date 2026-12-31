@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWriteExt;
 
 use crate::native::actions::{execute_command, DaemonState};
+use crate::poppy::PublicAddressForTest;
 
 use super::super::assert_success;
 use super::{http_response, read_http_request};
@@ -11,43 +12,6 @@ use super::{http_response, read_http_request};
 mod address_policy;
 mod guards;
 mod lifecycle;
-
-struct PublicAddressForTest;
-
-impl PublicAddressForTest {
-    fn set(ip: std::net::IpAddr) -> Self {
-        *crate::poppy::TEST_PUBLIC_ADDRESS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(ip);
-        Self
-    }
-
-    fn rebound(ip: std::net::IpAddr) -> Self {
-        crate::poppy::TEST_REBOUND.store(true, Ordering::SeqCst);
-        Self::set(ip)
-    }
-
-    /// Marks `ip` as the address a public name rebounded to, so it only passes
-    /// the checks that see a URL and fails once the address is resolved.
-    fn rebound_only(ip: std::net::IpAddr) -> Self {
-        *crate::poppy::TEST_REBOUND_ADDRESS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(ip);
-        Self
-    }
-}
-
-impl Drop for PublicAddressForTest {
-    fn drop(&mut self) {
-        *crate::poppy::TEST_PUBLIC_ADDRESS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-        *crate::poppy::TEST_REBOUND_ADDRESS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-        crate::poppy::TEST_REBOUND.store(false, Ordering::SeqCst);
-    }
-}
 
 struct ForbiddenTarget {
     origin: String,

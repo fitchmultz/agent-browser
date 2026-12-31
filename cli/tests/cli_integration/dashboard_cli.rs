@@ -1,9 +1,10 @@
 //! Integration tests for the standalone dashboard lifecycle.
 
+use super::{isolated_cli, OwnedChild};
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -11,22 +12,13 @@ use tempfile::TempDir;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
-const BIN: &str = env!("CARGO_BIN_EXE_agent-browser");
-
 struct DashboardCleanup<'a>(&'a TempDir);
 
 impl Drop for DashboardCleanup<'_> {
     fn drop(&mut self) {
-        let _ = run_dashboard(self.0, &["dashboard", "stop", "--json"]);
-    }
-}
-
-struct RunningDashboard(Child);
-
-impl Drop for RunningDashboard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = dashboard_command(self.0)
+            .args(["dashboard", "stop", "--json"])
+            .output();
     }
 }
 
@@ -67,18 +59,18 @@ fn wait_for_dashboard(address: SocketAddr, host: &str, origin: &str) -> String {
     }
 }
 
-fn seed_running_dashboard(tmp: &TempDir, port: u16, allowed_origins: &[&str]) -> RunningDashboard {
+fn dashboard_command(tmp: &TempDir) -> Command {
+    isolated_cli(tmp.path(), &socket_dir(tmp))
+}
+
+fn seed_running_dashboard(tmp: &TempDir, port: u16, allowed_origins: &[&str]) -> OwnedChild {
     let socket_dir = socket_dir(tmp);
     std::fs::create_dir_all(&socket_dir).unwrap();
-    let child = Command::new(BIN)
-        .env("AGENT_BROWSER_DASHBOARD", "1")
-        .env("AGENT_BROWSER_DASHBOARD_PORT", "0")
-        .env("AGENT_BROWSER_SOCKET_DIR", &socket_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("failed to seed a running dashboard process");
+    let dashboard = OwnedChild::spawn(
+        dashboard_command(tmp)
+            .env("AGENT_BROWSER_DASHBOARD", "1")
+            .env("AGENT_BROWSER_DASHBOARD_PORT", "0"),
+    );
     let config = serde_json::json!({
         "port": port,
         "allowed_origins": allowed_origins,
@@ -89,19 +81,17 @@ fn seed_running_dashboard(tmp: &TempDir, port: u16, allowed_origins: &[&str]) ->
         serde_json::to_vec(&config).unwrap(),
     )
     .unwrap();
-    std::fs::write(socket_dir.join("dashboard.pid"), child.id().to_string()).unwrap();
-    RunningDashboard(child)
+    std::fs::write(
+        socket_dir.join("dashboard.pid"),
+        dashboard.0.id().to_string(),
+    )
+    .unwrap();
+    dashboard
 }
 
 fn run_dashboard(tmp: &TempDir, args: &[&str]) -> Output {
-    let socket_dir = socket_dir(tmp);
-    std::fs::create_dir_all(&socket_dir).unwrap();
-
-    Command::new(BIN)
+    dashboard_command(tmp)
         .args(args)
-        .env("AGENT_BROWSER_SOCKET_DIR", socket_dir)
-        .env_remove("AGENT_BROWSER_DASHBOARD_ALLOWED_ORIGINS")
-        .env("NO_COLOR", "1")
         .output()
         .expect("failed to invoke agent-browser dashboard")
 }
@@ -212,7 +202,11 @@ fn concurrent_dashboard_starts_share_the_ready_server() {
     let tmp = TempDir::new().unwrap();
     let _cleanup = DashboardCleanup(&tmp);
     let port = unused_loopback_port().to_string();
-    let start = || run_dashboard(&tmp, &["dashboard", "start", "--port", &port, "--json"]);
+    let start = || {
+        dashboard_command(&tmp)
+            .args(["dashboard", "start", "--port", &port, "--json"])
+            .output()
+    };
     let (first, second) = std::thread::scope(|scope| {
         let other = scope.spawn(start);
         (start(), other.join().unwrap())
@@ -221,6 +215,7 @@ fn concurrent_dashboard_starts_share_the_ready_server() {
         serde_json::from_slice(&std::fs::read(socket_dir(&tmp).join("dashboard.ready")).unwrap())
             .unwrap();
     for result in [first, second] {
+        let result = result.unwrap();
         let payload = json_output(&result);
         assert!(result.status.success(), "{payload}");
         assert_eq!(payload["data"]["pid"], ready["pid"]);

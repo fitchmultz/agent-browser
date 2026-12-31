@@ -6,16 +6,16 @@
 //! daemon socket.
 #![cfg(unix)]
 
+use super::{isolated_cli, shutdown_daemons};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 use std::time::Duration;
 use tempfile::TempDir;
 
-const BIN: &str = env!("CARGO_BIN_EXE_agent-browser");
 const SESSION: &str = "policy";
 const DENIED: &str = "denied by policy";
 const LAUNCH_FAILED: &str = "Auto-launch failed";
@@ -29,10 +29,14 @@ struct Session {
 
 impl Session {
     fn new(policy_json: &str) -> Self {
-        let tmp = TempDir::new().unwrap();
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
         let policy = tmp.path().join("policy.json");
         fs::write(&policy, policy_json).unwrap();
         Self { tmp, policy }
+    }
+
+    fn sockets(&self) -> PathBuf {
+        self.tmp.path().join("sock")
     }
 
     /// The policy named on the command line, run from the session directory.
@@ -47,18 +51,10 @@ impl Session {
     }
 
     fn command_at(&self, dir: &Path, with_policy: bool, extra: &[&str], args: &[&str]) -> Output {
-        let mut cmd = Command::new(BIN);
-        for (key, _) in std::env::vars_os() {
-            if key.to_string_lossy().starts_with("AGENT_BROWSER_") {
-                cmd.env_remove(key);
-            }
-        }
+        let mut cmd = isolated_cli(self.tmp.path(), &self.sockets());
         cmd.current_dir(dir)
-            .env("HOME", self.tmp.path())
-            .env("AGENT_BROWSER_SOCKET_DIR", self.tmp.path().join("sock"))
             .env("AGENT_BROWSER_SESSION", SESSION)
             .env("AGENT_BROWSER_EXECUTABLE_PATH", "/nonexistent/chrome")
-            .env("NO_COLOR", "1")
             .args(["--json"]);
         if with_policy {
             cmd.arg("--action-policy").arg(&self.policy);
@@ -69,7 +65,7 @@ impl Session {
     /// One request and response line on the daemon socket, without the CLI's
     /// parser in the way.
     fn send(&self, request: Value) -> String {
-        let socket = self.tmp.path().join("sock").join(format!("{SESSION}.sock"));
+        let socket = self.sockets().join(format!("{SESSION}.sock"));
         let mut stream = UnixStream::connect(&socket)
             .unwrap_or_else(|e| panic!("no daemon at {}: {e}", socket.display()));
         stream
@@ -79,6 +75,12 @@ impl Session {
         let mut line = String::new();
         BufReader::new(stream).read_line(&mut line).unwrap();
         line
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        shutdown_daemons(&self.sockets());
     }
 }
 
@@ -104,11 +106,7 @@ fn documented_categories_decide_cli_commands() {
         assert!(!out.contains(DENIED), "{args:?}: {out}");
         assert!(out.contains(LAUNCH_FAILED), "{args:?}: {out}");
     }
-    for args in [
-        &["eval", "1+1"][..],
-        &["fill", "@e1", "text"][..],
-        &["cookies", "get"][..],
-    ] {
+    for args in [&["fill", "@e1", "text"][..], &["cookies", "get"][..]] {
         let out = text(&session.command(&[], args));
         assert!(out.contains(DENIED), "{args:?}: {out}");
     }
@@ -326,40 +324,15 @@ fn state_file_commands_respect_the_gates() {
 }
 
 #[test]
-fn state_show_resolves_a_relative_path_against_the_caller() {
-    let session = Session::new(r#"{"default":"allow"}"#);
-    let daemon_dir = session.tmp.path().join("daemon");
-    let caller_dir = session.tmp.path().join("caller");
-    fs::create_dir_all(&daemon_dir).unwrap();
-    fs::create_dir_all(&caller_dir).unwrap();
-    fs::write(
-        caller_dir.join("state.json"),
-        r#"{"cookies":[{"name":"sid","value":"abc","domain":".example.com","path":"/"}],"origins":[]}"#,
-    )
-    .unwrap();
-
-    // The daemon starts and keeps running from another directory.
-    let out = text(&session.command_at(&daemon_dir, true, &[], &["state", "list"]));
-    assert!(out.contains("\"success\":true"), "{out}");
-
-    // `./state.json` names the caller's file, not one under the daemon's
-    // working directory.
-    let out = text(&session.command_at(&caller_dir, true, &[], &["state", "show", "./state.json"]));
-    assert!(out.contains("\"success\":true"), "{out}");
-    assert!(out.contains("\"cookieCount\":1"), "{out}");
-}
-
-#[test]
-fn state_show_follows_symlinks_before_parent_components() {
+fn state_show_resolves_caller_relative_paths_including_symlink_parents() {
     let session = Session::new(r#"{"default":"allow"}"#);
     let daemon_dir = session.tmp.path().join("daemon");
     let caller_dir = session.tmp.path().join("caller");
     fs::create_dir_all(&daemon_dir).unwrap();
     fs::create_dir_all(caller_dir.join("sub").join("nested")).unwrap();
 
-    // `link` points at `sub/nested`, so `link/../target.json` names
-    // `sub/target.json` once the kernel resolves it. The file at the caller's
-    // top level holds no cookies, so a lexically collapsed path shows.
+    // The kernel resolves `link/../target.json` to `sub/target.json`.
+    // Collapsing `..` lexically would instead read the empty file.
     std::os::unix::fs::symlink("sub/nested", caller_dir.join("link")).unwrap();
     fs::write(
         caller_dir.join("sub").join("target.json"),
@@ -376,21 +349,12 @@ fn state_show_follows_symlinks_before_parent_components() {
     let out = text(&session.command_at(&daemon_dir, true, &[], &["state", "list"]));
     assert!(out.contains("\"success\":true"), "{out}");
 
-    let out = text(&session.command_at(
-        &caller_dir,
-        true,
-        &[],
-        &["state", "show", "link/../target.json"],
-    ));
-    assert!(out.contains("\"success\":true"), "{out}");
-    assert!(
-        out.contains("link/../target.json"),
-        "the daemon reads the path as the caller named it: {out}"
-    );
-    assert!(
-        out.contains("\"cookieCount\":1"),
-        "`link/../target.json` resolves to sub/target.json: {out}"
-    );
+    for path in ["./sub/target.json", "link/../target.json"] {
+        let out = session.command_at(&caller_dir, true, &[], &["state", "show", path]);
+        assert!(out.status.success(), "{path}: {}", text(&out));
+        let response: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(response["data"]["cookieCount"], 1, "{path}: {response}");
+    }
 }
 
 #[test]

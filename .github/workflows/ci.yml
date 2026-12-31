@@ -191,7 +191,9 @@ jobs:
         run: cargo fmt --manifest-path cli/Cargo.toml -- --check
 
       - name: Clippy check
-        run: sh tools/check-clippy.sh
+        env:
+          CARGO_BUILD_WARNINGS: deny
+        run: cargo clippy --manifest-path cli/Cargo.toml --locked --all-targets -- -D warnings
 
       - name: Cargo deny check
         run: (cd cli && cargo deny --locked check)
@@ -206,6 +208,11 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node.js for page script tests
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -326,6 +333,11 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node.js for page script tests
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable

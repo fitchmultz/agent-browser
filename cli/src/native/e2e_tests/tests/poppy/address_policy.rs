@@ -216,7 +216,7 @@ async fn e2e_poppy_join_blocks_link_prefetch_and_prerender_to_forbidden_origin()
 #[ignore]
 async fn e2e_poppy_join_refuses_a_form_post_whose_host_rebinds_to_loopback() {
     let _public = PublicAddressForTest::set("::1".parse().unwrap());
-    let _rebound = PublicAddressForTest::rebound_only("127.0.0.1".parse().unwrap());
+    let _rebound = PublicAddressForTest::rebound("127.0.0.1".parse().unwrap());
     // The form action names a host whose public address has rebound into
     // loopback. The request precheck only sees the URL, so the egress proxy is
     // what refuses it, before any socket opens.

@@ -475,67 +475,40 @@ mod tests {
     }
 
     #[test]
-    fn test_fs_store_round_trips_every_setting() {
+    fn test_fs_store_save_and_load_replace_atomically_with_owner_only_mode() {
         let dir = tempfile::tempdir().unwrap();
         let store = FsStore::new(dir.path(), "s");
         assert_eq!(store.load(), Ok(None));
 
         store.save(&full_view()).unwrap();
-
         assert_eq!(store.load(), Ok(Some(full_view())));
-    }
+        assert_eq!(entries(dir.path()), ["s.settings"]);
 
-    #[test]
-    fn test_fs_store_keeps_an_empty_list_apart_from_no_list() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = FsStore::new(dir.path(), "s");
-        let cleared = SecurityView {
-            allowed_domains: Some(Vec::new()),
-            ..SecurityView::default()
-        };
-
-        store.save(&cleared).unwrap();
-
-        assert_eq!(store.load(), Ok(Some(cleared)));
-    }
-
-    #[test]
-    fn test_fs_store_replaces_the_previous_value() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = FsStore::new(dir.path(), "s");
-        store.save(&full_view()).unwrap();
         let next = SecurityView {
             confirm_actions: Some("eval".into()),
             ..SecurityView::default()
         };
-
         store.save(&next).unwrap();
-
         assert_eq!(store.load(), Ok(Some(next)));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_fs_store_file_is_owner_only() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let store = FsStore::new(dir.path(), "s");
-
-        store.save(&full_view()).unwrap();
-        store.save(&full_view()).unwrap();
-
-        let mode = fs::metadata(dir.path().join("s.settings"))
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o600);
-    }
-
-    #[test]
-    fn test_fs_store_leaves_no_temp_file_after_a_save() {
-        let dir = tempfile::tempdir().unwrap();
-        FsStore::new(dir.path(), "s").save(&full_view()).unwrap();
         assert_eq!(entries(dir.path()), ["s.settings"]);
+
+        // An empty list stays distinct from an unset list.
+        let cleared = SecurityView {
+            allowed_domains: Some(Vec::new()),
+            ..SecurityView::default()
+        };
+        store.save(&cleared).unwrap();
+        assert_eq!(store.load(), Ok(Some(cleared)));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.path().join("s.settings"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
     }
 
     #[test]
@@ -552,53 +525,39 @@ mod tests {
     }
 
     #[test]
-    fn test_fs_store_clear_removes_the_file_and_is_idempotent() {
+    fn test_fs_store_clear_removes_valid_or_corrupt_file_idempotently() {
         let dir = tempfile::tempdir().unwrap();
         let store = FsStore::new(dir.path(), "s");
         store.save(&full_view()).unwrap();
 
         store.clear().unwrap();
         store.clear().unwrap();
-
         assert_eq!(store.load(), Ok(None));
         assert!(entries(dir.path()).is_empty());
-    }
 
-    #[test]
-    fn test_fs_store_clear_removes_a_corrupt_file() {
-        let dir = tempfile::tempdir().unwrap();
         write_private(&dir.path().join("s.settings"), "{not json");
-        let store = FsStore::new(dir.path(), "s");
         assert!(store.load().is_err());
-
         store.clear().unwrap();
-
         assert_eq!(store.load(), Ok(None));
     }
 
     #[test]
-    fn test_fs_store_sessions_do_not_share_a_file() {
-        let dir = tempfile::tempdir().unwrap();
-        FsStore::new(dir.path(), "a").save(&full_view()).unwrap();
-        assert_eq!(FsStore::new(dir.path(), "b").load(), Ok(None));
-    }
-
-    #[test]
-    fn test_fs_store_directories_are_namespaces() {
+    fn test_fs_store_isolates_sessions_and_directories() {
         let one = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();
-        FsStore::new(one.path(), "s").save(&full_view()).unwrap();
-        assert_eq!(FsStore::new(other.path(), "s").load(), Ok(None));
+        FsStore::new(one.path(), "a").save(&full_view()).unwrap();
+        assert_eq!(FsStore::new(one.path(), "b").load(), Ok(None));
+        assert_eq!(FsStore::new(other.path(), "a").load(), Ok(None));
     }
 
     #[test]
-    fn test_boot_refuses_a_corrupt_file_and_names_the_way_out() {
+    fn test_boot_refuses_corrupt_or_malformed_file_and_formats_close_hint() {
         let dir = tempfile::tempdir().unwrap();
-        write_private(&dir.path().join("work.settings"), "{not json");
+        let path = dir.path().join("work.settings");
+        write_private(&path, "{not json");
         let store = FsStore::new(dir.path(), "work");
 
         let err = Running::boot_from(Running::defaults(), &store, "work", None, None).unwrap_err();
-
         let StoreError::SecuredUnreadable(message) = err else {
             panic!("expected SecuredUnreadable, got {err:?}");
         };
@@ -607,18 +566,33 @@ mod tests {
             message.contains("agent-browser --session work close"),
             "{message}"
         );
-    }
 
-    #[test]
-    fn test_boot_refuses_a_file_with_the_wrong_shape() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(
-            dir.path().join("s.settings"),
-            r#"{"allowedDomains":"a.com"}"#,
+        let err = Running::boot_from(Running::defaults(), &store, "work", Some("team a"), None)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("agent-browser --namespace 'team a' --session work close"),
+            "{err}"
+        );
+
+        let err = Running::boot_from(
+            Running::defaults(),
+            &store,
+            "work",
+            Some("team"),
+            Some("/tmp/ab sock"),
         )
-        .unwrap();
-        let store = FsStore::new(dir.path(), "s");
-        assert!(Running::boot_from(Running::defaults(), &store, "s", None, None).is_err());
+        .unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "AGENT_BROWSER_SOCKET_DIR='/tmp/ab sock' agent-browser --namespace team --session work close"
+            ),
+            "{err}"
+        );
+
+        write_private(&path, r#"{"allowedDomains":"a.com"}"#);
+        let err = Running::boot_from(Running::defaults(), &store, "work", None, None).unwrap_err();
+        assert!(err.to_string().contains("not valid"), "{err}");
     }
 
     #[cfg(unix)]
@@ -658,45 +632,6 @@ mod tests {
         assert!(
             message.contains("dddd"),
             "the file is still named: {message}"
-        );
-    }
-
-    #[test]
-    fn test_boot_refusal_names_the_namespace_when_one_is_in_effect() {
-        let dir = tempfile::tempdir().unwrap();
-        write_private(&dir.path().join("s.settings"), "{not json");
-        let store = FsStore::new(dir.path(), "s");
-
-        let err =
-            Running::boot_from(Running::defaults(), &store, "s", Some("team a"), None).unwrap_err();
-
-        assert!(
-            err.to_string()
-                .contains("agent-browser --namespace 'team a' --session s close"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn test_boot_refusal_names_the_socket_dir_when_one_is_set() {
-        let dir = tempfile::tempdir().unwrap();
-        write_private(&dir.path().join("s.settings"), "{not json");
-        let store = FsStore::new(dir.path(), "s");
-
-        let err = Running::boot_from(
-            Running::defaults(),
-            &store,
-            "s",
-            Some("team"),
-            Some("/tmp/ab sock"),
-        )
-        .unwrap_err();
-
-        assert!(
-            err.to_string().contains(
-                "AGENT_BROWSER_SOCKET_DIR='/tmp/ab sock' agent-browser --namespace team --session s close"
-            ),
-            "{err}"
         );
     }
 
@@ -791,7 +726,7 @@ mod tests {
     }
 
     #[test]
-    fn test_boot_stored_settings_win_over_the_environment() {
+    fn test_boot_stored_settings_replace_environment_completely() {
         let store = MemStore::default();
         store.save(&full_view()).unwrap();
         let seed = lookup(&[
@@ -799,15 +734,9 @@ mod tests {
             ("AGENT_BROWSER_ACTION_POLICY", "/env/policy.json"),
             ("AGENT_BROWSER_CONFIRM_ACTIONS", "eval"),
         ]);
-
         let running = Running::boot_from(seed, &store, "s", None, None).unwrap();
-
         assert_eq!(running.security(), full_view());
-    }
 
-    #[test]
-    fn test_boot_stored_file_is_complete_for_the_three_settings() {
-        let store = MemStore::default();
         store
             .save(&SecurityView {
                 allowed_domains: Some(vec!["a.com".into()]),
@@ -815,9 +744,7 @@ mod tests {
             })
             .unwrap();
         let seed = lookup(&[("AGENT_BROWSER_CONFIRM_ACTIONS", "eval")]);
-
         let running = Running::boot_from(seed, &store, "s", None, None).unwrap();
-
         assert_eq!(running.security().confirm_actions, None);
         assert_eq!(
             running.security().allowed_domains,
@@ -826,12 +753,14 @@ mod tests {
     }
 
     #[test]
-    fn test_boot_without_a_file_uses_the_environment_and_stores_it() {
+    fn test_boot_without_stored_file_persists_only_security_settings() {
         let store = MemStore::default();
+        let seed = lookup(&[("AGENT_BROWSER_PROXY", "http://p:1")]);
+        Running::boot_from(seed, &store, "s", None, None).unwrap();
+        assert_eq!(store.stored(), None);
+
         let seed = lookup(&[("AGENT_BROWSER_ALLOWED_DOMAINS", "a.com, b.com")]);
-
         let running = Running::boot_from(seed, &store, "s", None, None).unwrap();
-
         let expected = SecurityView {
             allowed_domains: Some(vec!["a.com".into(), "b.com".into()]),
             ..SecurityView::default()
@@ -841,17 +770,7 @@ mod tests {
     }
 
     #[test]
-    fn test_boot_without_a_file_or_security_settings_stores_nothing() {
-        let store = MemStore::default();
-        let seed = lookup(&[("AGENT_BROWSER_PROXY", "http://p:1")]);
-
-        Running::boot_from(seed, &store, "s", None, None).unwrap();
-
-        assert_eq!(store.stored(), None);
-    }
-
-    #[test]
-    fn test_orphan_sessions_lists_dead_sessions_only_and_removes_nothing() {
+    fn test_orphan_sessions_lists_dead_sessions_only_and_handles_missing_dir() {
         let dir = tempfile::tempdir().unwrap();
         for name in [
             "dead.settings",
@@ -866,11 +785,7 @@ mod tests {
 
         assert_eq!(orphans, ["dead"]);
         assert_eq!(entries(dir.path()).len(), 4);
-    }
-
-    #[test]
-    fn test_orphan_sessions_on_a_missing_directory_is_empty() {
-        assert!(orphan_sessions(Path::new("/nonexistent/ab-dir"), |_| false).is_empty());
+        assert!(orphan_sessions(&dir.path().join("missing"), |_| false).is_empty());
     }
 
     #[test]
@@ -883,6 +798,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
         guard.remove("AGENT_BROWSER_NAMESPACE");
+        guard.remove("XDG_RUNTIME_DIR");
         let path = SessionFile::Settings.path("s");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         write_private(&path, "{not json");
@@ -896,27 +812,19 @@ mod tests {
     }
 
     #[test]
-    fn test_clear_path_removes_an_empty_directory_in_place_of_the_file() {
+    fn test_clear_path_handles_empty_and_non_empty_directories() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("s.settings");
-        fs::create_dir(&path).unwrap();
+        let empty = dir.path().join("empty.settings");
+        fs::create_dir(&empty).unwrap();
+        clear_path(&empty).unwrap();
+        assert!(!empty.exists());
+        clear_path(&empty).unwrap();
 
-        clear_path(&path).unwrap();
-
-        assert!(!path.exists());
-        clear_path(&path).unwrap();
-    }
-
-    #[test]
-    fn test_clear_path_names_an_entry_it_cannot_remove() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("s.settings");
-        fs::create_dir(&path).unwrap();
-        fs::write(path.join("keep"), "x").unwrap();
-
-        let err = clear_path(&path).unwrap_err();
-
+        let non_empty = dir.path().join("s.settings");
+        fs::create_dir(&non_empty).unwrap();
+        fs::write(non_empty.join("keep"), "x").unwrap();
+        let err = clear_path(&non_empty).unwrap_err();
         assert!(err.contains("s.settings"), "{err}");
-        assert!(path.join("keep").exists());
+        assert!(non_empty.join("keep").exists());
     }
 }

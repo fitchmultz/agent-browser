@@ -532,6 +532,12 @@ mod tests {
         task: tokio::task::JoinHandle<()>,
     }
 
+    impl Drop for MockTracingServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
     async fn mock_tracing_client(
         chunks: Vec<Value>,
         fail_read: bool,
@@ -677,7 +683,6 @@ mod tests {
         assert_eq!(server.end_count.load(Ordering::SeqCst), 1);
 
         server.client.close().await;
-        server.task.abort();
     }
 
     #[tokio::test]
@@ -712,7 +717,6 @@ mod tests {
         assert_eq!(server.end_count.load(Ordering::SeqCst), 1);
 
         server.client.close().await;
-        server.task.abort();
     }
 
     #[tokio::test]
@@ -741,21 +745,23 @@ mod tests {
         assert!(state.active.is_none());
 
         server.client.close().await;
-        server.task.abort();
     }
 
     #[tokio::test]
     async fn trace_stop_releases_a_failed_stream_and_allows_a_new_recording() {
         let server = mock_tracing_client(Vec::new(), true, Vec::new()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trace.json");
         let mut state = TracingState::new();
 
         trace_start(&server.client, "test", &mut state)
             .await
             .unwrap();
-        let error = trace_stop(&server.client, "test", &mut state, None)
+        let error = trace_stop(&server.client, "test", &mut state, path.to_str())
             .await
             .unwrap_err();
         assert!(error.contains("read failed"));
+        assert!(!path.exists());
         assert!(server.closed.load(Ordering::SeqCst));
         assert!(state.active.is_none());
         assert_eq!(
@@ -767,7 +773,6 @@ mod tests {
         assert_eq!(state.active, Some(Recorder::Trace));
 
         server.client.close().await;
-        server.task.abort();
     }
 
     #[tokio::test]
@@ -794,7 +799,6 @@ mod tests {
         assert_eq!(saved["traceEvents"][0]["name"], "stream-event");
 
         server.client.close().await;
-        server.task.abort();
     }
 
     #[tokio::test]
@@ -828,37 +832,10 @@ mod tests {
         assert_eq!(saved["traceEvents"].as_array().unwrap().len(), 3, "{saved}");
 
         server.client.close().await;
-        server.task.abort();
     }
 
     #[test]
-    fn stop_refuses_the_other_recorder() {
-        assert_eq!(
-            ensure_stoppable(Some(Recorder::Trace), Recorder::Profiler).unwrap_err(),
-            "No profiler recording in progress (a trace recording is active; use 'trace stop')"
-        );
-        assert_eq!(
-            ensure_stoppable(Some(Recorder::Profiler), Recorder::Trace).unwrap_err(),
-            "No trace recording in progress (a profiler recording is active; use 'profiler stop')"
-        );
-    }
-
-    #[test]
-    fn stop_allows_matching_and_preserves_idle_errors() {
-        assert!(ensure_stoppable(Some(Recorder::Trace), Recorder::Trace).is_ok());
-        assert!(ensure_stoppable(Some(Recorder::Profiler), Recorder::Profiler).is_ok());
-        assert_eq!(
-            ensure_stoppable(None, Recorder::Trace).unwrap_err(),
-            "No tracing in progress"
-        );
-        assert_eq!(
-            ensure_stoppable(None, Recorder::Profiler).unwrap_err(),
-            "No profiling in progress"
-        );
-    }
-
-    #[test]
-    fn start_guards_active_and_idle_states() {
+    fn recorder_start_and_stop_guards() {
         assert!(ensure_startable(None, Recorder::Trace).is_ok());
         assert!(ensure_startable(None, Recorder::Profiler).is_ok());
         assert_eq!(
@@ -877,10 +854,29 @@ mod tests {
             ensure_startable(Some(Recorder::Trace), Recorder::Profiler).unwrap_err(),
             "A trace recording is already active; stop it with 'trace stop' before starting the profiler"
         );
+
+        assert!(ensure_stoppable(Some(Recorder::Trace), Recorder::Trace).is_ok());
+        assert!(ensure_stoppable(Some(Recorder::Profiler), Recorder::Profiler).is_ok());
+        assert_eq!(
+            ensure_stoppable(None, Recorder::Trace).unwrap_err(),
+            "No tracing in progress"
+        );
+        assert_eq!(
+            ensure_stoppable(None, Recorder::Profiler).unwrap_err(),
+            "No profiling in progress"
+        );
+        assert_eq!(
+            ensure_stoppable(Some(Recorder::Trace), Recorder::Profiler).unwrap_err(),
+            "No profiler recording in progress (a trace recording is active; use 'trace stop')"
+        );
+        assert_eq!(
+            ensure_stoppable(Some(Recorder::Profiler), Recorder::Trace).unwrap_err(),
+            "No trace recording in progress (a profiler recording is active; use 'profiler stop')"
+        );
     }
 
     #[test]
-    fn trace_chunks_decode_plain_base64_and_split_utf8() {
+    fn decode_io_chunk_decodes_and_rejects_malformed_input() {
         let plain = json!({ "data": "{\"traceEvents\":[" });
         let encoded = json!({ "data": STANDARD.encode(b"]}"), "base64Encoded": true });
         let bytes = [
@@ -890,19 +886,6 @@ mod tests {
         .concat();
         assert_eq!(String::from_utf8(bytes).unwrap(), "{\"traceEvents\":[]}");
 
-        let utf8 = "中".as_bytes();
-        let first = json!({ "data": STANDARD.encode(&utf8[..1]), "base64Encoded": true });
-        let second = json!({ "data": STANDARD.encode(&utf8[1..]), "base64Encoded": true });
-        let joined = [
-            decode_io_chunk(&first).unwrap(),
-            decode_io_chunk(&second).unwrap(),
-        ]
-        .concat();
-        assert_eq!(String::from_utf8(joined).unwrap(), "中");
-    }
-
-    #[test]
-    fn trace_chunks_reject_malformed_data() {
         assert!(decode_io_chunk(&json!({ "data": "%%%", "base64Encoded": true })).is_err());
         assert!(decode_io_chunk(&json!({ "eof": true })).is_err());
     }

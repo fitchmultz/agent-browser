@@ -1,14 +1,12 @@
 //! Integration tests for `agent-browser doctor`.
 //!
 //! These tests spawn the real CLI binary via `env!("CARGO_BIN_EXE_*")` and
-//! verify the doctor command produces sane output. They override
-//! `AGENT_BROWSER_SOCKET_DIR` and `HOME` / `USERPROFILE` so the doctor
-//! inspects a throwaway directory and never touches the user's real state.
+//! verify the doctor command produces sane output in a throwaway environment.
 
-use std::process::Command;
+use super::isolated_cli;
+use serde_json::Value;
+use std::process::{Command, Output};
 use tempfile::TempDir;
-
-const BIN: &str = env!("CARGO_BIN_EXE_agent-browser");
 
 fn build_doctor_cmd(tmp: &TempDir, args: &[&str]) -> Command {
     let socket_dir = tmp.path().join("sockets");
@@ -16,17 +14,22 @@ fn build_doctor_cmd(tmp: &TempDir, args: &[&str]) -> Command {
     std::fs::create_dir_all(&socket_dir).unwrap();
     std::fs::create_dir_all(&home).unwrap();
 
-    let mut cmd = Command::new(BIN);
-    cmd.args(args)
-        .env("AGENT_BROWSER_SOCKET_DIR", &socket_dir)
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
-        // Keep the launch test's skip-logic deterministic across hosts.
-        .env_remove("AGENT_BROWSER_PROVIDER")
-        .env_remove("AGENT_BROWSER_CDP")
-        // Don't emit color codes into captured stdout.
-        .env("NO_COLOR", "1");
+    let mut cmd = isolated_cli(&home, &socket_dir);
+    cmd.current_dir(tmp.path()).args(args);
     cmd
+}
+
+fn doctor_json(output: &Output) -> Value {
+    let payload: Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("{error}: {output:?}"));
+    let failed = payload["summary"]["fail"].as_u64().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(i32::from(failed > 0)),
+        "{payload}"
+    );
+    assert_eq!(payload["success"], failed == 0, "{payload}");
+    payload
 }
 
 #[test]
@@ -37,73 +40,44 @@ fn doctor_offline_quick_json_emits_valid_payload() {
         .output()
         .expect("failed to invoke agent-browser doctor");
 
-    let code = output.status.code().unwrap_or(-1);
-    let stdout = String::from_utf8(output.stdout).expect("stdout should be utf8");
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-
-    // Exit code 0 (all pass) or 1 (one or more fails) are both valid outcomes;
-    // the doctor may legitimately report a failure on a host without Chrome.
-    assert!(
-        code == 0 || code == 1,
-        "unexpected exit code {}\nstdout:\n{}\nstderr:\n{}",
-        code,
-        stdout,
-        stderr,
-    );
-
-    let payload: serde_json::Value = serde_json::from_str(&stdout)
-        .unwrap_or_else(|e| panic!("stdout was not JSON: {}\n---\n{}", e, stdout));
-
-    assert!(payload.get("success").is_some(), "missing success field");
-    assert!(payload.get("summary").is_some(), "missing summary field");
-    assert!(payload.get("fixed").is_some(), "missing fixed field");
-
-    let summary = &payload["summary"];
-    assert!(summary["pass"].is_number());
-    assert!(summary["warn"].is_number());
-    assert!(summary["fail"].is_number());
-
+    let payload = doctor_json(&output);
+    assert_eq!(payload["fixed"], serde_json::json!([]), "{payload}");
     let checks = payload["checks"]
         .as_array()
         .expect("checks should be an array");
     assert!(!checks.is_empty(), "checks array should not be empty");
 
-    // Every check must have a non-empty id / category / status / message.
-    for c in checks {
+    let mut ids = std::collections::HashSet::new();
+    for check in checks {
+        let id = check["id"].as_str().expect("check must have an ID");
         assert!(
-            c["id"].as_str().is_some_and(|s| !s.is_empty()),
-            "check missing id: {}",
-            c
+            !id.is_empty() && ids.insert(id),
+            "empty or duplicate ID: {check}"
         );
         assert!(
-            c["category"].as_str().is_some_and(|s| !s.is_empty()),
-            "check missing category: {}",
-            c
+            !id.starts_with("net."),
+            "offline doctor ran a network check: {check}"
         );
-        let status = c["status"].as_str().expect("status should be string");
+        for field in ["category", "message"] {
+            assert!(
+                check[field].as_str().is_some_and(|value| !value.is_empty()),
+                "check missing {field}: {check}"
+            );
+        }
         assert!(
-            ["pass", "warn", "fail", "info"].contains(&status),
-            "unexpected status {:?}",
-            status
-        );
-        assert!(
-            c["message"].as_str().is_some_and(|s| !s.is_empty()),
-            "check missing message: {}",
-            c
+            matches!(
+                check["status"].as_str(),
+                Some("pass" | "warn" | "fail" | "info")
+            ),
+            "invalid status: {check}"
         );
     }
-
-    // Check IDs must be unique now that providers / sessions / skipped-launch
-    // states each carry their own ID suffix.
-    let mut seen = std::collections::HashSet::new();
-    for c in checks {
-        let id = c["id"].as_str().unwrap();
-        assert!(
-            seen.insert(id.to_string()),
-            "duplicate check id in JSON output: {}\nfull payload:\n{}",
-            id,
-            stdout
-        );
+    for status in ["pass", "warn", "fail"] {
+        let actual = checks
+            .iter()
+            .filter(|check| check["status"] == status)
+            .count();
+        assert_eq!(payload["summary"][status], actual, "{payload}");
     }
 }
 
@@ -140,30 +114,7 @@ fn doctor_help_describes_flags_and_examples() {
     }
 }
 
-/// Run `doctor --offline --quick --json` with the provider variables cleared
-/// and return the exit code plus the parsed payload.
-fn run_provider_doctor(
-    tmp: &TempDir,
-    provider: &str,
-    key_var: &str,
-    key_value: Option<&str>,
-) -> (i32, serde_json::Value) {
-    let mut cmd = build_doctor_cmd(tmp, &["doctor", "--offline", "--quick", "--json"]);
-    cmd.env("AGENT_BROWSER_PROVIDER", provider)
-        .env_remove(key_var);
-    if let Some(value) = key_value {
-        cmd.env(key_var, value);
-    }
-
-    let output = cmd.output().expect("failed to invoke agent-browser doctor");
-    let code = output.status.code().unwrap_or(-1);
-    let stdout = String::from_utf8(output.stdout).expect("stdout should be utf8");
-    let payload: serde_json::Value = serde_json::from_str(&stdout)
-        .unwrap_or_else(|e| panic!("stdout was not JSON: {}\n---\n{}", e, stdout));
-    (code, payload)
-}
-
-fn doctor_check<'a>(payload: &'a serde_json::Value, id: &str) -> &'a serde_json::Value {
+fn doctor_check<'a>(payload: &'a Value, id: &str) -> &'a Value {
     payload["checks"]
         .as_array()
         .expect("checks should be an array")
@@ -195,7 +146,13 @@ fn doctor_fails_for_a_selected_provider_without_a_usable_key() {
             "providers.browserbase",
         ),
     ] {
-        let (code, payload) = run_provider_doctor(&tmp, provider, key_var, key_value);
+        let mut cmd = build_doctor_cmd(&tmp, &["doctor", "--offline", "--quick", "--json"]);
+        cmd.env("AGENT_BROWSER_PROVIDER", provider);
+        if let Some(value) = key_value {
+            cmd.env(key_var, value);
+        }
+        let output = cmd.output().unwrap();
+        let payload = doctor_json(&output);
         let entry = doctor_check(&payload, check_id);
         assert_eq!(
             entry["status"].as_str(),
@@ -220,29 +177,25 @@ fn doctor_fails_for_a_selected_provider_without_a_usable_key() {
             "unexpected fix for {}",
             check_id
         );
-        assert_eq!(code, 1, "doctor must exit 1 when a check fails");
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "doctor must exit 1 for {check_id}"
+        );
     }
 }
 
 #[test]
 fn doctor_skips_the_gateway_probe_for_a_blank_key() {
     let tmp = TempDir::new().unwrap();
-    // A loopback endpoint keeps a wrongly scheduled probe from reaching the
-    // network: it would be reported as unreachable instead.
+    // Keep both the mandatory CDN probe and any gateway probe on loopback.
     let mut cmd = build_doctor_cmd(&tmp, &["doctor", "--quick", "--json"]);
     cmd.env("AI_GATEWAY_API_KEY", "   ")
-        .env("AI_GATEWAY_URL", "http://127.0.0.1:9/gateway")
-        .env_remove("BROWSER_USE_API_KEY");
+        .env("AI_GATEWAY_URL", "http://127.0.0.1:0/gateway")
+        .env("HTTPS_PROXY", "http://127.0.0.1:0");
 
-    let output = cmd.output().expect("failed to invoke agent-browser doctor");
-    let code = output.status.code().unwrap_or(-1);
-    let stdout = String::from_utf8(output.stdout).expect("stdout should be utf8");
-    let payload: serde_json::Value = serde_json::from_str(&stdout)
-        .unwrap_or_else(|e| panic!("stdout was not JSON: {}\n---\n{}", e, stdout));
-
-    // The online run may legitimately fail a probe on a host without network.
-    assert!(code == 0 || code == 1, "unexpected exit code {}", code);
-
+    let payload = doctor_json(&cmd.output().unwrap());
+    doctor_check(&payload, "net.chrome_cdn");
     assert!(
         payload["checks"]
             .as_array()

@@ -27,9 +27,18 @@ function commandResult(stdout = "{}", stderr = "", exitCode = 0) {
   };
 }
 
-test("imports vercel entry without loading a real @vercel/sandbox module", async () => {
-  assert.equal(typeof getSandboxCredentials, "function");
-});
+function fakeSandbox(overrides = {}) {
+  return {
+    async runCommand() {
+      return commandResult();
+    },
+    async snapshot() {
+      return { snapshotId: "snap" };
+    },
+    async stop() {},
+    ...overrides,
+  };
+}
 
 test("reads explicit Vercel credentials", () => {
   assert.deepEqual(
@@ -140,17 +149,12 @@ test("rejects invalid Vercel system dependency names", async () => {
 
 test("stops a fresh Vercel sandbox when bootstrap fails", async () => {
   let stopped = false;
-  const sandbox = {
-    async runCommand() {
-      return commandResult("", "install failed", 1);
-    },
-    async snapshot() {
-      return { snapshotId: "snap" };
-    },
-    async stop() {
+  const sandbox = fakeSandbox({
+    runCommand: async () => commandResult("", "install failed", 1),
+    stop: async () => {
       stopped = true;
     },
-  };
+  });
 
   await assert.rejects(
     () =>
@@ -166,17 +170,11 @@ test("stops a fresh Vercel sandbox when bootstrap fails", async () => {
 
 test("withAgentBrowserSandbox stops the sandbox", async () => {
   let stopped = false;
-  const sandbox = {
-    async runCommand() {
-      return commandResult();
-    },
-    async snapshot() {
-      return { snapshotId: "snap" };
-    },
-    async stop() {
+  const sandbox = fakeSandbox({
+    stop: async () => {
       stopped = true;
     },
-  };
+  });
 
   const value = await withAgentBrowserSandbox(async () => 42, {
     Sandbox: { async create() { return sandbox; } },
@@ -189,17 +187,11 @@ test("withAgentBrowserSandbox stops the sandbox", async () => {
 });
 
 test("withAgentBrowserSandbox preserves callback failure when stop fails", async () => {
-  const sandbox = {
-    async runCommand() {
-      return commandResult();
-    },
-    async snapshot() {
-      return { snapshotId: "snap" };
-    },
-    async stop() {
+  const sandbox = fakeSandbox({
+    stop: async () => {
       throw new Error("stop failed");
     },
-  };
+  });
 
   await assert.rejects(
     () =>
@@ -218,17 +210,11 @@ test("withAgentBrowserSandbox preserves callback failure when stop fails", async
 });
 
 test("withAgentBrowserSandbox surfaces stop failure after success", async () => {
-  const sandbox = {
-    async runCommand() {
-      return commandResult();
-    },
-    async snapshot() {
-      return { snapshotId: "snap" };
-    },
-    async stop() {
+  const sandbox = fakeSandbox({
+    stop: async () => {
       throw new Error("stop failed");
     },
-  };
+  });
 
   await assert.rejects(
     () =>
@@ -242,15 +228,9 @@ test("withAgentBrowserSandbox surfaces stop failure after success", async () => 
 });
 
 test("creates a Vercel sandbox snapshot", async () => {
-  const sandbox = {
-    async runCommand() {
-      return commandResult();
-    },
-    async snapshot() {
-      return { snapshotId: "snap_123" };
-    },
-    async stop() {},
-  };
+  const sandbox = fakeSandbox({
+    snapshot: async () => ({ snapshotId: "snap_123" }),
+  });
 
   const snapshotId = await createAgentBrowserSnapshot({
     Sandbox: { async create() { return sandbox; } },
@@ -262,17 +242,14 @@ test("creates a Vercel sandbox snapshot", async () => {
 });
 
 test("createAgentBrowserSnapshot preserves snapshot failure when stop fails", async () => {
-  const sandbox = {
-    async runCommand() {
-      return commandResult();
-    },
-    async snapshot() {
+  const sandbox = fakeSandbox({
+    snapshot: async () => {
       throw new Error("snapshot failed");
     },
-    async stop() {
+    stop: async () => {
       throw new Error("stop failed");
     },
-  };
+  });
 
   await assert.rejects(
     () =>

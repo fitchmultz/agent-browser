@@ -674,10 +674,7 @@ mod tests {
         fs::create_dir_all(&skill_dir).unwrap();
         fs::write(
             skill_dir.join("SKILL.md"),
-            format!(
-                "---\nname: {}\ndescription: {}\n---\n\n# {}\n\nContent here.\n",
-                name, description, name
-            ),
+            format!("---\nname: {name}\ndescription: {description}\n---\n"),
         )
         .unwrap();
     }
@@ -694,83 +691,48 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_frontmatter_basic() {
-        let content = "---\nname: test-skill\ndescription: A test skill.\n---\n\n# Test\n";
-        let (name, desc, hidden) = parse_frontmatter(content).unwrap();
-        assert_eq!(name, "test-skill");
-        assert_eq!(desc, "A test skill.");
-        assert!(!hidden);
+    fn parse_frontmatter_reads_multiline_description_and_hidden_flag() {
+        for (visibility, expected_hidden) in [
+            ("", false),
+            ("hidden: true\n", true),
+            ("hidden: false\n", false),
+        ] {
+            let content = format!(
+                "---\nname: test\ndescription: First line\n  continued here\n{visibility}---\n\n# Body\n"
+            );
+            let (name, desc, hidden) = parse_frontmatter(&content).unwrap();
+            assert_eq!(name, "test");
+            assert_eq!(desc, "First line continued here");
+            assert_eq!(hidden, expected_hidden, "{visibility:?}");
+        }
     }
 
     #[test]
-    fn test_parse_frontmatter_multiline_description() {
-        let content =
-            "---\nname: test\ndescription: First line\n  continued here\n  and here\n---\n";
-        let (name, desc, hidden) = parse_frontmatter(content).unwrap();
-        assert_eq!(name, "test");
-        assert_eq!(desc, "First line continued here and here");
-        assert!(!hidden);
+    fn parse_frontmatter_requires_frontmatter_and_a_name() {
+        for content in [
+            "# No frontmatter\n",
+            "---\ndescription: No name field\n---\n",
+        ] {
+            assert!(parse_frontmatter(content).is_none(), "{content:?}");
+        }
     }
 
     #[test]
-    fn test_parse_frontmatter_hidden_true() {
-        let content = "---\nname: stub\ndescription: A bootstrap stub.\nhidden: true\n---\n";
-        let (name, desc, hidden) = parse_frontmatter(content).unwrap();
-        assert_eq!(name, "stub");
-        assert_eq!(desc, "A bootstrap stub.");
-        assert!(hidden);
-    }
-
-    #[test]
-    fn test_parse_frontmatter_hidden_false() {
-        let content = "---\nname: visible\ndescription: Visible.\nhidden: false\n---\n";
-        let (_, _, hidden) = parse_frontmatter(content).unwrap();
-        assert!(!hidden);
-    }
-
-    #[test]
-    fn test_parse_frontmatter_no_frontmatter() {
-        let content = "# Just a heading\n\nNo frontmatter here.\n";
-        assert!(parse_frontmatter(content).is_none());
-    }
-
-    #[test]
-    fn test_parse_frontmatter_missing_name() {
-        let content = "---\ndescription: No name field\n---\n";
-        assert!(parse_frontmatter(content).is_none());
-    }
-
-    #[test]
-    fn test_discover_skills_single_dir() {
-        let tmp = tempfile::tempdir().unwrap();
-        create_test_skill(tmp.path(), "alpha", "Alpha skill");
-        create_test_skill(tmp.path(), "beta", "Beta skill");
-
-        // Non-skill directory (no SKILL.md)
-        fs::create_dir_all(tmp.path().join("not-a-skill")).unwrap();
-        fs::write(tmp.path().join("not-a-skill").join("README.md"), "hi").unwrap();
-
-        let dirs = vec![tmp.path().to_path_buf()];
-        let skills = discover_skills(&dirs);
-        assert_eq!(skills.len(), 2);
-        assert_eq!(skills[0].name, "alpha");
-        assert_eq!(skills[1].name, "beta");
-    }
-
-    #[test]
-    fn test_discover_skills_multiple_dirs() {
+    fn discover_skills_sorts_across_dirs_and_ignores_non_skills() {
         let tmp1 = tempfile::tempdir().unwrap();
         let tmp2 = tempfile::tempdir().unwrap();
-        create_test_skill(tmp1.path(), "alpha", "Alpha skill");
-        create_test_skill(tmp2.path(), "beta", "Beta skill");
-        create_test_skill(tmp2.path(), "gamma", "Gamma skill");
+        create_test_skill(tmp1.path(), "beta", "Beta skill");
+        create_test_skill(tmp2.path(), "alpha", "Alpha skill");
+        fs::create_dir(tmp2.path().join("not-a-skill")).unwrap();
 
-        let dirs = vec![tmp1.path().to_path_buf(), tmp2.path().to_path_buf()];
-        let skills = discover_skills(&dirs);
-        assert_eq!(skills.len(), 3);
-        assert_eq!(skills[0].name, "alpha");
-        assert_eq!(skills[1].name, "beta");
-        assert_eq!(skills[2].name, "gamma");
+        let skills = discover_skills(&[tmp1.path().to_path_buf(), tmp2.path().to_path_buf()]);
+        assert_eq!(
+            skills
+                .iter()
+                .map(|skill| skill.name.as_str())
+                .collect::<Vec<_>>(),
+            ["alpha", "beta"]
+        );
     }
 
     #[test]
@@ -780,14 +742,7 @@ mod tests {
             truncate_description("this is a longer description that should be truncated", 20),
             "this is a longer..."
         );
-    }
-
-    #[test]
-    fn test_truncate_description_multibyte() {
-        let desc = "Browse \u{00e9}l\u{00e9}ments and \u{65e5}\u{672c}\u{8a9e} pages quickly";
-        let result = truncate_description(desc, 20);
-        assert!(result.ends_with("..."));
-        assert!(result.len() <= 30);
+        assert_eq!(truncate_description("café", 4), "caf...");
     }
 
     #[test]
