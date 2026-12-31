@@ -10,7 +10,7 @@ use tokio::task::{JoinError, JoinSet};
 use super::super::actions::{execute_command, DaemonState};
 use super::super::stream::IdleActivity;
 use super::{DaemonFiles, DaemonListener};
-use crate::connection::INTERNAL_DAEMON_SHUTDOWN_ACTION;
+use crate::connection::{SpawnLock, INTERNAL_DAEMON_SHUTDOWN_ACTION};
 
 /// The listener and session files must be gone before any completed `close`
 /// is acknowledged. The next command can then start a fresh daemon (#2134).
@@ -46,15 +46,19 @@ impl CloseHandshake {
         listener: DaemonListener,
         files: &mut DaemonFiles<'_>,
         connections: &mut JoinSet<()>,
-    ) -> Result<(), String> {
-        let removed = files.remove_owned_files();
+    ) -> Result<SpawnLock, String> {
+        let publication = files.remove_owned_files();
         drop(listener);
-        if let Err(error) = removed {
-            connections.shutdown().await;
-            return Err(error);
+        match publication {
+            Ok(publication) => {
+                self.drain(connections).await;
+                Ok(publication)
+            }
+            Err(error) => {
+                connections.shutdown().await;
+                Err(error)
+            }
         }
-        self.drain(connections).await;
-        Ok(())
     }
 
     /// Idle and queued connections stop immediately. Let all completed commands

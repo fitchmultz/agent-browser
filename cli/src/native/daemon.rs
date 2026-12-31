@@ -21,7 +21,7 @@ use super::browser_process::ProcessState;
 use super::state;
 use super::stream::{IdleActivity, StreamServer};
 use crate::admission;
-use crate::connection::SpawnLock;
+use crate::connection::{publication_lock_name, SpawnLock};
 use crate::session_files::{owns_session, remove_daemon_files, SessionFile};
 use crate::session_settings::{FsStore, Running, SecurityView, Store, DEFAULT_IDLE_TIMEOUT_MS};
 use crate::validation::{is_valid_session_name, session_name_error};
@@ -104,22 +104,17 @@ struct DaemonFiles<'a> {
 }
 
 impl DaemonFiles<'_> {
-    fn lock_publication(session: &str) -> Result<SpawnLock, String> {
-        // The caller can hold the CLI's session lock while waiting for either
-        // a shutdown reply or startup. Serialize the daemon's file operations
-        // separately; a dot cannot occur in a valid browser session name.
-        SpawnLock::acquire(&format!("{session}.daemon"))
+    fn lock_publication(dir: &Path, session: &str) -> Result<SpawnLock, String> {
+        SpawnLock::acquire_in(dir, &publication_lock_name(session))
     }
 
-    fn remove_owned_files(&mut self) -> Result<(), String> {
-        if self.wrote_pid {
-            let _lock = Self::lock_publication(self.session)?;
-            if owns_session(self.dir, self.session, process::id()) {
-                remove_daemon_files(self.dir, self.session);
-            }
-            self.wrote_pid = false;
+    fn remove_owned_files(&mut self) -> Result<SpawnLock, String> {
+        let publication = Self::lock_publication(self.dir, self.session)?;
+        if self.wrote_pid && owns_session(self.dir, self.session, process::id()) {
+            remove_daemon_files(self.dir, self.session);
         }
-        Ok(())
+        self.wrote_pid = false;
+        Ok(publication)
     }
 }
 
@@ -130,7 +125,9 @@ impl Drop for DaemonFiles<'_> {
             let _ = fs::remove_file(path);
         }
         if self.published {
-            let _ = self.remove_owned_files();
+            if self.wrote_pid {
+                drop(self.remove_owned_files());
+            }
         } else if self.wrote_pid {
             // Startup still holds the publication lock. A failed write can
             // leave a partial PID, so ownership cannot rely on parsing it.
@@ -171,7 +168,7 @@ async fn run_daemon_inner(session: &str) -> Result<(), DaemonExit> {
 
     // Declared before the file guard so it also protects rollback on startup
     // errors. A replacement cannot bind or publish while teardown unlinks.
-    let startup_lock = DaemonFiles::lock_publication(session).map_err(DaemonExit)?;
+    let startup_lock = DaemonFiles::lock_publication(&socket_dir, session).map_err(DaemonExit)?;
     // A daemon that loses the bind to a live one must leave its files alone.
     let listener = bind_listener(&socket_dir, &socket_path, session)
         .await
@@ -600,7 +597,9 @@ async fn serve_connections(
             );
         }
     }
-    result
+    // Do not publish a replacement until the retiring daemon finishes
+    // autosaving, releasing the browser, and joining maintenance.
+    result.map(drop)
 }
 
 async fn wait_until_ready<F: std::future::Future>(future: Option<F>) -> F::Output {
@@ -613,6 +612,9 @@ async fn wait_until_ready<F: std::future::Future>(future: Option<F>) -> F::Outpu
 /// With the command lock held, reclaim any batch maintenance is finishing
 /// before it can be aborted. No retry owner remains after daemon shutdown.
 async fn shutdown_backends(state: &mut DaemonState) {
+    if let Some(server) = state.stream_server.take() {
+        server.shutdown().await;
+    }
     close_backends(state).await;
     state.pending_teardown.join_workers().await;
     let pending = state.pending_teardown.take();

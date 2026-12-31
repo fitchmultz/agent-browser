@@ -6,13 +6,13 @@ Keep [AGENTS.md](AGENTS.md) identical to upstream. The fork rules below take pre
 - Always use pnpm. Run `node scripts/check-version-sync.js` to check version parity and `pnpm run test:launcher` to test the launcher.
 - Follow the [Agentic Engineering Baseline](https://fitchhub.com/standards/agent-baseline.md), the [Rust Engineering Standard](https://fitchhub.com/standards/rust.md), the [Standards Adoption Record](FORK_STANDARDS.md), and the machine-readable [standards record](.fitchhub/standards-record.json). Assume agents write and maintain all fork changes. Keep the patch small. Apply the full standards to new fork files, graduated Tier 2 files, and fork crates. Keep upstream lint and formatting profiles for Tier 3 mixed files and crates, and enforce the four axes on changed hunks and their interfaces. Leave untouched Tier 1 upstream files alone.
 - Follow the [Oxlint and Oxfmt standard](https://fitchhub.com/standards/oxlint-oxfmt.md) for fork-owned JavaScript. Run `pnpm run check:fork-js` for the scoped format, type-aware lint, and compiler checks.
-- Search before writing: before introducing a new type, schema, constant, parser, helper, or script, search the repository (respecting `.ignore`) for an existing owner and reuse or extend it rather than duplicating logic.
+- Before writing new code, search the repository for existing functions that already do what you need, and call them instead of writing your own. Respect `.ignore` and reuse the existing owner of each type, schema, constant, parser, helper, and script.
 - Give every unsafe operation its own `unsafe` block with a local `SAFETY:` proof and verify the affected paths. Release owned Chrome processes, CDP connections, and daemon resources on success, error, and cancellation. Leave attached browsers running.
-- Run the fork checks below from the repository root. The [standards record](.fitchhub/standards-record.json) and [Clippy scope](FORK_STANDARDS.md#clippy-scope) track the active waivers. For Chrome-only verification, use the last command instead of the upstream end-to-end command.
+- Run the fork checks below from the repository root. See the [standards record](.fitchhub/standards-record.json) for dependency waivers and [Clippy scope](FORK_STANDARDS.md#clippy-scope) for the upstream test profile. For Chrome-only verification, use the last command instead of the upstream end-to-end command.
 
 ```bash
 cargo fmt --manifest-path cli/Cargo.toml -- --check
-CARGO_BUILD_WARNINGS=deny cargo clippy --manifest-path cli/Cargo.toml --bins --locked -- -D warnings
+sh tools/check-clippy.sh
 cargo deny --manifest-path cli/Cargo.toml --locked check
 CARGO_BUILD_WARNINGS=deny RUST_MIN_STACK=8388608 cargo test --profile ci-test --manifest-path cli/Cargo.toml --locked
 ./tools/check-size.sh

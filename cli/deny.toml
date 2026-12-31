@@ -2,9 +2,11 @@
 yanked = "deny"
 unmaintained = "workspace"
 unsound = "all"
+unused-ignored-advisory = "deny"
+patched = "deny"
 ignore = [
-  { id = "RUSTSEC-2025-0134", reason = "Upstream Tier 1 direct dependency (rustls-pemfile); tracked by standing waiver cargo-deny-upstream-unmaintained in .fitchhub/standards-record.json until upstream migrates to rustls-pki-types." },
-  { id = "RUSTSEC-2026-0543", reason = "Upstream Tier 1 direct dependency (chrono); tracked by standing waiver cargo-deny-upstream-unmaintained in .fitchhub/standards-record.json until upstream migrates to jiff or time." },
+  { id = "RUSTSEC-2025-0134", allow = ["agent-browser"], reason = "Upstream CA bundle and TLS tests still use rustls-pemfile. Remove when they use PemObject (V19-ABR-4a)." },
+  { id = "RUSTSEC-2026-0543", allow = ["agent-browser"], reason = "Upstream cookie, recording, and provider code still uses chrono. Remove when those APIs migrate (V19-ABR-4b)." },
 ]
 
 [bans]

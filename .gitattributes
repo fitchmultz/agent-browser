@@ -1,9 +1,17 @@
-packages/@agent-browser/sandbox/mcp-tools.json text eol=lf
+packages/@agent-browser/sandbox/mcp-tools.json text eol=lf linguist-generated
 cli/src/native/test_fixtures/*.report.md text eol=lf
+cli/Cargo.lock linguist-generated
+/pnpm-lock.yaml linguist-generated
+benchmarks/pnpm-lock.yaml linguist-generated
+examples/environments/pnpm-lock.yaml linguist-generated
+examples/eve/pnpm-lock.yaml linguist-generated
+evals/bun.lock linguist-generated
+docs/tests/fixtures/docs-baseline.json linguist-generated
 
 # Vendored third-party upstream browser scripts
 cli/src/native/a11y/axe.min.js linguist-vendored
 cli/src/native/react/installHook.js linguist-vendored
+docs/src/components/stageshow/vendor/** linguist-vendored
 
 # Untouched Tier 1 upstream-verbatim files exceeding Baseline 2.2 size caps.
 # tools/check-tier1.sh verifies every size-exempt path matches upstream commit e461e8e9.
@@ -35,7 +43,6 @@ cli/src/native/scroll_settle.rs size-exempt
 cli/src/native/webdriver/actions.rs size-exempt
 cli/src/native/webdriver/client.rs size-exempt
 cli/src/native/webmcp.rs size-exempt
-cli/src/plugins.rs size-exempt
 cli/src/poppy.rs size-exempt
 cli/src/read.rs size-exempt
 examples/eve/components/ai-elements/prompt-input.tsx size-exempt

@@ -41,8 +41,8 @@ use windows_sys::Win32::System::Threading::OpenProcess;
 
 use commands::{gen_id, parse_capabilities, parse_cdp_headers, parse_command, ParseError};
 use connection::{
-    cleanup_stale_files, daemon_unreachable, ensure_daemon, get_socket_dir,
-    is_agent_browser_process, is_pid_alive, send_command, walk_daemons, DaemonOptions, Response,
+    daemon_unreachable, ensure_daemon, get_socket_dir, is_agent_browser_process, is_pid_alive,
+    send_command, walk_daemons, DaemonOptions, Response,
 };
 use flags::{clean_args, parse_flags, Flags};
 use install::run_install;
@@ -1760,6 +1760,56 @@ fn close_all_requested(args: &[String]) -> bool {
         .any(|arg| arg == "--all")
 }
 
+/// A lost close reply is not proof that the session ended. Keep both locks
+/// through the last settings write so cleanup cannot affect a replacement.
+fn finish_unanswered_close(session: &str, pid: u32) -> Result<(), String> {
+    let dir = get_socket_dir();
+    let busy = || format!("Session '{session}' changed during close. Retry the close.");
+    let _spawn = connection::try_lock_session(&dir, session).ok_or_else(busy)?;
+    let _publication =
+        connection::try_lock_session(&dir, &connection::publication_lock_name(session))
+            .ok_or_else(busy)?;
+    if !session_files::owns_session(&dir, session, pid) {
+        return Err(busy());
+    }
+    if admission::recorded_daemon_is_running(&dir, session) {
+        #[cfg(unix)]
+        if let Some(target) = connection::positive_pid(pid) {
+            // SAFETY: The record still identifies this single local daemon,
+            // not the caller, its parent, or a process group.
+            if unsafe { libc::kill(target, libc::SIGKILL) } != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::ESRCH) {
+                    return Err(format!("Failed to stop daemon (pid {pid}): {err}"));
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            // SAFETY: Request only PROCESS_TERMINATE for the recorded PID.
+            let handle = unsafe { OpenProcess(1, 0, pid) };
+            if handle != 0 {
+                // SAFETY: The process handle is valid until CloseHandle below.
+                unsafe { windows_sys::Win32::System::Threading::TerminateProcess(handle, 1) };
+                // SAFETY: This is the sole owner of the open process handle.
+                unsafe { CloseHandle(handle) };
+            }
+        }
+        if !connection::wait_for_daemon_exit(session, Duration::from_secs(5)) {
+            return Err(busy());
+        }
+    }
+    if !connection::session_endpoint_stale(session)
+        || !session_files::owns_session(&dir, session, pid)
+    {
+        return Err(busy());
+    }
+    session_files::remove_daemon_files(&dir, session);
+    native::attach_record::clear(session);
+    clear_closed_session(session);
+    Ok(())
+}
+
 fn run_close_all(flags: &Flags) {
     // walk_daemons auto-cleans stale .pid / .sock / .stream sidecar files and
     // separates out the standalone dashboard. We only want to send `close` to
@@ -1775,7 +1825,8 @@ fn run_close_all(flags: &Flags) {
     // govern them. They are closed like the others: a daemon starts with those
     // settings, so a policy denying `close` still applies.
     let orphans = session_settings::orphan_sessions(&get_socket_dir(), |session| {
-        sessions.iter().any(|(name, _)| name == session) || connection::daemon_ready(session)
+        sessions.iter().any(|(name, _)| name == session)
+            || !connection::session_endpoint_stale(session)
     });
     sessions.extend(orphans.into_iter().map(|name| (name, None)));
 
@@ -1812,12 +1863,17 @@ fn run_close_all(flags: &Flags) {
     let mut failed: Vec<(String, String)> = Vec::new();
 
     for (session, pid) in &sessions {
-        if pid.is_none() {
-            if let Err(e) = ensure_daemon_for(session, &DaemonOptions::bare(), true) {
-                failed.push((session.clone(), e));
-                continue;
+        let started = if pid.is_none() {
+            match ensure_daemon_for(session, &DaemonOptions::bare(), true) {
+                Ok(result) => !result.already_running,
+                Err(e) => {
+                    failed.push((session.clone(), e));
+                    continue;
+                }
             }
-        }
+        } else {
+            false
+        };
         let cmd = json!({ "id": gen_id(), "action": "close" });
         // A close whose response was lost leaves the daemon in an unknown
         // state; force-kill it like an unreachable one.
@@ -1849,7 +1905,7 @@ fn run_close_all(flags: &Flags) {
                     (None, true) => "close is waiting for confirmation".to_string(),
                     (None, false) => "Unknown error".to_string(),
                 };
-                if pid.is_none() {
+                if started {
                     // The daemon was started only to close this session; stop
                     // it so the session is left as it was found, with its
                     // stored settings. A parked confirmation goes with it.
@@ -1863,50 +1919,18 @@ fn run_close_all(flags: &Flags) {
                 }
                 failed.push((session.clone(), err));
             }
-            Err(e) if pid.is_none() => {
-                // A daemon started only to close this session did not answer.
-                connection::stop_daemon(session);
-                failed.push((session.clone(), e));
-            }
-            Err(_) => {
-                // Daemon is unreachable despite its process existing.
-                // Force-kill the process and clean up stale files so future
-                // sessions are not poisoned.
-                let pid = &pid.unwrap_or_default();
-                if is_agent_browser_process(*pid) {
-                    #[cfg(unix)]
-                    if let Some(pid) = connection::positive_pid(*pid) {
-                        // SAFETY: The target is a single validated daemon PID.
-                        if unsafe { libc::kill(pid, libc::SIGKILL) } != 0 {
-                            let err = std::io::Error::last_os_error();
-                            if err.raw_os_error() != Some(libc::ESRCH) {
-                                failed.push((
-                                    session.clone(),
-                                    format!(
-                                        "Failed to force-kill unreachable daemon (pid {pid}): {err}"
-                                    ),
-                                ));
-                                continue;
-                            }
-                        }
+            Err(error) => {
+                let Some(pid) = *pid else {
+                    if started {
+                        connection::stop_daemon(session);
                     }
-                    #[cfg(windows)]
-                    unsafe {
-                        let handle = OpenProcess(1, 0, *pid); // PROCESS_TERMINATE = 1
-                        if handle != 0 {
-                            windows_sys::Win32::System::Threading::TerminateProcess(handle, 1);
-                            CloseHandle(handle);
-                        }
-                    }
+                    failed.push((session.clone(), error));
+                    continue;
+                };
+                match finish_unanswered_close(session, pid) {
+                    Ok(()) => closed.push(session.clone()),
+                    Err(reason) => failed.push((session.clone(), format!("{error}: {reason}"))),
                 }
-                cleanup_stale_files(session);
-                // A force-killed daemon never runs its own close cleanup, so
-                // the session's attach record is removed here instead. Without
-                // this the record outlives the session and the next command for
-                // it refuses to launch a local browser (#2780).
-                native::attach_record::clear(session);
-                clear_closed_session(session);
-                closed.push(session.clone());
             }
         }
     }
@@ -3367,6 +3391,38 @@ mod tests {
     }
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn unanswered_close_preserves_publishing_and_replaced_sessions() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let env = crate::test_utils::EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "AGENT_BROWSER_NAMESPACE",
+        ]);
+        env.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        env.remove("AGENT_BROWSER_NAMESPACE");
+        let pid = u32::MAX;
+        let record = dir.path().join("live.pid");
+        let settings = dir.path().join("live.settings");
+        let attach = dir.path().join("live.attach");
+        fs::write(&record, pid.to_string()).unwrap();
+        fs::write(&settings, "{}").unwrap();
+        fs::write(&attach, "{}").unwrap();
+        let pending = UnixListener::bind(dir.path().join("live.tmp")).unwrap();
+        assert!(finish_unanswered_close("live", pid).is_err());
+        drop(pending);
+        fs::write(&record, std::process::id().to_string()).unwrap();
+        assert!(finish_unanswered_close("live", pid).is_err());
+        assert_eq!(
+            fs::read_to_string(record).unwrap(),
+            std::process::id().to_string()
+        );
+        assert_eq!(fs::read_to_string(settings).unwrap(), "{}");
+        assert_eq!(fs::read_to_string(attach).unwrap(), "{}");
+    }
 
     #[test]
     fn close_all_requested_ignores_marker_after_end_of_options() {
