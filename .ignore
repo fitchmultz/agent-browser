@@ -2,10 +2,10 @@ cli/src/native/react/installHook.js
 cli/src/native/a11y/axe.min.js
 cli/Cargo.lock
 pnpm-lock.yaml
-*/pnpm-lock.yaml
+benchmarks/pnpm-lock.yaml
+examples/environments/pnpm-lock.yaml
+examples/eve/pnpm-lock.yaml
 evals/bun.lock
-docs/public/schema.json
-agent-browser.schema.json
 packages/@agent-browser/sandbox/mcp-tools.json
 docs/src/components/stageshow/vendor/
-docs/tests/fixtures/
+docs/tests/fixtures/docs-baseline.json

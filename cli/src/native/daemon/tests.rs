@@ -477,6 +477,13 @@ async fn external_disconnect_drains_the_accept_loops_pending_reply() {
         assert_eq!(idle.read(&mut [0]).await.unwrap(), 0);
         assert!(!path.exists());
         assert!(!pid_path.exists());
+        // The listener has gone, but a replacement cannot publish while
+        // the old daemon is draining a reply and still owns its browser.
+        assert!(crate::connection::try_lock_session(
+            dir.path(),
+            &publication_lock_name("attached")
+        )
+        .is_none());
         client.read_to_end(&mut reply).await.unwrap();
         let reply: Value = serde_json::from_slice(&reply).unwrap();
         assert_eq!(reply["success"], true);
@@ -488,6 +495,10 @@ async fn external_disconnect_drains_the_accept_loops_pending_reply() {
     })
     .await
     .expect("attached server did not retire on disconnect");
+    assert!(
+        crate::connection::try_lock_session(dir.path(), &publication_lock_name("attached"))
+            .is_some()
+    );
 }
 
 #[tokio::test(start_paused = true)]

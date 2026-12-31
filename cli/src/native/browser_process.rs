@@ -627,7 +627,11 @@ impl ChildOutput {
         let readers = match OutputReaders::start(pipes) {
             Ok(readers) => Arc::new(readers),
             Err(error) => {
-                let _ = writeln!(io::stderr(), "Failed to capture browser output: {error}");
+                let message = format!("Failed to capture browser output: {error}");
+                let _ = writeln!(io::stderr(), "{message}");
+                // The daemon can redirect stderr. Keep this failure in the
+                // startup diagnostic even when neither reader could start.
+                stderr.push(message.as_bytes());
                 Arc::new(OutputReaders::default())
             }
         };
@@ -678,10 +682,7 @@ struct Bytes(Arc<Mutex<Vec<u8>>>);
 
 impl Bytes {
     fn push(&self, chunk: &[u8]) {
-        let mut guard = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self.0.lock().expect("browser output buffer poisoned");
         guard.extend_from_slice(chunk);
         let excess = guard.len().saturating_sub(OUTPUT_BYTES);
         if excess > 0 {
@@ -690,10 +691,7 @@ impl Bytes {
     }
 
     fn text(&self) -> String {
-        let guard = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = self.0.lock().expect("browser output buffer poisoned");
         String::from_utf8_lossy(&guard).into_owned()
     }
 }
@@ -719,10 +717,7 @@ impl OutputReaders {
             #[cfg(unix)]
             cancel: Some(cancel),
         };
-        let handles = readers
-            .handles
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let handles = readers.handles.get_mut().expect("new reader list poisoned");
         for (pipe, tail) in pipes {
             if let Some(pipe) = pipe {
                 handles.push(spawn_reader(
@@ -737,10 +732,7 @@ impl OutputReaders {
     }
 
     fn join_finished(&self) -> bool {
-        let mut handles = self
-            .handles
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut handles = self.handles.lock().expect("browser reader list poisoned");
         for handle in handles.extract_if(.., |handle| handle.is_finished()) {
             join_reader(handle);
         }
@@ -754,10 +746,12 @@ impl Drop for OutputReaders {
         // escaped helper still holds the browser's output pipes open.
         #[cfg(unix)]
         drop(self.cancel.take());
-        let handles = self
-            .handles
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Even during unwinding, every handle left in the vector still
+        // belongs to us. Drain those handles without resuming normal use.
+        let handles = self.handles.get_mut().unwrap_or_else(|poisoned| {
+            let _ = writeln!(io::stderr(), "Browser reader list poisoned during shutdown");
+            poisoned.into_inner()
+        });
         for handle in handles.drain(..) {
             #[cfg(not(unix))]
             if !handle.is_finished() {

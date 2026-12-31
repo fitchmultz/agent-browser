@@ -19,7 +19,6 @@
     "respectEslintDisableDirectives": false,
   },
   "rules": {
-    "compiler-comments/no-suppression": "error",
     "array-callback-return": [
       "error",
       {
@@ -76,6 +75,7 @@
         "ts-nocheck": true,
       },
     ],
+    "compiler-comments/ban-ts-comment": "error",
     "typescript/strict-boolean-expressions": [
       "error",
       {
@@ -290,6 +290,7 @@
   },
   "overrides": [
     {
+      // Synchronous registration also works with Node's in-process test runner.
       "files": ["test/check-pins.test.mjs"],
       "rules": {
         "typescript/no-floating-promises": [

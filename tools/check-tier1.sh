@@ -3,99 +3,84 @@ set -eu
 LC_ALL=C
 export LC_ALL
 
-BASE_COMMIT="e461e8e92fc8b90d1952259f52b0351045ee6594"
+changes=.fitchhub/upstream-changes.txt
 
 repo_root=$(git rev-parse --show-toplevel)
 cd "$repo_root"
+IFS= read -r BASE_COMMIT < .fitchhub/upstream-revision
 
-tail_tmp=
-paths_tmp=
-exempt_tmp=
-tracked_tmp=
-dedup_tmp=
-nul_tmp=
+fail() {
+  printf 'check-tier1.sh: %s\n' "$*" >&2
+  exit 1
+}
+
+git cat-file -e "${BASE_COMMIT}^{commit}" 2>/dev/null ||
+  fail "upstream base commit $BASE_COMMIT not found (ensure fetch-depth: 0)"
+[ -f "$changes" ] || fail "missing $changes"
+[ -f AGENTS.md ] || fail 'missing AGENTS.md'
+[ -f AGENTS.override.md ] || fail 'missing AGENTS.override.md'
+
+tmp=
 cleanup() {
-  [ -z "${tail_tmp:-}" ] || rm -f -- "$tail_tmp"
-  [ -z "${paths_tmp:-}" ] || rm -f -- "$paths_tmp"
-  [ -z "${exempt_tmp:-}" ] || rm -f -- "$exempt_tmp"
-  [ -z "${tracked_tmp:-}" ] || rm -f -- "$tracked_tmp"
-  [ -z "${dedup_tmp:-}" ] || rm -f -- "$dedup_tmp"
-  [ -z "${nul_tmp:-}" ] || rm -f -- "$nul_tmp"
   trap - EXIT INT TERM
+  [ -z "$tmp" ] || rm -rf -- "$tmp"
 }
 trap cleanup EXIT
-trap 'cleanup; exit 130' INT
-trap 'cleanup; exit 143' TERM
+trap 'exit 130' INT
+trap 'exit 143' TERM
+tmp=$(mktemp -d)
 
-# 1. Verify AGENTS.override.md ends with the exact bytes of AGENTS.md.
-if [ ! -f AGENTS.md ]; then
-  printf 'check-tier1.sh: missing AGENTS.md\n' >&2
-  exit 1
-fi
-if [ ! -f AGENTS.override.md ]; then
-  printf 'check-tier1.sh: missing AGENTS.override.md\n' >&2
-  exit 1
-fi
+# Prove the override ends with the exact upstream instructions.
+agents_bytes=$(wc -c < AGENTS.md)
+tail -c "$((agents_bytes))" AGENTS.override.md > "$tmp/agents"
+cmp -s "$tmp/agents" AGENTS.md ||
+  fail 'AGENTS.override.md does not end with the exact bytes of AGENTS.md'
 
-agents_bytes=$(wc -c < AGENTS.md | tr -d '[:space:]')
-override_bytes=$(wc -c < AGENTS.override.md | tr -d '[:space:]')
-if [ "$override_bytes" -lt "$agents_bytes" ]; then
-  printf 'check-tier1.sh: AGENTS.override.md (%s bytes) is smaller than AGENTS.md (%s bytes)\n' \
-    "$override_bytes" "$agents_bytes" >&2
-  exit 1
-fi
+# The only exclusions are exact paths in the sorted, LF-delimited ledger.
+# Keep the upstream tree and everything passed to Git NUL-delimited.
+git ls-tree -rz --full-tree --name-only "$BASE_COMMIT" > "$tmp/upstream"
+grep -zFxf "$changes" "$tmp/upstream" > "$tmp/listed" || [ "$?" -eq 1 ]
+tr '\000' '\n' < "$tmp/listed" > "$tmp/listed-lines"
+sort "$tmp/listed-lines" > "$tmp/valid-changes"
+diff -u "$changes" "$tmp/valid-changes" ||
+  fail "$changes must contain sorted, unique paths that exist upstream"
+grep -zFxvf "$changes" "$tmp/upstream" > "$tmp/tier1" ||
+  fail 'could not determine Tier 1 paths'
 
-tail_tmp=$(mktemp)
-tail -c "$agents_bytes" AGENTS.override.md > "$tail_tmp"
-if ! cmp -s "$tail_tmp" AGENTS.md; then
-  printf 'check-tier1.sh: AGENTS.override.md does not end with the exact bytes of AGENTS.md\n' >&2
-  cmp "$tail_tmp" AGENTS.md >&2 || :
-  exit 1
-fi
-
-# 2. Verify upstream base commit exists in git history.
-if ! git cat-file -e "${BASE_COMMIT}^{commit}" 2>/dev/null; then
-  printf 'check-tier1.sh: upstream base commit %s not found in git history (ensure fetch-depth: 0)\n' \
-    "$BASE_COMMIT" >&2
-  exit 1
-fi
-
-# 3. Collect Tier 1 upstream-verbatim paths: fixed Tier 1 files plus every
-#    file marked size-exempt in .gitattributes.
-paths_tmp=$(mktemp)
-exempt_tmp=$(mktemp)
-tracked_tmp=$(mktemp)
-dedup_tmp=$(mktemp)
-nul_tmp=$(mktemp)
-
-printf '%s\n' \
+# Fixed and size-exempt paths must be upstream Tier 1, never excluded.
+printf '%s\000' \
   'AGENTS.md' \
+  'cli/src/native/a11y/axe.min.js' \
+  'cli/src/native/react/installHook.js' \
   'cli/tests/cli_integration/session_limit_cli.rs' \
-  'pip/macos/main.swift' > "$paths_tmp"
+  'pip/macos/main.swift' > "$tmp/protected"
 
-git ls-files -z > "$tracked_tmp"
-if [ -s "$tracked_tmp" ]; then
-  xargs -0 -n 64 sh -ec '
-    attrs=$(git check-attr size-exempt -- "$@")
-    for f do
-      IFS= read -r attr
-      case "${attr##*: }" in
-        set|true|TRUE|True|yes|YES|Yes|1|table|TABLE|Table)
-          printf "%s\n" "$f"
-          ;;
-      esac
-    done <<EOF
+git ls-files -z > "$tmp/tracked"
+# Include removed upstream paths, which Git no longer lists in the index.
+sort -zu "$tmp/upstream" "$tmp/tracked" > "$tmp/attr-paths"
+xargs -0 -n 64 sh -ec '
+  [ "$#" -gt 0 ] || exit 0
+  attrs=$(git check-attr size-exempt -- "$@")
+  for f do
+    IFS= read -r attr
+    case "${attr##*: }" in
+      [Ss][Ee][Tt]|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]|1|[Tt][Aa][Bb][Ll][Ee])
+        printf "%s\000" "$f"
+        ;;
+    esac
+  done <<EOF
 $attrs
 EOF
-  ' sh < "$tracked_tmp" > "$exempt_tmp"
-  cat "$exempt_tmp" >> "$paths_tmp"
-fi
+' sh < "$tmp/attr-paths" >> "$tmp/protected"
+sort -zu -o "$tmp/tier1" "$tmp/tier1"
+sort -zu "$tmp/tier1" "$tmp/protected" > "$tmp/tier1-with-protected"
+cmp -s "$tmp/tier1" "$tmp/tier1-with-protected" ||
+  fail "a fixed or size-exempt path is absent upstream or listed in $changes"
 
-sort -u "$paths_tmp" > "$dedup_tmp"
-tr '\n' '\000' < "$dedup_tmp" > "$nul_tmp"
-
-if ! xargs -0 git diff --exit-code "${BASE_COMMIT}" -- < "$nul_tmp"; then
-  printf 'check-tier1.sh: Tier 1 upstream-verbatim files diverged from %s\n' \
-    "$BASE_COMMIT" >&2
-  exit 1
-fi
+xargs -0 sh -ec '
+  base=$1
+  shift
+  git --literal-pathspecs diff --exit-code --no-ext-diff --no-textconv --ignore-submodules=none "$base" HEAD -- "$@"
+  git --literal-pathspecs diff --exit-code --no-ext-diff --no-textconv --ignore-submodules=none "$base" -- "$@"
+' sh "$BASE_COMMIT" < "$tmp/tier1" ||
+  fail "Tier 1 paths diverged from $BASE_COMMIT"

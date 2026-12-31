@@ -10,40 +10,58 @@ import { checkDockerfileContent, checkWorkflowContent } from "../tools/check-pin
 const VALID_SHA = "3d3c42e5aac5ba805825da76410c181273ba90b1";
 const VALID_DIGEST = `sha256:${"a".repeat(64)}`;
 
-nodeTest("rejects compiler suppression comments without flagging fixture strings", () => {
+nodeTest("rejects compiler suppressions without flagging non-directives", () => {
   using dir = mkdtempDisposableSync(join(tmpdir(), "agent-browser-lint-"));
-  const fixture = join(dir.path, "fixture.mjs");
   const cwd = new URL("../", import.meta.url);
   const oxlint = fileURLToPath(new URL("./bin/oxlint", import.meta.resolve("oxlint/package.json")));
 
-  /** @param {string} source */
-  function lint(source) {
-    writeFileSync(fixture, source);
-    const result = spawnSync(process.execPath, [oxlint, "-c", ".oxlintrc.fork.jsonc", fixture], {
-      cwd,
-      encoding: "utf8",
+  /** @param {...string} sources */
+  function lint(...sources) {
+    const fixtures = sources.map((source, index) => {
+      const fixture = join(dir.path, `fixture-${index}.mjs`);
+      writeFileSync(fixture, source);
+      return fixture;
     });
+    const result = spawnSync(
+      process.execPath,
+      [oxlint, "-c", ".oxlintrc.fork.jsonc", "--format", "agent", ...fixtures],
+      { cwd, encoding: "utf8" },
+    );
     if (result.error !== undefined) {
       throw result.error;
     }
     return { status: result.status, output: result.stdout + result.stderr };
   }
 
-  const valid = lint('export const fixture = "// @ts-nocheck";');
+  const valid = lint(
+    'export const fixture = "// @ts-nocheck";',
+    "// @ts-nocheckTS2345\nexport const fixture = 1;",
+    "/* explanation\n * @ts-expect-error\n */\nexport const fixture = 1;",
+  );
   assert.equal(valid.status, 0, valid.output);
-  const nonDirective = lint("// @ts-nocheckTS2345\nexport const fixture = 1;");
-  assert.equal(nonDirective.status, 0, nonDirective.output);
 
-  for (const source of [
-    "/// @TS-NOCHECK\nexport const fixture = 1;",
+  const invalid = lint(
+    '/// \t@TS-NOCHECK\nexport const fixture = Math.abs("1");',
     '// @ts-expect-errorTS2345\nexport const fixture = Math.abs("1");',
     '// @ts-ignoreTS2345\nexport const fixture = Math.abs("1");',
-    "/* explanation\n * @ts-expect-error\n */\nexport const fixture = 1;",
-    "/* oxlint-disable compiler-comments/no-suppression */\n// @ts-ignore\nexport const fixture = 1;",
-  ]) {
-    const invalid = lint(source);
-    assert.equal(invalid.status, 1, invalid.output);
-    assert.match(invalid.output, /Remove the TypeScript suppression/u);
+    '/* explanation\n * @ts-expect-error */\nexport const fixture = Math.abs("1");',
+  );
+  assert.equal(invalid.status, 1, invalid.output);
+  assert.equal(
+    invalid.output.match(/compiler-comments\(ban-ts-comment\).*prohibited/gu)?.length,
+    4,
+    invalid.output,
+  );
+
+  const unusedEnable = lint("/* oxlint-enable compiler-comments/ban-ts-comment */");
+  assert.equal(unusedEnable.status, 1, unusedEnable.output);
+  assert.match(unusedEnable.output, /Unused oxlint-enable directive/u);
+  assert.doesNotMatch(unusedEnable.output, /Disabling compiler-comments\/ban-ts-comment/u);
+
+  for (const rule of ["compiler-comments/ban-ts-comment", "typescript/ban-ts-comment"]) {
+    const disabled = lint(`/* oxlint-disable ${rule} */\nexport const fixture = 1;`);
+    assert.equal(disabled.status, 1, disabled.output);
+    assert.match(disabled.output, /Disabling compiler-comments\/ban-ts-comment is prohibited/u);
   }
 });
 

@@ -3,42 +3,44 @@
   "standards": [
     {
       "slug": "agent-baseline",
-      "version": "v1.8",
-      "url": "https://fitchhub.com/standards/agent-baseline/v1.8.md"
+      "version": "v1.9",
+      "url": "https://fitchhub.com/standards/agent-baseline/v1.9.md"
     },
     {
       "slug": "rust",
-      "version": "v2.4",
-      "url": "https://fitchhub.com/standards/rust/v2.4.md"
+      "version": "v2.4.2",
+      "url": "https://fitchhub.com/standards/rust/v2.4.2.md"
     },
     {
       "slug": "oxlint-oxfmt",
-      "version": "v6.4",
-      "url": "https://fitchhub.com/standards/oxlint-oxfmt/v6.4.md"
+      "version": "v6.5",
+      "url": "https://fitchhub.com/standards/oxlint-oxfmt/v6.5.md"
     }
   ],
   "waivers": [
     {
-      "id": "rust-clippy-bins-only",
-      "rule": "rust/v2.4#10.1-clippy-all-targets",
-      "scope": "cli",
-      "approvedBy": "standards-audit-primitives-update",
-      "approvedAt": "2026-12-30",
-      "reason": "Upstream Tier 1 test targets emit 48 Clippy 0.1.101 errors exclusively outside fork hunks; fixing them would needlessly modify untouched upstream files.",
-      "compensatingCheck": "CI enforces CARGO_BUILD_WARNINGS=deny cargo clippy --manifest-path cli/Cargo.toml --bins --locked -- -D warnings and runs full Rust test targets on Linux and Apple Silicon.",
-      "expiresOn": "2027-06-30",
-      "removalCommand": "command -v cargo >/dev/null 2>&1 || exit 2; command -v node >/dev/null 2>&1 || exit 2; command -v git >/dev/null 2>&1 || exit 2; tmp=$(mktemp) || exit 2; trap 'rm -f -- \"$tmp\"' EXIT; cargo clippy --manifest-path cli/Cargo.toml --all-targets --locked --message-format=json -- -D warnings >\"$tmp\" 2>/dev/null; rc=$?; if [ \"$rc\" -eq 0 ]; then exit 0; elif [ \"$rc\" -eq 101 ]; then node -e 'try { const fs = require(\"node:fs\"); const cp = require(\"node:child_process\"); const diff = cp.execFileSync(\"git\", [\"diff\", \"-U0\", \"e461e8e92fc8b90d1952259f52b0351045ee6594\", \"--\", \"cli\"], { encoding: \"utf8\", maxBuffer: 64 * 1024 * 1024 }); const forkLines = new Map(); let cur = null; for (const l of diff.split(\"\\n\")) { if (l.startsWith(\"+++ b/\")) { cur = l.slice(6); } else if (cur && l.startsWith(\"@@ \")) { const m = /\\+(\\d+)(?:,(\\d+))?/.exec(l); if (m) { const start = Number(m[1]); const count = m[2] === undefined ? 1 : Number(m[2]); if (count > 0) { if (!forkLines.has(cur)) forkLines.set(cur, []); forkLines.get(cur).push([start, start + count - 1]); } } } } let errs = 0; let bad = false; for (const line of fs.readFileSync(process.argv[1], \"utf8\").split(\"\\n\")) { const t = line.trim(); if (!t) continue; let obj; try { obj = JSON.parse(t); } catch { continue; } if (obj.reason !== \"compiler-message\" || !obj.message || obj.message.level !== \"error\") continue; const code = obj.message.code && obj.message.code.code; const spans = (obj.message.spans || []).filter((s) => s.is_primary); if (!code && spans.length === 0) continue; errs += 1; if (!code || !code.startsWith(\"clippy::\") || spans.length === 0) { bad = true; continue; } for (const s of spans) { const file = s.file_name.startsWith(\"cli/\") ? s.file_name : \"cli/\" + s.file_name; const ranges = forkLines.get(file) || []; if (ranges.some(([a, b]) => s.line_start <= b && s.line_end >= a)) bad = true; } } process.exit(errs > 0 && !bad ? 1 : 2); } catch { process.exit(2); }' \"$tmp\"; exit $?; else exit 2; fi"
+      "id": "rustls-pemfile-unmaintained",
+      "rule": "rust/unmaintained",
+      "scope": "cli/deny.toml",
+      "approvedBy": "fitchmultz",
+      "approvedAt": "2026-12-31",
+      "decidedBy": "standards-audit-primitives-update",
+      "decisionRef": "V19-ABR-4a",
+      "reason": "RUSTSEC-2025-0134 has no patched release. Replacing rustls-pemfile with PemObject changes error handling in upstream ca_bundle.rs and tls_cli.rs. Remove when upstream migrates.",
+      "compensatingCheck": "cargo deny checks agent-browser as the sole allowed dependent and rejects unused ignores, available patches, vulnerabilities, unsoundness, and yanks. The Tier 1 gate protects both upstream callers.",
+      "expiresOn": "2027-06-30"
     },
     {
-      "id": "cargo-deny-upstream-unmaintained",
-      "rule": "rust/v2.4#7.2-cargo-deny-advisories",
+      "id": "chrono-unmaintained",
+      "rule": "rust/unmaintained",
       "scope": "cli/deny.toml",
-      "approvedBy": "standards-audit-primitives-update",
-      "approvedAt": "2026-12-30",
-      "reason": "Direct upstream Tier 1 dependencies chrono (RUSTSEC-2026-0543) and rustls-pemfile (RUSTSEC-2025-0134) are unmaintained upstream with no semver-compatible replacement without rewriting untouched upstream files.",
-      "compensatingCheck": "CI enforces cargo deny --locked check with zero CVEs, zero unsound advisories, and zero yanked crates; only RUSTSEC-2025-0134 and RUSTSEC-2026-0543 are ignored in cli/deny.toml.",
-      "expiresOn": "2027-06-30",
-      "removalCommand": "command -v cargo-deny >/dev/null 2>&1 || exit 2; command -v node >/dev/null 2>&1 || exit 2; tmp=$(mktemp) || exit 2; trap 'rm -f -- \"$tmp\"' EXIT; printf '[advisories]\\nyanked = \"deny\"\\nunmaintained = \"workspace\"\\nunsound = \"all\"\\n' > \"$tmp\" || exit 2; out=$(cargo deny --manifest-path cli/Cargo.toml --config \"$tmp\" --locked --format json check advisories 2>&1); rc=$?; if [ \"$rc\" -eq 0 ]; then exit 0; elif [ \"$rc\" -eq 1 ]; then printf '%s\\n' \"$out\" | node -e 'try { const fs = require(\"node:fs\"); const ids = new Set([\"RUSTSEC-2025-0134\", \"RUSTSEC-2026-0543\"]); let summary = false; let matched = 0; let unexpected = false; for (const line of fs.readFileSync(0, \"utf8\").split(\"\\n\")) { const trimmed = line.trim(); if (!trimmed) continue; let obj; try { obj = JSON.parse(trimmed); } catch { continue; } if (obj.type === \"summary\" && obj.fields && obj.fields.advisories) summary = true; if (obj.type === \"diagnostic\" && obj.fields && obj.fields.severity === \"error\") { const id = obj.fields.advisory && obj.fields.advisory.id; if (id && ids.has(id)) matched += 1; else unexpected = true; } } process.exit(summary && matched > 0 && !unexpected ? 1 : 2); } catch { process.exit(2); }'; exit $?; else exit 2; fi"
+      "approvedBy": "fitchmultz",
+      "approvedAt": "2026-12-31",
+      "decidedBy": "standards-audit-primitives-update",
+      "decisionRef": "V19-ABR-4b",
+      "reason": "RUSTSEC-2026-0543 affects every chrono release. Moving to time or jiff changes upstream cookie-date parsing, public jar types, recording, and provider timestamps. Remove when upstream migrates.",
+      "compensatingCheck": "cargo deny checks agent-browser as the sole allowed dependent and rejects unused ignores, available patches, vulnerabilities, unsoundness, and yanks. The Tier 1 gate protects the upstream flow and provider code.",
+      "expiresOn": "2027-06-30"
     }
   ],
   "sizeOverrides": [

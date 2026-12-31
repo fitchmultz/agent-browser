@@ -351,8 +351,7 @@ pub fn read_session_version(session: &str) -> Option<String> {
 /// Walk the socket directory and classify each `.pid` / `.sock` entry.
 ///
 /// - Live daemons go into `sessions` with their `.version` file contents.
-/// - Stale entries (process gone, unreadable pid, orphaned `.sock`) are
-///   cleaned via [`cleanup_stale_files`] and recorded in `cleaned`.
+/// - Stale entries are rechecked under the session's locks before cleanup.
 /// - `dashboard.pid` lands in `dashboard` with liveness info; if the
 ///   process is gone, the pid file is removed and a `DashboardGone` entry
 ///   is added to `cleaned`.
@@ -403,6 +402,20 @@ fn loopback_endpoint_stale(port: u16) -> bool {
         .is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionRefused)
 }
 
+fn clean_stale_record(dir: &Path, session: &str, unchanged: impl FnOnce() -> bool) -> bool {
+    let Some(_spawn) = try_lock_session(dir, session) else {
+        return false;
+    };
+    let Some(_publication) = try_lock_session(dir, &publication_lock_name(session)) else {
+        return false;
+    };
+    if !unchanged() || !session_endpoint_stale(session) {
+        return false;
+    }
+    remove_daemon_files(dir, session);
+    true
+}
+
 fn walk_daemons_with(check_image: impl Fn(u32) -> std::io::Result<bool>) -> DaemonInventory {
     // A renamed or inaccessible executable can still be a live daemon.
     // Probe the endpoint for inventory, never to authorize signals.
@@ -444,30 +457,28 @@ fn walk_daemons_with(check_image: impl Fn(u32) -> std::io::Result<bool>) -> Daem
             _ => continue,
         };
 
-        let pid = match fs::read_to_string(entry.path())
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok())
-        {
+        let path = entry.path();
+        let read_pid = || fs::read_to_string(&path).ok()?.trim().parse::<u32>().ok();
+        let pid = match read_pid() {
             Some(p) => p,
             None => {
-                if !session_endpoint_stale(&session_name) {
-                    continue;
+                if clean_stale_record(&socket_dir, &session_name, || read_pid().is_none()) {
+                    inventory.cleaned.push(CleanedSession {
+                        name: session_name,
+                        reason: CleanReason::UnreadablePidFile,
+                    });
                 }
-                cleanup_stale_files(&session_name);
-                inventory.cleaned.push(CleanedSession {
-                    name: session_name,
-                    reason: CleanReason::UnreadablePidFile,
-                });
                 continue;
             }
         };
 
-        if !is_pid_alive(pid) || (needs_probe(pid) && session_endpoint_stale(&session_name)) {
-            cleanup_stale_files(&session_name);
-            inventory.cleaned.push(CleanedSession {
-                name: session_name,
-                reason: CleanReason::ProcessGone,
-            });
+        if (!is_pid_alive(pid) || needs_probe(pid)) && session_endpoint_stale(&session_name) {
+            if clean_stale_record(&socket_dir, &session_name, || read_pid() == Some(pid)) {
+                inventory.cleaned.push(CleanedSession {
+                    name: session_name,
+                    reason: CleanReason::ProcessGone,
+                });
+            }
             continue;
         }
 
@@ -489,8 +500,11 @@ fn walk_daemons_with(check_image: impl Fn(u32) -> std::io::Result<bool>) -> Daem
                     continue;
                 }
                 let pid_path = SessionFile::Pid.path_in(&socket_dir, session_name);
-                if !pid_path.exists() && session_endpoint_stale(session_name) {
-                    cleanup_stale_files(session_name);
+                let no_pid = || matches!(pid_path.try_exists(), Ok(false));
+                if no_pid()
+                    && session_endpoint_stale(session_name)
+                    && clean_stale_record(&socket_dir, session_name, no_pid)
+                {
                     inventory.cleaned.push(CleanedSession {
                         name: session_name.to_string(),
                         reason: CleanReason::OrphanedSocket,
@@ -985,15 +999,8 @@ fn daemon_version_matches(session: &str) -> bool {
     }
 }
 
-/// Kill a running daemon by reading its PID file and sending a kill signal.
-fn kill_stale_daemon(session: &str) {
-    // Remove the socket first so no new connections reach the old daemon
-    #[cfg(unix)]
-    {
-        let socket_path = get_socket_path(session);
-        let _ = fs::remove_file(&socket_path);
-    }
-
+/// Fall back to a signal for older or unresponsive daemons in this PID namespace.
+fn kill_stale_daemon(session: &str) -> Result<(), String> {
     let pid_path = get_pid_path(session);
     if let Ok(pid_str) = fs::read_to_string(&pid_path) {
         if let Some(pid) = pid_str
@@ -1003,7 +1010,8 @@ fn kill_stale_daemon(session: &str) {
             .filter(|p| is_agent_browser_process(*p))
         {
             #[cfg(unix)]
-            terminate_stale_daemon(pid);
+            terminate_stale_daemon(pid)
+                .map_err(|err| format!("Failed to stop daemon for session '{session}': {err}"))?;
             #[cfg(windows)]
             {
                 let _ = Command::new("taskkill")
@@ -1016,23 +1024,27 @@ fn kill_stale_daemon(session: &str) {
         }
     }
 
-    // Clean up leftover files regardless
+    // No locally identifiable daemon may mean a different PID namespace.
+    // A signal is not proof that the listener has stopped.
+    #[cfg(unix)]
+    if !session_endpoint_stale(session) {
+        return Err(format!(
+            "Session '{session}' is still listening. Close it before restarting."
+        ));
+    }
     cleanup_stale_files(session);
+    Ok(())
 }
 
 #[cfg(unix)]
-fn terminate_stale_daemon(id: u32) {
+fn terminate_stale_daemon(id: u32) -> std::io::Result<()> {
     let Some(pid) = positive_pid(id) else {
-        return;
+        return Ok(());
     };
     // SAFETY: All signals here target only the validated daemon PID.
     if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
         let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ESRCH) {
-            return;
-        }
-        eprintln!("Warning: failed to send SIGTERM to stale daemon {pid}: {err}");
-        return;
+        return signal_result(err);
     }
     // Wait up to 1s for graceful shutdown, then force-kill
     for _ in 0..10 {
@@ -1040,26 +1052,32 @@ fn terminate_stale_daemon(id: u32) {
         // SAFETY: Signal zero checks only the validated positive PID.
         if unsafe { libc::kill(pid, 0) } != 0 {
             let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::ESRCH) {
-                return;
-            }
-            // EPERM (or other non-ESRCH error) means the process is still alive
-            // and cannot be signaled; stop waiting instead of treating it as exited.
-            eprintln!("Warning: cannot probe stale daemon {pid}: {err}");
-            return;
+            return signal_result(err);
         }
     }
     // The PID may have changed hands during the grace period.
-    if is_agent_browser_process(id) {
+    let still_daemon = match check_agent_browser_process(id) {
+        Ok(matches) => matches,
+        Err(err) if matches!(err.raw_os_error(), Some(libc::ESRCH | libc::ENOENT)) => false,
+        Err(err) => return Err(err),
+    };
+    if still_daemon {
         // SAFETY: The positive PID still identifies an agent-browser image.
         if unsafe { libc::kill(pid, libc::SIGKILL) } != 0 {
             let err = std::io::Error::last_os_error();
-            if err.raw_os_error() != Some(libc::ESRCH) {
-                eprintln!("Warning: failed to send SIGKILL to stale daemon {pid}: {err}");
-            }
-            return;
+            return signal_result(err);
         }
         thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn signal_result(err: std::io::Error) -> std::io::Result<()> {
+    if err.raw_os_error() == Some(libc::ESRCH) {
+        Ok(())
+    } else {
+        Err(err)
     }
 }
 
@@ -1086,16 +1104,19 @@ fn request_graceful_daemon_shutdown(session: &str) -> bool {
     }
 }
 
-fn stop_existing_daemon_for_restart(session: &str) {
+fn stop_existing_daemon_for_restart(session: &str) -> Result<(), String> {
     if !request_graceful_daemon_shutdown(session) {
-        kill_stale_daemon(session);
+        kill_stale_daemon(session)?;
     }
+    Ok(())
 }
 
 /// Stops a session's daemon without a `close`, so the session's stored
 /// settings stay, the same way a restart stops it.
 pub fn stop_daemon(session: &str) {
-    stop_existing_daemon_for_restart(session);
+    if let Err(error) = stop_existing_daemon_for_restart(session) {
+        eprintln!("{error}");
+    }
 }
 
 /// Marks this process's stdout and stderr non-inheritable so a detached child cannot hold a reader's pipes open.
@@ -1126,7 +1147,11 @@ impl SpawnLock {
         let socket_dir = get_socket_dir();
         fs::create_dir_all(&socket_dir)
             .map_err(|e| format!("Failed to create socket directory: {}", e))?;
-        let path = SessionFile::Lock.path_in(&socket_dir, session);
+        Self::acquire_in(&socket_dir, session)
+    }
+
+    pub(crate) fn acquire_in(dir: &Path, session: &str) -> Result<Self, String> {
+        let path = SessionFile::Lock.path_in(dir, session);
         let file = open_lock_file(&path)?;
         file.lock()
             .map_err(|e| format!("Failed to lock session {}: {}", session, e))?;
@@ -1143,6 +1168,12 @@ pub(crate) fn try_lock_session(dir: &Path, session: &str) -> Option<fs::File> {
         Ok(()) => Some(file),
         Err(_) => None,
     }
+}
+
+pub(crate) fn publication_lock_name(session: &str) -> String {
+    // The caller may hold the spawn lock while waiting for the daemon.
+    // A valid session name cannot contain a dot.
+    format!("{session}.daemon")
 }
 
 /// Opens the lock file without following a symlink. On Unix the file must be
@@ -1386,7 +1417,7 @@ fn ensure_daemon_locked(session: &str, opts: &DaemonOptions) -> Result<DaemonRes
                 crate::color::warning_indicator()
             );
         }
-        stop_existing_daemon_for_restart(session);
+        stop_existing_daemon_for_restart(session)?;
     }
     let restarted = replacement.is_some();
 
@@ -1937,7 +1968,7 @@ mod tests {
             .read_line(&mut line)
             .unwrap();
         assert_eq!(line.trim(), "ready");
-        terminate_stale_daemon(child.id());
+        terminate_stale_daemon(child.id()).unwrap();
         let survived = child.as_mut().try_wait().unwrap().is_none();
         let _ = child.as_mut().kill();
         child.wait().unwrap();
@@ -2447,10 +2478,19 @@ mod tests {
             UnixListener::bind(crate::native::daemon::pending_socket_path(&publishing)).unwrap();
         fs::write(get_pid_path("publishing"), pid.to_string()).unwrap();
         drop(UnixListener::bind(get_socket_path("refused")).unwrap());
-        fs::write(get_pid_path("gone"), u32::MAX.to_string()).unwrap();
+        for session in ["gone", "foreign", "replacing"] {
+            fs::write(get_pid_path(session), u32::MAX.to_string()).unwrap();
+        }
+        let _foreign = UnixListener::bind(get_socket_path("foreign")).unwrap();
+        let _publishing = SpawnLock::acquire(&publication_lock_name("replacing")).unwrap();
 
         let inventory = walk_daemons();
-        assert_eq!(inventory.sessions.len(), 2);
+        assert_eq!(inventory.sessions.len(), 3);
+        assert!(inventory.sessions.iter().any(|s| s.name == "foreign"));
+        assert!(kill_stale_daemon("foreign").is_err());
+        assert!(get_pid_path("foreign").exists());
+        assert!(daemon_ready("foreign"));
+        assert!(get_pid_path("replacing").exists());
         let renamed = inventory
             .sessions
             .iter()

@@ -60,6 +60,7 @@ jobs:
             tar -xf shellcheck.tar.xz shellcheck-v0.12.0/shellcheck
           )
           shellcheck="$tools/shellcheck-v0.12.0/shellcheck"
+          command -v "$shellcheck" >/dev/null
           "$tools/actionlint" -shellcheck "$shellcheck" .github/workflows/*.yml
           "$shellcheck" scripts/*.sh skill-data/core/templates/*.sh tools/*.sh
 
@@ -190,9 +191,7 @@ jobs:
         run: cargo fmt --manifest-path cli/Cargo.toml -- --check
 
       - name: Clippy check
-        env:
-          CARGO_BUILD_WARNINGS: deny
-        run: cargo clippy --manifest-path cli/Cargo.toml --bins --locked --message-format=short -- -D warnings
+        run: sh tools/check-clippy.sh
 
       - name: Cargo deny check
         run: (cd cli && cargo deny --locked check)
@@ -314,6 +313,8 @@ jobs:
     strategy:
       matrix:
         include:
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
           - os: macos-latest
             target: aarch64-apple-darwin
 
@@ -439,6 +440,10 @@ jobs:
             target: x86_64-unknown-linux-gnu
             package: cli-linux-x64-gnu
             binary: agent-browser-linux-x64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            package: cli-linux-arm64-gnu
+            binary: agent-browser-linux-arm64
           - os: macos-latest
             target: aarch64-apple-darwin
             package: cli-darwin-arm64
