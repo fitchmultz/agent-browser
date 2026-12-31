@@ -715,21 +715,21 @@ fn action_text_keeps_the_observation_after_the_confirmation() {
 }
 
 #[test]
-fn action_text_falls_back_when_the_reply_carries_other_data() {
-    for (data, fields) in [
+fn action_text_preserves_the_destination_or_swipe_path() {
+    for (data, expected) in [
         (
             json!({"swiped": true, "from": [200, 400], "to": [200, 100]}),
-            ["from", "to"],
+            &["\"from\"", "\"to\""][..],
         ),
         (
             json!({"clicked": "#docs", "newTab": true, "url": "https://example.com/"}),
-            ["newTab", "url"],
+            &["https://example.com/"][..],
         ),
     ] {
         let result = tool_result_from_run(page_content_run(data));
         let text = result["content"][0]["text"].as_str().unwrap();
-        for field in fields {
-            assert!(text.contains(&format!("\"{field}\"")), "{text}");
+        for field in expected {
+            assert!(text.contains(field), "{text}");
         }
     }
 }

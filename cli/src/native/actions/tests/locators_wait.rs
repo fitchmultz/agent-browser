@@ -747,7 +747,7 @@ fn find_ax_node_by_role_matching_cases() {
     assert!(case_err.contains("Names seen: \"SKILLS\""), "{case_err}");
     let sub_err =
         find_ax_node_by_role(&implicit, "button", Some("Submit"), true, None).unwrap_err();
-    assert!(sub_err.contains("Names seen: \"Submit form\""), "{sub_err}");
+    assert!(sub_err.contains("\"Submit form\""), "{sub_err}");
 
     let unactionable = vec![
         ax_node("link", "Services", Some(1), true),

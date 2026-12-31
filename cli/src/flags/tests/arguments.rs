@@ -151,12 +151,20 @@ fn page_and_cdp_headers_remain_distinct() {
     let cdp = r#"{"Authorization":"Bearer cdp-token"}"#;
     let caps = r#"{"vendor:options":{"accessKey":"secret-token"}}"#;
     for extras in [
-        format!("--cdp-headers {cdp} --capabilities {caps}"),
-        format!("--cdp-headers={cdp} --capabilities={caps}"),
+        vec![
+            "--cdp-headers".into(),
+            cdp.into(),
+            "--capabilities".into(),
+            caps.into(),
+        ],
+        vec![
+            format!("--cdp-headers={cdp}"),
+            format!("--capabilities={caps}"),
+        ],
     ] {
         let mut argv = args("--cdp wss://example.com/cdp open example.com --headers");
         argv.push(page.to_string());
-        argv.extend(args(&extras));
+        argv.extend(extras);
         let flags = try_parse_flags(&argv).unwrap();
         assert_eq!(flags.cdp.as_deref(), Some("wss://example.com/cdp"));
         assert_eq!(flags.headers.as_deref(), Some(page));

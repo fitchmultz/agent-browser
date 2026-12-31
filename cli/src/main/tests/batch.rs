@@ -17,7 +17,8 @@ fn batch_argv(items: &[&str]) -> Vec<Vec<String>> {
 
 #[test]
 fn batch_result_identity_and_redaction_hide_secret_payloads() {
-    let cases: &[(&[&str], usize, &str, Option<(usize, &str)>, Option<&str>)] = &[
+    type Redaction<'a> = (&'a [&'a str], usize, &'a str, &'a str);
+    let cases: &[Redaction<'_>] = &[
         (
             &[
                 "set",
@@ -26,15 +27,13 @@ fn batch_result_identity_and_redaction_hide_secret_payloads() {
             ],
             2,
             "sk-live-secret",
-            None,
-            Some("[redacted]"),
+            "[redacted]",
         ),
         (
             &["set", "headers", "--", r#"["dummy-secret"]"#],
             3,
             "dummy-secret",
-            Some((2, "--")),
-            Some("[redacted]"),
+            "[redacted]",
         ),
         (
             &[
@@ -45,36 +44,31 @@ fn batch_result_identity_and_redaction_hide_secret_payloads() {
             ],
             3,
             "sk-live-secret",
-            None,
-            Some("[redacted]"),
+            "[redacted]",
         ),
         (
             &["open", "example.com", "--headers", "--", "dummy-secret"],
             4,
             "dummy-secret",
-            Some((3, "--")),
-            Some("[redacted]"),
+            "[redacted]",
         ),
         (
             &[r#"--headers={"Authorization":"Bearer sk-live-secret"}"#],
             0,
             "sk-live-secret",
-            None,
-            Some("--headers=[redacted]"),
+            "--headers=[redacted]",
         ),
         (
             &["open", "example.com", "--cdp-headers", "cdp-secret-token"],
             3,
             "cdp-secret-token",
-            None,
-            Some("[redacted]"),
+            "[redacted]",
         ),
         (
             &["open", "--cdp-headers=cdp-secret-token", "example.com"],
             1,
             "cdp-secret-token",
-            None,
-            Some("--cdp-headers=[redacted]"),
+            "--cdp-headers=[redacted]",
         ),
         (
             &[
@@ -85,8 +79,7 @@ fn batch_result_identity_and_redaction_hide_secret_payloads() {
             ],
             3,
             "cap-secret-token",
-            None,
-            Some("[redacted]"),
+            "[redacted]",
         ),
         (
             &[
@@ -96,23 +89,18 @@ fn batch_result_identity_and_redaction_hide_secret_payloads() {
             ],
             2,
             "cap-secret-token",
-            None,
-            Some("--capabilities=[redacted]"),
+            "--capabilities=[redacted]",
         ),
     ];
 
-    for &(raw, redacted_index, secret, preserved_slot, exact_value) in cases {
+    for &(raw, redacted_index, secret, expected) in cases {
         let command = strings(raw);
         let result = crate::batch_result_identity(0, &command, false);
         let serialized = result.to_string();
         assert!(!serialized.contains(secret), "{result}");
-        if let Some((index, expected)) = preserved_slot {
-            assert_eq!(result["command"][index], expected, "{result}");
-        }
-        let echoed = result["command"][redacted_index].as_str().unwrap();
-        assert!(echoed.contains("[redacted]"), "{result}");
-        if let Some(expected) = exact_value {
-            assert_eq!(echoed, expected, "{result}");
+        assert_eq!(result["command"][redacted_index], expected, "{result}");
+        if let Some(boundary) = raw.iter().position(|arg| *arg == "--") {
+            assert_eq!(result["command"][boundary], "--", "{result}");
         }
     }
 

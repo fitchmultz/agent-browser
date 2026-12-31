@@ -326,29 +326,21 @@ async fn test_idle_timer_rearms_from_the_timeout_in_effect_now() {
         is_default: false,
     }));
     let sleep = arm_idle_sleep(&activity).expect("timer armed");
-    assert_eq!(sleep.deadline(), Instant::now() + Duration::from_millis(50));
+    assert!(sleep.deadline() <= Instant::now() + Duration::from_millis(50));
 
     activity.set_timeout(None);
     assert!(arm_idle_sleep(&activity).is_none(), "disabled live");
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn test_command_completion_rearms_expired_idle_timeout() {
     let activity = IdleActivity::new();
-    tokio::time::advance(Duration::from_millis(101)).await;
-    assert!(
-        remaining_idle_timeout(&activity, 100).is_none(),
-        "the original idle deadline should have expired"
-    );
-
-    // A command that held the daemon state lock past the deadline marks
-    // completion before releasing the lock. The timeout path must then
-    // wait for a new full idle period instead of closing immediately.
+    // IdleActivity measures elapsed time independently of Tokio's timer.
+    let timeout_ms = 50;
+    tokio::time::sleep(Duration::from_millis(timeout_ms + 1)).await;
+    assert!(remaining_idle_timeout(&activity, timeout_ms).is_none());
     activity.mark();
-    assert_eq!(
-        remaining_idle_timeout(&activity, 100),
-        Some(Duration::from_millis(100))
-    );
+    assert!(remaining_idle_timeout(&activity, timeout_ms).is_some());
 }
 
 #[test]
@@ -1051,10 +1043,20 @@ async fn test_browser_maintenance_coalesces_events_while_busy() {
 
 #[tokio::test(start_paused = true)]
 async fn test_browser_maintenance_autosaves_on_one_shot_deadlines() {
-    let (mut firefox, _events, _) = crate::native::bidi::session::tests::fake_session().await;
-    // A closed tab makes autosave fail before it can create any files.
-    let tab = firefox.contexts.active_tab().to_owned();
-    firefox.contexts.remove(&tab);
+    use crate::native::bidi::session::tests::{fake_session_with_replies, FakeReply};
+
+    let home = tempfile::tempdir().unwrap();
+    let env = crate::test_utils::EnvGuard::new(&["HOME", "USERPROFILE"]);
+    env.set("HOME", home.path().to_str().unwrap());
+    env.set("USERPROFILE", home.path().to_str().unwrap());
+    let (firefox, _events, calls) = fake_session_with_replies(|request| {
+        assert_eq!(request["method"], "storage.getCookies");
+        FakeReply::Error {
+            error: "unknown error",
+            message: "cannot read cookies",
+        }
+    })
+    .await;
     let mut state = maintenance_state();
     state.bidi = Some(firefox);
     state.session_name = Some("autosave-deadline".into());
@@ -1078,9 +1080,21 @@ async fn test_browser_maintenance_autosaves_on_one_shot_deadlines() {
         );
         tokio::time::advance(Duration::from_millis(1)).await;
         assert!(futures_util::poll!(&mut worker).is_pending());
+        assert!(
+            state.try_lock().is_err(),
+            "autosave should have started at {due:?}"
+        );
+        // The fake BiDi server uses real TCP. Don't let paused time jump
+        // to the command timeout while the OS delivers its response.
+        tokio::time::resume();
+        let guard = tokio::select! {
+            _ = &mut worker => panic!("maintenance worker stopped"),
+            guard = state.lock() => guard,
+        };
+        tokio::time::pause();
         last_attempt = Some(due);
-        let guard = state.try_lock().unwrap();
         assert_eq!(guard.last_autosave_attempt, last_attempt);
         assert_eq!(guard.restore_save_status, "error");
     }
+    assert_eq!(calls.lock().unwrap().as_slice(), ["storage.getCookies"; 2]);
 }

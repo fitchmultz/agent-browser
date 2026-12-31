@@ -14,7 +14,8 @@ fn with_webgpu(mut flags: Flags) -> Flags {
 
 #[test]
 fn default_targets_never_conflict_with_each_other_or_with_cli_flags() {
-    let cases: &[(&[&str], Option<&str>, Option<&str>, bool)] = &[
+    type TargetDefaults<'a> = (&'a [&'a str], Option<&'a str>, Option<&'a str>, bool);
+    let cases: &[TargetDefaults<'_>] = &[
         // A default cdp plus -p, --auto-connect or a blank -p.
         (&["-p", "nope", "get", "url"], Some("9222"), None, false),
         (&["-p", "", "get", "url"], Some("9222"), None, false),

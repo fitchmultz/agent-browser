@@ -93,21 +93,30 @@ fn test_build_linux_playwright_binary_path_finds_arm64() {
 #[tokio::test]
 async fn test_resolve_cdp_from_active_port_waits_for_permission_prompt() {
     use futures_util::{SinkExt, StreamExt};
-    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+    use tokio_tungstenite::tungstenite::handshake::server::{
+        Callback, ErrorResponse, Request, Response,
+    };
     use tokio_tungstenite::tungstenite::Message as WsMsg;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    struct ExpectPath(&'static str);
+    impl Callback for ExpectPath {
+        fn on_request(
+            self,
+            request: &Request,
+            response: Response,
+        ) -> Result<Response, ErrorResponse> {
+            assert_eq!(request.uri().path(), self.0);
+            Ok(response)
+        }
+    }
     let ws_path = "/devtools/browser/prompt-uuid";
 
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         tokio::time::sleep(Duration::from_secs(3)).await;
-        let mut ws =
-            tokio_tungstenite::accept_hdr_async(stream, |request: &Request, response: Response| {
-                assert_eq!(request.uri().path(), ws_path);
-                Ok(response)
-            })
+        let mut ws = tokio_tungstenite::accept_hdr_async(stream, ExpectPath(ws_path))
             .await
             .unwrap();
         let Some(Ok(WsMsg::Text(text))) = ws.next().await else {

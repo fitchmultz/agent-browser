@@ -10,6 +10,8 @@ use super::{blank_flags, full_flags, is, patch_of, PROXY_ENV_VARS};
 use crate::flags::{split_launch_args, try_parse_flags, Flags};
 use crate::test_utils::EnvGuard;
 
+type FlagCase<T> = (&'static str, fn(&mut Flags), T);
+
 fn set(patch: &Patch, key: Key) -> Value {
     match patch.get(key) {
         Some(Requested::Set(v)) => v.clone(),
@@ -134,7 +136,7 @@ fn blank_and_explicit_boolean_flags() {
     assert!(blank.is_noop());
     assert_eq!(blank.to_wire(), None);
 
-    let cases: [(&str, fn(&mut Flags), Option<(Key, Value)>); 7] = [
+    let cases: [FlagCase<Option<(Key, Value)>>; 7] = [
         (
             "turning default-true hide_scrollbars off",
             |f| f.hide_scrollbars = false,
@@ -237,7 +239,7 @@ fn flag_resets_and_derived_defaults() {
     );
 
     // Distinguishing an explicit connection reset from a targetless command or named endpoint.
-    let reset_cases: [(&str, fn(&mut Flags), bool); 5] = [
+    let reset_cases: [FlagCase<bool>; 5] = [
         ("targetless command is not a reset", |_| {}, false),
         ("no-auto-connect resets", |f| f.no_auto_connect = true, true),
         (

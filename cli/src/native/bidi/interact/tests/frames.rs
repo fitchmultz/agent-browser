@@ -8,6 +8,9 @@ use super::{
 use crate::native::actions::DaemonState;
 use crate::native::bidi::target::IN_DOCUMENT_JS;
 
+type FrameHop = fn(&str) -> HopReply;
+type Point = (f64, f64);
+
 /// A hostile page answers whatever runs in its own realm with coordinates aimed at a control
 /// in its parent; only the sandbox, the frame handle and the context tree are honest.
 fn hostile_page(params: &Value) -> Value {
@@ -101,8 +104,8 @@ async fn scaled_and_nested_frames_map_pointer_coordinates_both_ways() {
     struct FrameCase {
         label: &'static str,
         tree: Value,
-        hop: fn(&str) -> HopReply,
-        expected_root: (f64, f64),
+        hop: FrameHop,
+        expected_root: Point,
     }
 
     let cases = [
@@ -160,7 +163,7 @@ async fn scaled_and_nested_frames_map_pointer_coordinates_both_ways() {
 
 #[tokio::test]
 async fn frame_hop_refusal_blocks_click_before_input() {
-    let cases: [(fn(&str) -> HopReply, &str); 2] = [
+    let cases: [(FrameHop, &str); 2] = [
         (
             |_| HopReply::Refused("the frame is rotated, skewed or mirrored"),
             "rotated",
@@ -186,9 +189,9 @@ async fn frame_hop_refusal_blocks_click_before_input() {
 async fn frame_scroll_repreparation_handles_settled_and_moving_targets() {
     struct ScrollCase {
         label: &'static str,
-        hop: fn(&str) -> HopReply,
-        measures: Vec<(f64, f64)>,
-        expected: Result<((f64, f64), (f64, f64)), &'static str>,
+        hop: FrameHop,
+        measures: Vec<Point>,
+        expected: Result<(Point, Point), &'static str>,
     }
 
     let cases = [
