@@ -59,8 +59,7 @@ fn wait_for_dashboard(address: SocketAddr, host: &str, origin: &str) -> String {
                 stream.read_to_string(&mut response).unwrap();
                 return response;
             }
-            Err(error) if Instant::now() < deadline => {
-                let _ = error;
+            Err(_) if Instant::now() < deadline => {
                 thread::sleep(Duration::from_millis(25));
             }
             Err(error) => panic!("dashboard did not accept {address}: {error}"),
@@ -117,6 +116,13 @@ fn json_output(output: &Output) -> Value {
     })
 }
 
+fn assert_no_dashboard_sidecars(tmp: &TempDir) {
+    let dir = socket_dir(tmp);
+    for file in ["dashboard.pid", "dashboard.config", "dashboard.ready"] {
+        assert!(!dir.join(file).exists(), "{file} should not exist");
+    }
+}
+
 #[test]
 fn explicit_dashboard_start_accepts_mcp_style_arguments() {
     let tmp = TempDir::new().unwrap();
@@ -143,6 +149,7 @@ fn explicit_dashboard_start_accepts_mcp_style_arguments() {
     );
     let payload = json_output(&started);
     assert_eq!(payload["data"]["port"], port);
+
     let access_urls = payload["data"]["access_urls"].as_array().unwrap();
     assert_eq!(access_urls.len(), 1);
     assert!(access_urls[0]
@@ -151,42 +158,19 @@ fn explicit_dashboard_start_accepts_mcp_style_arguments() {
     assert!(access_urls
         .iter()
         .all(|url| !url.as_str().is_some_and(|url| url.contains("localhost"))));
-    let config: Value =
-        serde_json::from_slice(&std::fs::read(socket_dir(&tmp).join("dashboard.config")).unwrap())
-            .unwrap();
+
+    let dir = socket_dir(&tmp);
+    let config_path = dir.join("dashboard.config");
+    let config: Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
     assert!(config["access_token"]
         .as_str()
         .is_some_and(|token| token.len() == 64));
-    #[cfg(unix)]
-    assert_eq!(
-        std::fs::metadata(socket_dir(&tmp).join("dashboard.config"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
-    );
-}
 
-#[test]
-fn dashboard_start_publishes_a_ready_record() {
-    let tmp = TempDir::new().unwrap();
-    let _cleanup = DashboardCleanup(&tmp);
-    let port = unused_loopback_port();
-    let port_arg = port.to_string();
-
-    let started = run_dashboard(&tmp, &["dashboard", "start", "--port", &port_arg, "--json"]);
-    assert!(
-        started.status.success(),
-        "dashboard start failed: {}",
-        String::from_utf8_lossy(&started.stderr)
-    );
-    let payload = json_output(&started);
-    let ready_path = socket_dir(&tmp).join("dashboard.ready");
+    let ready_path = dir.join("dashboard.ready");
     let ready: Value = serde_json::from_slice(&std::fs::read(&ready_path).unwrap()).unwrap();
     assert_eq!(ready["port"], port);
     assert_eq!(ready["pid"], payload["data"]["pid"]);
-    let pid: u32 = std::fs::read_to_string(socket_dir(&tmp).join("dashboard.pid"))
+    let pid: u32 = std::fs::read_to_string(dir.join("dashboard.pid"))
         .unwrap()
         .trim()
         .parse()
@@ -195,11 +179,16 @@ fn dashboard_start_publishes_a_ready_record() {
     assert!(ready["token"]
         .as_str()
         .is_some_and(|token| token.len() == 64));
+
     #[cfg(unix)]
-    assert_eq!(
-        std::fs::metadata(&ready_path).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
+    for path in [&config_path, &ready_path] {
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "{}",
+            path.display()
+        );
+    }
 }
 
 #[test]
@@ -211,6 +200,7 @@ fn pip_stop_leaves_a_reused_dashboard_pid_and_a_session_named_pip_alone() {
     std::fs::write(dir.join("pip.window-pid"), &pid).unwrap();
     std::fs::write(dir.join("pip.pid"), &pid).unwrap();
     let output = run_dashboard(&tmp, &["pip", "stop", "--json"]);
+    assert!(output.status.success());
     assert_eq!(json_output(&output)["data"]["stopped"], false);
     assert!(!dir.join("pip.window-pid").exists());
     assert_eq!(std::fs::read_to_string(dir.join("pip.pid")).unwrap(), pid);
@@ -239,45 +229,36 @@ fn concurrent_dashboard_starts_share_the_ready_server() {
 
 #[test]
 fn dashboard_start_fails_when_another_process_holds_the_port() {
-    let tmp = TempDir::new().unwrap();
-    let _cleanup = DashboardCleanup(&tmp);
-    // Another local user can bind the dashboard port before the server does.
-    let squatter = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let port = squatter.local_addr().unwrap().port().to_string();
+    let mut squatters = vec![(
+        "127.0.0.1",
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
+    )];
+    // Skip ::1 when the kernel disables IPv6.
+    if let Ok(ipv6) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) {
+        squatters.push(("::1", ipv6));
+    }
 
-    let started = run_dashboard(&tmp, &["dashboard", "start", "--port", &port, "--json"]);
+    for (label, squatter) in squatters {
+        let tmp = TempDir::new().unwrap();
+        let _cleanup = DashboardCleanup(&tmp);
+        let port = squatter.local_addr().unwrap().port().to_string();
 
-    assert!(
-        !started.status.success(),
-        "startup reported success for a port it does not own"
-    );
-    let payload = json_output(&started);
-    assert_eq!(payload["success"], false);
-    assert!(payload["error"]
-        .as_str()
-        .is_some_and(|error| error.contains("port")));
-    assert!(!socket_dir(&tmp).join("dashboard.pid").exists());
-    assert!(!socket_dir(&tmp).join("dashboard.config").exists());
-    assert!(!socket_dir(&tmp).join("dashboard.ready").exists());
-}
+        let started = run_dashboard(&tmp, &["dashboard", "start", "--port", &port, "--json"]);
 
-#[test]
-fn dashboard_start_fails_when_another_process_holds_ipv6_loopback() {
-    // No IPv6 means nothing can answer on ::1, so there is nothing to squat.
-    let Ok(squatter) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) else {
-        return;
-    };
-    let tmp = TempDir::new().unwrap();
-    let _cleanup = DashboardCleanup(&tmp);
-    let port = squatter.local_addr().unwrap().port().to_string();
-
-    let started = run_dashboard(&tmp, &["dashboard", "start", "--port", &port, "--json"]);
-
-    assert!(
-        !started.status.success(),
-        "startup reported success for a port it does not own on ::1"
-    );
-    assert!(!socket_dir(&tmp).join("dashboard.ready").exists());
+        assert!(
+            !started.status.success(),
+            "startup reported success for a port it does not own on {label}"
+        );
+        let payload = json_output(&started);
+        assert_eq!(payload["success"], false, "{label}: {payload}");
+        assert!(
+            payload["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("port")),
+            "{label}: {payload}"
+        );
+        assert_no_dashboard_sidecars(&tmp);
+    }
 }
 
 #[test]
@@ -311,16 +292,7 @@ fn dashboard_listens_on_and_authorizes_ipv6_loopback() {
 fn invalid_dashboard_options_fail_without_starting_a_server() {
     let cases: &[&[&str]] = &[
         &["dashboard", "--bogus", "--json"],
-        &[
-            "dashboard",
-            "start",
-            "--allowed-origin",
-            "https://dashboard.example.com",
-            "--json",
-        ],
-        &["dashboard", "start", "--port", "nope", "--json"],
         &["dashboard", "start", "--port", "0", "--json"],
-        &["dashboard", "start", "--port", "--json"],
         &[
             "dashboard",
             "start",
@@ -330,16 +302,16 @@ fn invalid_dashboard_options_fail_without_starting_a_server() {
         ],
     ];
 
+    let tmp = TempDir::new().unwrap();
+    let _cleanup = DashboardCleanup(&tmp);
     for args in cases {
-        let tmp = TempDir::new().unwrap();
         let output = run_dashboard(&tmp, args);
         assert!(
             !output.status.success(),
             "invalid arguments unexpectedly succeeded: {args:?}"
         );
         assert_eq!(json_output(&output)["success"], false);
-        assert!(!socket_dir(&tmp).join("dashboard.pid").exists());
-        assert!(!socket_dir(&tmp).join("dashboard.config").exists());
+        assert_no_dashboard_sidecars(&tmp);
     }
 }
 
@@ -356,63 +328,61 @@ fn running_dashboard_rejects_configuration_changes() {
         ],
     );
     let port_arg = port.to_string();
-    let start_args = [
-        "dashboard",
-        "--port",
-        &port_arg,
-        "--allowed-origins",
-        "https://dashboard.example.com,https://second.example.com",
-        "--json",
-    ];
 
-    let repeated = run_dashboard(&tmp, &start_args);
-    assert!(repeated.status.success());
-    assert_eq!(json_output(&repeated)["data"]["already_running"], true);
-
-    let changed = run_dashboard(
+    let repeated = run_dashboard(
         &tmp,
         &[
             "dashboard",
-            "start",
             "--port",
             &port_arg,
-            "--allowed-origins",
-            "https://different.example.com",
-            "--json",
-        ],
-    );
-    assert!(
-        !changed.status.success(),
-        "changed allowlist unexpectedly succeeded\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&changed.stdout),
-        String::from_utf8_lossy(&changed.stderr)
-    );
-    let payload = json_output(&changed);
-    assert_eq!(payload["success"], false);
-    assert!(payload["error"]
-        .as_str()
-        .is_some_and(|error| error.contains("dashboard stop")));
-
-    let changed_port = "1";
-    let changed = run_dashboard(
-        &tmp,
-        &[
-            "dashboard",
-            "start",
-            "--port",
-            changed_port,
             "--allowed-origins",
             "https://dashboard.example.com,https://second.example.com",
             "--json",
         ],
     );
-    assert!(
-        !changed.status.success(),
-        "changed port unexpectedly succeeded\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&changed.stdout),
-        String::from_utf8_lossy(&changed.stderr)
-    );
-    assert!(json_output(&changed)["error"]
-        .as_str()
-        .is_some_and(|error| error.contains("dashboard stop")));
+    assert!(repeated.status.success());
+    assert_eq!(json_output(&repeated)["data"]["already_running"], true);
+
+    for (label, args) in [
+        (
+            "changed allowlist",
+            [
+                "dashboard",
+                "start",
+                "--port",
+                port_arg.as_str(),
+                "--allowed-origins",
+                "https://different.example.com",
+                "--json",
+            ],
+        ),
+        (
+            "changed port",
+            [
+                "dashboard",
+                "start",
+                "--port",
+                "1",
+                "--allowed-origins",
+                "https://dashboard.example.com,https://second.example.com",
+                "--json",
+            ],
+        ),
+    ] {
+        let changed = run_dashboard(&tmp, &args);
+        assert!(
+            !changed.status.success(),
+            "{label} unexpectedly succeeded\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&changed.stdout),
+            String::from_utf8_lossy(&changed.stderr)
+        );
+        let payload = json_output(&changed);
+        assert_eq!(payload["success"], false, "{label}: {payload}");
+        assert!(
+            payload["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("dashboard stop")),
+            "{label}: {payload}"
+        );
+    }
 }

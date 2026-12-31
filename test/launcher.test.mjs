@@ -5,6 +5,7 @@ import { constants as osConstants, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { linkNative, materializeBinary } from '../scripts/link-native.js';
 import { nativeTarget } from '../scripts/native.js';
 
 const repositoryRoot = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -12,11 +13,16 @@ const launcherPath = join(repositoryRoot, 'bin', 'agent-browser.js');
 const sharedModules = ['native.js', 'link-native.js'];
 const installationGuide = 'https://github.com/fitchmultz/agent-browser/blob/main/docs/content/docs/installation.mdx';
 
+async function tempDir(t, prefix) {
+  const directory = await mkdtemp(join(tmpdir(), prefix));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  return directory;
+}
+
 // Creates a package directory holding the launcher and the modules it imports.
 async function createPackage(t, packageRoot) {
   if (!packageRoot) {
-    packageRoot = await mkdtemp(join(tmpdir(), 'agent-browser-launcher-'));
-    t.after(() => rm(packageRoot, { recursive: true, force: true }));
+    packageRoot = await tempDir(t, 'agent-browser-launcher-');
   }
   await mkdir(join(packageRoot, 'bin'), { recursive: true });
   await mkdir(join(packageRoot, 'scripts'), { recursive: true });
@@ -49,7 +55,7 @@ async function writePlatformPackage(packageRoot, packageName, file, marker) {
   return join(directory, 'bin', file);
 }
 
-async function runLauncher(t, { platform, arch, binaries = [], platformPackage, args, postinstall = false }) {
+async function runLauncher(t, { platform, arch, binaries = [], platformPackage, args = [], postinstall = false }) {
   const packageRoot = await createPackage(t);
   if (postinstall) {
     await copyFile(join(repositoryRoot, 'scripts/postinstall.js'), join(packageRoot, 'scripts/postinstall.js'));
@@ -72,10 +78,16 @@ syncBuiltinESMExports();
 await import('${postinstall ? './scripts/postinstall.js' : './bin/agent-browser.js'}');
 `,
   );
-  for (const { name, marker } of binaries) {
+  for (const { name, marker, script } of binaries) {
     const path = join(packageRoot, 'bin', name);
-    if (marker) await writeFakeBinary(path, marker);
-    else await writeFile(path, '');
+    if (script) {
+      await writeFile(path, script);
+      await chmod(path, 0o755);
+    } else if (marker) {
+      await writeFakeBinary(path, marker);
+    } else {
+      await writeFile(path, '');
+    }
   }
   if (platformPackage) {
     await writePlatformPackage(packageRoot, platformPackage.name, platformPackage.file, platformPackage.marker);
@@ -89,21 +101,52 @@ await import('${postinstall ? './scripts/postinstall.js' : './bin/agent-browser.
   return { ...result, packageRoot };
 }
 
-test('Android runs the source-built binary instead of Linux musl', async (t) => {
-  const result = await runLauncher(t, {
-    platform: 'android', arch: 'arm64', args: ['--version'],
+const platformSelectionCases = [
+  {
+    name: 'Android prefers the source-built binary over Linux musl',
+    platform: 'android',
+    arch: 'arm64',
     binaries: [
       { name: 'agent-browser-android-arm64', marker: 'native' },
       { name: 'agent-browser-linux-musl-arm64', marker: 'musl' },
     ],
-  });
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout.trim(), 'native\n--version');
+    expected: 'native',
+  },
+  {
+    name: 'macOS ARM64 runs the local ARM64 binary',
+    platform: 'darwin',
+    arch: 'arm64',
+    binaries: [{ name: 'agent-browser-darwin-arm64', marker: 'arm64-binary-ran' }],
+    expected: 'arm64-binary-ran',
+  },
+  {
+    name: 'Linux x64 runs the platform package binary',
+    platform: 'linux',
+    arch: 'x64',
+    platformPackage: {
+      name: '@agent-browser/cli-linux-x64-gnu',
+      file: 'agent-browser',
+      marker: 'platform-package-ran',
+    },
+    expected: 'platform-package-ran',
+  },
+];
+
+test('launcher selects the expected native binary per platform', async (t) => {
+  const args = ['--version'];
+  for (const { name, expected, ...options } of platformSelectionCases) {
+    await t.test(name, async (st) => {
+      const result = await runLauncher(st, { ...options, args });
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(result.stdout.trim().split('\n'), [expected, ...args]);
+    });
+  }
 });
 
 test('Android rejects empty binaries and postinstall shows Termux setup without downloading', async (t) => {
   const options = {
-    platform: 'android', arch: 'arm64', args: [],
+    platform: 'android',
+    arch: 'arm64',
     binaries: [{ name: 'agent-browser-android-arm64' }],
   };
   const launch = await runLauncher(t, options);
@@ -119,39 +162,11 @@ test('Android rejects empty binaries and postinstall shows Termux setup without 
   assert.equal(await readFile(join(install.packageRoot, 'bin', '.install-method'), 'utf8'), 'pnpm');
 });
 
-test('macOS ARM64 launcher keeps selecting the ARM64 executable', async (t) => {
-  const args = ['--version'];
-  const result = await runLauncher(t, {
-    platform: 'darwin',
-    arch: 'arm64',
-    binaries: [
-      { name: 'agent-browser-darwin-arm64', marker: 'arm64-binary-ran' },
-    ],
-    args,
-  });
-
-  assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(result.stdout.trim().split('\n'), ['arm64-binary-ran', ...args]);
-});
-
-test('Linux launcher runs the binary from the platform package', async (t) => {
-  const args = ['--version'];
-  const result = await runLauncher(t, {
-    platform: 'linux',
-    arch: 'x64',
-    platformPackage: { name: '@agent-browser/cli-linux-x64-gnu', file: 'agent-browser', marker: 'platform-package-ran' },
-    args,
-  });
-
-  assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(result.stdout.trim().split('\n'), ['platform-package-ran', ...args]);
-});
-
 test('materializing the binary brings the macOS PiP helper along', async (t) => {
-  const packageRoot = await createPackage(t);
+  const packageRoot = await tempDir(t, 'agent-browser-materialize-');
+  await mkdir(join(packageRoot, 'bin'));
   const binary = await writePlatformPackage(packageRoot, '@agent-browser/cli-darwin-arm64', 'agent-browser', 'cli');
   await writeFakeBinary(join(dirname(binary), 'agent-browser-pip-darwin'), 'pip');
-  const { materializeBinary } = await import(join(packageRoot, 'scripts', 'link-native.js'));
 
   const destination = materializeBinary(packageRoot, binary, { binaryName: 'agent-browser-darwin-arm64' });
 
@@ -167,28 +182,10 @@ test('launcher reports a missing platform package', async (t) => {
 });
 
 test('launcher exits non-zero when the native binary is terminated by a signal', async (t) => {
-  const packageRoot = await createPackage(t);
-  const bootstrapPath = join(packageRoot, 'bootstrap.mjs');
-  await writeFile(
-    bootstrapPath,
-    `import { createRequire, syncBuiltinESMExports } from 'node:module';
-
-const require = createRequire(import.meta.url);
-const os = require('node:os');
-os.platform = () => 'linux';
-os.arch = () => 'x64';
-syncBuiltinESMExports();
-
-await import('./bin/agent-browser.js');
-`,
-  );
-  const binaryPath = join(packageRoot, 'bin', 'agent-browser-linux-x64');
-  await writeFile(binaryPath, '#!/bin/sh\nkill -TERM $$\n');
-  await chmod(binaryPath, 0o755);
-
-  const result = spawnSync(process.execPath, [bootstrapPath], {
-    cwd: packageRoot,
-    encoding: 'utf8',
+  const result = await runLauncher(t, {
+    platform: 'linux',
+    arch: 'x64',
+    binaries: [{ name: 'agent-browser-linux-x64', script: '#!/bin/sh\nkill -TERM $$\n' }],
   });
 
   assert.equal(result.status, 128 + osConstants.signals.SIGTERM);
@@ -208,8 +205,7 @@ test('optional dependencies match the supported native packages', async () => {
 const target = nativeTarget();
 
 test('first run through a bin symlink relinks it to the native binary', { skip: !target?.packageName }, async (t) => {
-  const prefix = await mkdtemp(join(tmpdir(), 'agent-browser-global-'));
-  t.after(() => rm(prefix, { recursive: true, force: true }));
+  const prefix = await tempDir(t, 'agent-browser-global-');
   const packageRoot = await createPackage(t, join(prefix, 'lib', 'node_modules', 'agent-browser'));
   await writePlatformPackage(packageRoot, target.packageName, target.file, 'native-ran');
   const entry = join(prefix, 'bin', 'agent-browser');
@@ -232,35 +228,37 @@ test('first run through a bin symlink relinks it to the native binary', { skip: 
 });
 
 test('linkNative leaves bin entries that do not target the launcher', { skip: !target?.packageName }, async (t) => {
-  const { linkNative } = await import('../scripts/link-native.js');
   const packageRoot = await realpath(await createPackage(t));
   const binary = await writePlatformPackage(packageRoot, target.packageName, target.file, 'native-ran');
 
-  const otherPackage = await createPackage(t);
+  const otherLauncher = join(packageRoot, 'other-agent-browser.js');
+  await writeFile(otherLauncher, '');
   const foreignLink = join(packageRoot, 'foreign-link');
-  await symlink(join(otherPackage, 'bin', 'agent-browser.js'), foreignLink);
+  await symlink(otherLauncher, foreignLink);
   const regularFile = join(packageRoot, 'regular-file');
   await copyFile(launcherPath, regularFile);
 
   const changed = linkNative({ packageRoot, binary, target, entries: [foreignLink, regularFile] });
 
   assert.equal(changed, false);
-  assert.equal(await readlink(foreignLink), join(otherPackage, 'bin', 'agent-browser.js'));
+  assert.equal(await readlink(foreignLink), otherLauncher);
   assert.equal(await readFile(regularFile, 'utf8'), await readFile(launcherPath, 'utf8'));
 });
 
-test('linkNative rewrites the pnpm shim that runs this launcher', { skip: !target?.packageName }, async (t) => {
-  const { linkNative } = await import('../scripts/link-native.js');
-  const pnpmHome = await mkdtemp(join(tmpdir(), 'agent-browser-pnpm-'));
-  t.after(() => rm(pnpmHome, { recursive: true, force: true }));
+test('linkNative rewrites only a pnpm shim targeting this launcher', { skip: !target?.packageName }, async (t) => {
+  const pnpmHome = await tempDir(t, 'agent-browser-pnpm-');
   const packageRoot = await createPackage(t, join(pnpmHome, 'global', 'v11', 'abc123', 'node_modules', 'agent-browser'));
   const binary = await writePlatformPackage(packageRoot, target.packageName, target.file, 'native-ran');
   const launcher = join(packageRoot, 'bin', 'agent-browser.js');
-
   const shim = join(pnpmHome, 'bin', 'agent-browser');
   await mkdir(dirname(shim), { recursive: true });
-  await writeFile(shim, `#!/bin/sh\nexec node "${launcher}" "$@"\n# cmd-shim-target=${launcher}\n`, { mode: 0o755 });
 
+  const foreign = '#!/bin/sh\nexec node "/elsewhere/agent-browser.js" "$@"\n# cmd-shim-target=/elsewhere/agent-browser.js\n';
+  await writeFile(shim, foreign, { mode: 0o755 });
+  assert.equal(linkNative({ packageRoot, binary, target, entries: [launcher] }), false);
+  assert.equal(await readFile(shim, 'utf8'), foreign);
+
+  await writeFile(shim, `#!/bin/sh\nexec node "${launcher}" "$@"\n# cmd-shim-target=${launcher}\n`, { mode: 0o755 });
   assert.equal(linkNative({ packageRoot, binary, target, entries: [launcher] }), true);
   const content = await readFile(shim, 'utf8');
   assert.match(content, new RegExp(`^# cmd-shim-target=${launcher.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'm'));
@@ -269,20 +267,4 @@ test('linkNative rewrites the pnpm shim that runs this launcher', { skip: !targe
   const result = spawnSync(shim, ['--version'], { encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(result.stdout.trim().split('\n'), ['native-ran', '--version']);
-});
-
-test('linkNative leaves a pnpm shim for another target untouched', { skip: !target?.packageName }, async (t) => {
-  const { linkNative } = await import('../scripts/link-native.js');
-  const pnpmHome = await mkdtemp(join(tmpdir(), 'agent-browser-pnpm-'));
-  t.after(() => rm(pnpmHome, { recursive: true, force: true }));
-  const packageRoot = await createPackage(t, join(pnpmHome, 'global', 'v11', 'abc123', 'node_modules', 'agent-browser'));
-  const binary = await writePlatformPackage(packageRoot, target.packageName, target.file, 'native-ran');
-
-  const shim = join(pnpmHome, 'bin', 'agent-browser');
-  const original = '#!/bin/sh\nexec node "/elsewhere/agent-browser.js" "$@"\n# cmd-shim-target=/elsewhere/agent-browser.js\n';
-  await mkdir(dirname(shim), { recursive: true });
-  await writeFile(shim, original, { mode: 0o755 });
-
-  linkNative({ packageRoot, binary, target, entries: [join(packageRoot, 'bin', 'agent-browser.js')] });
-  assert.equal(await readFile(shim, 'utf8'), original);
 });

@@ -14,7 +14,7 @@ Keep [AGENTS.md](AGENTS.md) identical to upstream. The fork rules below take pre
 cargo fmt --manifest-path cli/Cargo.toml -- --check
 sh tools/check-clippy.sh
 cargo deny --manifest-path cli/Cargo.toml --locked check
-CARGO_BUILD_WARNINGS=deny RUST_MIN_STACK=8388608 cargo test --profile ci-test --manifest-path cli/Cargo.toml --locked
+CARGO_BUILD_WARNINGS=deny RUST_MIN_STACK=8388608 cargo nextest run --cargo-profile ci-test --manifest-path cli/Cargo.toml --locked --no-fail-fast
 ./tools/check-size.sh
 node tools/check-waivers.mjs --probe
 ./tools/check-tier1.sh

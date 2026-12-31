@@ -46,38 +46,38 @@
   "sizeOverrides": [
     {
       "path": "cli/src/commands.rs",
-      "maxBytes": 391691,
-      "maxLines": 10227,
+      "maxBytes": 213516,
+      "maxLines": 5187,
       "reason": "Tier 3 patched upstream file; preserving upstream module layout keeps merge diffs minimal."
     },
     {
       "path": "cli/src/connection.rs",
-      "maxBytes": 128765,
-      "maxLines": 3405,
+      "maxBytes": 69869,
+      "maxLines": 1910,
       "reason": "Tier 3 patched upstream file; preserving upstream module layout keeps merge diffs minimal."
     },
     {
       "path": "cli/src/flags.rs",
-      "maxBytes": 144129,
-      "maxLines": 3911,
+      "maxBytes": 72934,
+      "maxLines": 2001,
       "reason": "Tier 3 patched upstream file; preserving upstream module layout keeps merge diffs minimal."
     },
     {
       "path": "cli/src/main.rs",
-      "maxBytes": 188398,
-      "maxLines": 5106,
+      "maxBytes": 111462,
+      "maxLines": 3115,
       "reason": "Tier 3 patched upstream file; preserving upstream module layout keeps merge diffs minimal."
     },
     {
       "path": "cli/src/mcp.rs",
-      "maxBytes": 460098,
-      "maxLines": 11659,
+      "maxBytes": 261057,
+      "maxLines": 6449,
       "reason": "Tier 3 patched upstream file; preserving upstream module layout keeps merge diffs minimal."
     },
     {
       "path": "cli/src/native/actions.rs",
-      "maxBytes": 1888263,
-      "maxLines": 48116,
+      "maxBytes": 922463,
+      "maxLines": 23862,
       "reason": "Tier 3 patched upstream file; preserving upstream module layout keeps merge diffs minimal."
     },
     {
@@ -94,8 +94,8 @@
     },
     {
       "path": "cli/src/native/bidi/interact.rs",
-      "maxBytes": 158153,
-      "maxLines": 4175,
+      "maxBytes": 56497,
+      "maxLines": 1578,
       "reason": "Tier 3 patched upstream file; preserving upstream module layout keeps merge diffs minimal."
     },
     {
@@ -112,20 +112,20 @@
     },
     {
       "path": "cli/src/native/browser.rs",
-      "maxBytes": 374975,
-      "maxLines": 9739,
+      "maxBytes": 170933,
+      "maxLines": 4653,
       "reason": "Tier 3 patched upstream file; preserving upstream module layout keeps merge diffs minimal."
     },
     {
       "path": "cli/src/native/cdp/chrome.rs",
-      "maxBytes": 194979,
-      "maxLines": 5205,
+      "maxBytes": 100900,
+      "maxLines": 2754,
       "reason": "Tier 3 patched upstream file; preserving upstream module layout keeps merge diffs minimal."
     },
     {
       "path": "cli/src/native/cdp/client.rs",
-      "maxBytes": 189251,
-      "maxLines": 4881,
+      "maxBytes": 73866,
+      "maxLines": 1937,
       "reason": "Tier 3 patched upstream file; preserving upstream module layout keeps merge diffs minimal."
     },
     {
@@ -133,12 +133,6 @@
       "maxBytes": 49152,
       "maxLines": 1152,
       "reason": "Tier 3 patched upstream file; preserving upstream module layout keeps merge diffs minimal."
-    },
-    {
-      "path": "cli/src/native/e2e_tests.rs",
-      "maxBytes": 1553449,
-      "maxLines": 43583,
-      "reason": "Tier 3 patched upstream test file; preserving upstream module layout keeps merge diffs minimal."
     },
     {
       "path": "cli/src/native/interaction.rs",
@@ -154,8 +148,8 @@
     },
     {
       "path": "cli/src/native/snapshot.rs",
-      "maxBytes": 210444,
-      "maxLines": 5612,
+      "maxBytes": 110941,
+      "maxLines": 3115,
       "reason": "Tier 3 patched upstream file; preserving upstream module layout keeps merge diffs minimal."
     },
     {
@@ -202,8 +196,8 @@
     },
     {
       "path": "cli/src/output.rs",
-      "maxBytes": 398481,
-      "maxLines": 10003,
+      "maxBytes": 271697,
+      "maxLines": 6608,
       "reason": "Tier 3 patched upstream file; preserving upstream module layout keeps merge diffs minimal."
     },
     {
@@ -211,12 +205,6 @@
       "maxBytes": 58896,
       "maxLines": 1710,
       "reason": "Tier 3 shell fixture fix only. Keep upstream production and test layout together until upstream fixes the executable race, the module fits, or ownership changes."
-    },
-    {
-      "path": "cli/src/session_settings/tests.rs",
-      "maxBytes": 101222,
-      "maxLines": 2697,
-      "reason": "Tier 3 patched upstream test file; preserving upstream module layout keeps merge diffs minimal."
     }
   ]
 }

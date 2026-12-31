@@ -799,54 +799,60 @@ mod tests {
     }
 
     #[test]
-    fn rewrite_ws_host_replaces_host_and_port() {
-        let original = "ws://127.0.0.1:9222/devtools/browser/abc";
-        let rewritten = rewrite_ws_host(original, "10.211.55.12", 9223, false).unwrap();
-        assert_eq!(rewritten, "ws://10.211.55.12:9223/devtools/browser/abc");
-    }
-
-    #[test]
-    fn rewrite_ws_host_upgrades_to_wss_when_secure() {
-        let original = "ws://127.0.0.1:9222/devtools/browser/abc";
-        let rewritten = rewrite_ws_host(original, "10.211.55.12", 8443, true).unwrap();
-        assert_eq!(rewritten, "wss://10.211.55.12:8443/devtools/browser/abc");
-    }
-
-    #[test]
-    fn rewrite_ws_host_handles_ipv6() {
-        let original = "ws://127.0.0.1:9222/devtools/browser/abc";
-        let rewritten = rewrite_ws_host(original, "::1", 9222, false).unwrap();
-        assert_eq!(rewritten, "ws://[::1]:9222/devtools/browser/abc");
-    }
-
-    #[test]
-    fn rewrite_ws_host_keeps_port_80_when_secure() {
-        let original = "ws://127.0.0.1:9222/devtools/browser/abc";
-        let rewritten = rewrite_ws_host(original, "grid.example", 80, true).unwrap();
-        assert_eq!(rewritten, "wss://grid.example:80/devtools/browser/abc");
-        let parsed = url::Url::parse(&rewritten).unwrap();
-        assert_eq!(parsed.scheme(), "wss");
-        assert_eq!(parsed.port_or_known_default(), Some(80));
-    }
-
-    #[test]
-    fn rewrite_ws_host_keeps_plain_port_80() {
-        let original = "ws://127.0.0.1:9222/devtools/browser/abc";
-        let rewritten = rewrite_ws_host(original, "grid.example", 80, false).unwrap();
-        let parsed = url::Url::parse(&rewritten).unwrap();
-        assert_eq!(parsed.scheme(), "ws");
-        assert_eq!(parsed.host_str(), Some("grid.example"));
-        assert_eq!(parsed.port_or_known_default(), Some(80));
-    }
-
-    #[test]
     fn rewrite_ws_host_pins_scheme_host_and_port() {
-        let original = "wss://elsewhere.example:443/devtools/browser/abc?token=xyz";
-        let rewritten = rewrite_ws_host(original, "10.211.55.12", 9223, false).unwrap();
-        assert_eq!(
-            rewritten,
-            "ws://10.211.55.12:9223/devtools/browser/abc?token=xyz"
-        );
+        let base = "ws://127.0.0.1:9222/devtools/browser/abc";
+        let cases = [
+            (
+                base,
+                "10.211.55.12",
+                9223,
+                false,
+                "ws://10.211.55.12:9223/devtools/browser/abc",
+            ),
+            (
+                base,
+                "10.211.55.12",
+                8443,
+                true,
+                "wss://10.211.55.12:8443/devtools/browser/abc",
+            ),
+            (
+                base,
+                "::1",
+                9222,
+                false,
+                "ws://[::1]:9222/devtools/browser/abc",
+            ),
+            (
+                base,
+                "grid.example",
+                80,
+                true,
+                "wss://grid.example:80/devtools/browser/abc",
+            ),
+            (
+                base,
+                "grid.example",
+                80,
+                false,
+                "ws://grid.example/devtools/browser/abc",
+            ),
+            (
+                "wss://elsewhere.example:443/devtools/browser/abc?token=xyz",
+                "10.211.55.12",
+                9223,
+                false,
+                "ws://10.211.55.12:9223/devtools/browser/abc?token=xyz",
+            ),
+        ];
+
+        for (original, host, port, secure, expected) in cases {
+            let rewritten = rewrite_ws_host(original, host, port, secure).unwrap();
+            assert_eq!(rewritten, expected);
+            let parsed = url::Url::parse(&rewritten).unwrap();
+            assert_eq!(parsed.scheme(), if secure { "wss" } else { "ws" });
+            assert_eq!(parsed.port_or_known_default(), Some(port));
+        }
     }
 
     #[test]
@@ -865,47 +871,31 @@ mod tests {
     }
 
     #[test]
-    fn append_query_adds_params_to_url_without_query() {
-        let url = "ws://127.0.0.1:9222/devtools/browser/abc";
-        let result = append_query(url, Some("mode=Hello"));
-        assert_eq!(
-            result,
-            "ws://127.0.0.1:9222/devtools/browser/abc?mode=Hello"
-        );
-    }
+    fn append_query_merges_and_preserves_params() {
+        let base = "ws://127.0.0.1:9222/devtools/browser/abc";
+        let cases = [
+            (
+                base,
+                Some("mode=Hello"),
+                "ws://127.0.0.1:9222/devtools/browser/abc?mode=Hello",
+            ),
+            (
+                "ws://127.0.0.1:9222/devtools/browser/abc?token=xyz",
+                Some("mode=Hello"),
+                "ws://127.0.0.1:9222/devtools/browser/abc?token=xyz&mode=Hello",
+            ),
+            (base, None, base),
+            (base, Some(""), base),
+            (
+                base,
+                Some("mode=Hello&token=abc"),
+                "ws://127.0.0.1:9222/devtools/browser/abc?mode=Hello&token=abc",
+            ),
+        ];
 
-    #[test]
-    fn append_query_merges_with_existing_query() {
-        let url = "ws://127.0.0.1:9222/devtools/browser/abc?token=xyz";
-        let result = append_query(url, Some("mode=Hello"));
-        assert_eq!(
-            result,
-            "ws://127.0.0.1:9222/devtools/browser/abc?token=xyz&mode=Hello"
-        );
-    }
-
-    #[test]
-    fn append_query_noop_for_none() {
-        let url = "ws://127.0.0.1:9222/devtools/browser/abc";
-        let result = append_query(url, None);
-        assert_eq!(result, url);
-    }
-
-    #[test]
-    fn append_query_noop_for_empty() {
-        let url = "ws://127.0.0.1:9222/devtools/browser/abc";
-        let result = append_query(url, Some(""));
-        assert_eq!(result, url);
-    }
-
-    #[test]
-    fn append_query_handles_multiple_params() {
-        let url = "ws://127.0.0.1:9222/devtools/browser/abc";
-        let result = append_query(url, Some("mode=Hello&token=abc"));
-        assert_eq!(
-            result,
-            "ws://127.0.0.1:9222/devtools/browser/abc?mode=Hello&token=abc"
-        );
+        for (url, query, expected) in cases {
+            assert_eq!(append_query(url, query), expected);
+        }
     }
 
     #[tokio::test]

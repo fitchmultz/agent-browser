@@ -335,33 +335,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_diff_identical() {
-        let result = diff_text("hello\nworld", "hello\nworld");
-        assert_eq!(result.get("identical").unwrap(), true);
-        assert_eq!(result.get("changed").unwrap(), false);
-        assert_eq!(result.get("unchanged").unwrap(), 2);
-    }
-
-    #[test]
-    fn test_diff_additions() {
-        let result = diff_text("hello\n", "hello\nworld\n");
-        assert_eq!(result.get("identical").unwrap(), false);
-        assert_eq!(result.get("changed").unwrap(), true);
-        assert!(result.get("additions").unwrap().as_i64().unwrap() > 0);
-    }
-
-    #[test]
-    fn test_diff_deletions() {
-        let result = diff_text("hello\nworld\n", "hello\n");
-        assert_eq!(result.get("identical").unwrap(), false);
-        assert!(result.get("removals").unwrap().as_i64().unwrap() > 0);
-    }
-
-    #[test]
-    fn test_diff_unified_output() {
-        let output = diff_unified("a\nb\nc\n", "a\nx\nc\n");
-        assert!(output.contains("---"));
-        assert!(output.contains("+++"));
+    fn text_diff_reports_counts_and_changed_lines() {
+        for (before, after, added, removed, kept) in [
+            ("hello\nworld", "hello\nworld", 0, 0, 2),
+            ("hello\n", "hello\nworld\n", 1, 0, 1),
+            ("hello\nworld\n", "hello\n", 0, 1, 1),
+        ] {
+            let result = diff_text(before, after);
+            assert_eq!(result["identical"], before == after);
+            assert_eq!(result["changed"], before != after);
+            assert_eq!(result["additions"], added);
+            assert_eq!(result["removals"], removed);
+            assert_eq!(result["deletions"], removed);
+            assert_eq!(result["unchanged"], kept);
+        }
+        let patch = diff_unified("a\nb\nc\n", "a\nx\nc\n");
+        assert!(patch.contains("-b\n+x\n"), "{patch}");
     }
 
     #[test]
@@ -442,7 +431,7 @@ mod tests {
 
     #[test]
     fn test_diff_screenshot_same_pixels_in_another_encoding_matches() {
-        let page = bench_page(96, 64);
+        let page = sample_page(96, 64);
         let original = encode_png(&page, image::codecs::png::CompressionType::Default);
         let reencoded = encode_png(&page, image::codecs::png::CompressionType::Fast);
         assert_ne!(original, reencoded);
@@ -717,62 +706,7 @@ mod tests {
         assert_eq!(line_hunks_bounded(&many_lines, "after"), None);
     }
 
-    #[test]
-    #[ignore]
-    fn bench_diff_snapshots_identical_and_changed() {
-        use std::hint::black_box;
-        use std::time::Instant;
-
-        let identical_a = (0..200)
-            .map(|i| format!("line {i}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let identical_b = identical_a.clone();
-
-        let changed_a = identical_a.clone();
-        let changed_b = (0..200)
-            .map(|i| {
-                if i == 123 {
-                    format!("line {i} changed")
-                } else {
-                    format!("line {i}")
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        // Keep the iteration count high enough to measure, but low enough
-        // to avoid long CI times when someone runs `--ignored`.
-        let iters = 50_000usize;
-
-        let start = Instant::now();
-        let mut acc_changed = 0usize;
-        for _ in 0..iters {
-            let r = diff_snapshots(black_box(&identical_a), black_box(&identical_b));
-            acc_changed ^= r.unchanged;
-        }
-        let identical_ms = start.elapsed().as_secs_f64() * 1000.0;
-
-        let start = Instant::now();
-        let mut acc_changed2 = 0usize;
-        for _ in 0..iters {
-            let r = diff_snapshots(black_box(&changed_a), black_box(&changed_b));
-            acc_changed2 ^= r.additions;
-        }
-        let changed_ms = start.elapsed().as_secs_f64() * 1000.0;
-
-        // Prevent the compiler from optimizing everything away.
-        black_box(acc_changed);
-        black_box(acc_changed2);
-
-        println!(
-            "bench_diff_snapshots_identical_and_changed: iters={iters} identical_ms={identical_ms:.2} changed_ms={changed_ms:.2}"
-        );
-    }
-
-    /// A 1280x800 page that compresses like a real screenshot: flat chrome band,
-    /// text rows, and a faint gradient over the body.
-    fn bench_page(width: u32, height: u32) -> image::RgbImage {
+    fn sample_page(width: u32, height: u32) -> image::RgbImage {
         image::RgbImage::from_fn(width, height, |x, y| {
             if y < 56 {
                 image::Rgb([32, 33, 36])
@@ -839,55 +773,6 @@ mod tests {
             "corruption must make a full decode fail"
         );
         png
-    }
-
-    #[test]
-    #[ignore]
-    fn bench_diff_screenshot_matched_and_changed() {
-        use image::codecs::png::CompressionType;
-        use std::hint::black_box;
-        use std::time::Instant;
-
-        let page = bench_page(1280, 800);
-        let page_png = encode_png(&page, CompressionType::Default);
-        let reencoded_png = encode_png(&page, CompressionType::Fast);
-        assert_ne!(page_png, reencoded_png);
-
-        let mut changed = page.clone();
-        for y in 320..340 {
-            for x in 600..640 {
-                changed.put_pixel(x, y, image::Rgb([255, 0, 0]));
-            }
-        }
-        let changed_png = encode_png(&changed, CompressionType::Default);
-        let shorter_png = encode_png(&bench_page(1280, 720), CompressionType::Default);
-
-        let iters = 20u32;
-        for (name, baseline, current) in [
-            ("identical bytes", &page_png, &page_png),
-            ("same pixels re-encoded", &page_png, &reencoded_png),
-            ("0.06% of pixels changed", &page_png, &changed_png),
-            ("dimension mismatch", &page_png, &shorter_png),
-        ] {
-            let start = Instant::now();
-            let mut sampled = 0u64;
-            for _ in 0..iters {
-                let result = diff_screenshot(
-                    black_box(baseline.as_slice()),
-                    black_box(current.as_slice()),
-                    0.1,
-                )
-                .unwrap();
-                sampled ^= result.different_pixels;
-            }
-            let per_call = start.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
-            black_box(sampled);
-            println!(
-                "bench_diff_screenshot {name}: {per_call:.3} ms/call ({} KB vs {} KB)",
-                baseline.len() / 1024,
-                current.len() / 1024
-            );
-        }
     }
 }
 
