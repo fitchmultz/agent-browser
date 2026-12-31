@@ -78,6 +78,7 @@ cli/src/native/stream/mod.rs
 cli/src/native/stream/origin.rs
 cli/src/native/stream/websocket.rs
 cli/src/native/tab_binding.rs
+cli/src/native/test_wire.rs
 cli/src/native/tracing.rs
 cli/src/native/webdriver/actions.rs
 cli/src/native/webdriver/appium.rs

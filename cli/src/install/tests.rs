@@ -140,13 +140,13 @@ async fn download_bytes_gives_up_after_max_retries() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn download_bytes_connection_refused_includes_details() {
-    // Reserve the port without listening so another test cannot claim it.
-    let socket = tokio::net::TcpSocket::new_v4().unwrap();
-    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let url = format!("http://{}/test.zip", socket.local_addr().unwrap());
+async fn download_error_includes_the_underlying_socket_error() {
+    // macOS can time out when a socket is bound but not listening.
+    let server = spawn_scripted_http([HttpReply::Reset]).await;
+    let url = format!("http://127.0.0.1:{}/test.zip", server.port);
     let err = download_bytes(&url).await.unwrap_err();
-    let os_marker = format!("(os error {})", libc::ECONNREFUSED);
+    assert_eq!(server.requests().len(), 1);
+    let os_marker = format!("(os error {})", libc::ECONNRESET);
     assert!(err.contains(&os_marker), "{err}");
 }
 

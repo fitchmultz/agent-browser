@@ -25,6 +25,7 @@ impl RecordedRequest {
 pub enum HttpReply {
     Response(&'static str, String, Option<String>),
     CloseDelimited(String),
+    Reset,
     Hang,
 }
 
@@ -189,6 +190,7 @@ async fn serve(
             (status, body, length, location.unwrap_or_default())
         }
         HttpReply::CloseDelimited(body) => ("200 OK", body, String::new(), String::new()),
+        HttpReply::Reset => return stream.set_zero_linger(),
         HttpReply::Hang => return std::future::pending().await,
     };
     let head = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\n{length}{location}\r\n");
