@@ -28,7 +28,7 @@ if [ "$today" -gt 20270630 ]; then
 fi
 status=0
 cargo clippy --manifest-path cli/Cargo.toml --all-targets --keep-going --locked \
-  --quiet --message-format=json -- -D warnings > "$tmp/events" 2> "$tmp/errors" || status=$?
+  --quiet --color never --message-format=json -- -D warnings > "$tmp/events" 2> "$tmp/errors" || status=$?
 count=$(awk 'END {print NR}' "$inventory")
 printf "error: could not compile \`agent-browser\` (bin \"agent-browser\" test) due to %s previous errors\n" \
   "$count" > "$tmp/summary"
