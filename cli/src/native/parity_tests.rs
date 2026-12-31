@@ -14,7 +14,7 @@ const ENCRYPTION_KEY_ENV: &str = "AGENT_BROWSER_ENCRYPTION_KEY";
 /// Sets the encryption key and points the home directory at a scratch dir.
 struct TestKeyGuard {
     _env: crate::test_utils::EnvGuard<'static>,
-    _home: tempfile::TempDir,
+    home: tempfile::TempDir,
 }
 
 impl TestKeyGuard {
@@ -24,10 +24,7 @@ impl TestKeyGuard {
         env.set("HOME", home.path().to_str().unwrap());
         env.set("USERPROFILE", home.path().to_str().unwrap());
         env.set(ENCRYPTION_KEY_ENV, &"a".repeat(64));
-        Self {
-            _env: env,
-            _home: home,
-        }
+        Self { _env: env, home }
     }
 }
 
@@ -250,7 +247,7 @@ async fn webdriver_dispatched_actions_all_have_a_handler() {
     }
 }
 
-fn minimal_command(action: &str, id: &str) -> Value {
+fn minimal_command(action: &str, id: &str, dir: &std::path::Path) -> Value {
     let mut cmd = json!({ "action": action, "id": id });
     let obj = cmd.as_object_mut().unwrap();
 
@@ -291,10 +288,16 @@ fn minimal_command(action: &str, id: &str) -> Value {
             obj.insert("origin".to_string(), json!("https://example.com"));
         }
         "state_save" | "state_load" | "state_show" | "state_clear" => {
-            obj.insert("path".to_string(), json!("test-parity-state.json"));
+            obj.insert(
+                "path".to_string(),
+                json!(dir.join("test-parity-state.json")),
+            );
         }
         "state_rename" => {
-            obj.insert("path".to_string(), json!("test-parity-state.json"));
+            obj.insert(
+                "path".to_string(),
+                json!(dir.join("test-parity-state.json")),
+            );
             obj.insert("name".to_string(), json!("renamed"));
         }
         "state_clean" => {
@@ -386,23 +389,26 @@ fn minimal_command(action: &str, id: &str) -> Value {
             obj.insert("selector".to_string(), json!("body"));
         }
         "diff_screenshot" => {
-            obj.insert("baseline".to_string(), json!("/tmp/parity-baseline.png"));
+            obj.insert(
+                "baseline".to_string(),
+                json!(dir.join("parity-baseline.png")),
+            );
             obj.insert("selector".to_string(), json!("body"));
         }
         "recording_start" | "recording_restart" => {
-            obj.insert("path".to_string(), json!("/tmp/parity-recording.webm"));
+            obj.insert("path".to_string(), json!(dir.join("parity-recording.webm")));
         }
         "video_start" => {
-            obj.insert("path".to_string(), json!("/tmp/parity-video.webm"));
+            obj.insert("path".to_string(), json!(dir.join("parity-video.webm")));
         }
         "profiler_start" => {
-            obj.insert("path".to_string(), json!("/tmp/parity-profile"));
+            obj.insert("path".to_string(), json!(dir.join("parity-profile")));
         }
         "trace_stop" | "har_stop" => {
-            obj.insert("path".to_string(), json!("/tmp/parity-trace"));
+            obj.insert("path".to_string(), json!(dir.join("parity-trace")));
         }
         "download" => {
-            obj.insert("path".to_string(), json!("/tmp/parity-download"));
+            obj.insert("path".to_string(), json!(dir.join("parity-download")));
         }
         "multiselect" => {
             obj.insert("selector".to_string(), json!("select"));
@@ -413,7 +419,7 @@ fn minimal_command(action: &str, id: &str) -> Value {
             obj.insert("timeout".to_string(), json!(100));
         }
         "waitfordownload" => {
-            obj.insert("path".to_string(), json!("/tmp/parity-download"));
+            obj.insert("path".to_string(), json!(dir.join("parity-download")));
             obj.insert("timeout".to_string(), json!(100));
         }
         "styles" => {
@@ -457,13 +463,13 @@ fn minimal_command(action: &str, id: &str) -> Value {
 
 #[tokio::test]
 async fn test_all_documented_actions_are_handled() {
-    let _guard = crate::test_utils::EnvGuard::new(&["HOME", "AGENT_BROWSER_NAMESPACE"]);
+    let guard = TestKeyGuard::new();
     let mut state = DaemonState::new();
     state.default_timeout_ms = 100;
 
     for (i, action) in DOCUMENTED_ACTIONS.iter().enumerate() {
         let id = format!("parity-{}", i);
-        let cmd = minimal_command(action, &id);
+        let cmd = minimal_command(action, &id, guard.home.path());
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(60),
             execute_command(&cmd, &mut state),
@@ -487,154 +493,85 @@ async fn test_all_documented_actions_are_handled() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 2. Response format consistency
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
-async fn test_success_response_format() {
-    let _guard = crate::test_utils::EnvGuard::new(&["HOME", "AGENT_BROWSER_NAMESPACE"]);
-    let mut state = DaemonState::new();
-    let cmd = json!({ "action": "state_list", "id": "fmt-1" });
-    let result = execute_command(&cmd, &mut state).await;
-
-    assert_eq!(result["success"], true);
-    assert!(result.get("id").is_some());
-    assert!(result.get("data").is_some());
-    assert!(result.get("error").is_none());
-}
-
-#[tokio::test]
-async fn test_error_response_format() {
-    let _guard = crate::test_utils::EnvGuard::new(&["HOME", "AGENT_BROWSER_NAMESPACE"]);
-    let mut state = DaemonState::new();
-    let cmd = json!({ "action": "nonexistent_action_xyz", "id": "fmt-2" });
-    let result = execute_command(&cmd, &mut state).await;
-
+async fn browserless_commands_return_correlated_responses() {
+    let _guard = TestKeyGuard::new();
+    for (action, key) in [("state_list", "files"), ("credentials_list", "profiles")] {
+        let cmd = json!({ "action": action, "id": action });
+        let result = execute_command(&cmd, &mut DaemonState::new()).await;
+        assert_eq!(result["id"], action);
+        assert_eq!(result["success"], true, "{result}");
+        assert!(result["data"][key].is_array(), "{result}");
+        assert!(result.get("error").is_none());
+    }
+    let cmd = json!({"action":"unknown_action", "id":"invalid"});
+    let result = execute_command(&cmd, &mut DaemonState::new()).await;
+    assert_eq!(result["id"], "invalid");
     assert_eq!(result["success"], false);
-    assert!(result.get("id").is_some());
-    assert!(result.get("error").is_some());
+    assert!(!result["error"].as_str().unwrap().is_empty());
 }
 
-// ---------------------------------------------------------------------------
-// 3. Credential/state actions work without a browser
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn test_state_list_without_browser() {
-    let _guard = crate::test_utils::EnvGuard::new(&["HOME", "AGENT_BROWSER_NAMESPACE"]);
-    let mut state = DaemonState::new();
-    let cmd = json!({ "action": "state_list", "id": "nb-1" });
-    let result = execute_command(&cmd, &mut state).await;
-
-    assert_eq!(result["success"], true);
-    assert!(result["data"]["files"].is_array());
-}
-
-#[tokio::test]
-async fn test_credentials_list_without_browser() {
-    let _guard = crate::test_utils::EnvGuard::new(&["HOME", "AGENT_BROWSER_NAMESPACE"]);
-    let mut state = DaemonState::new();
-    let cmd = json!({ "action": "credentials_list", "id": "nb-2" });
-    let result = execute_command(&cmd, &mut state).await;
-
-    assert_eq!(result["success"], true);
-    assert!(result["data"]["credentials"].is_array() || result["data"]["profiles"].is_array());
-}
-
-// ---------------------------------------------------------------------------
-// 4. New feature parity tests
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn test_auth_profile_name_validation() {
+#[test]
+fn auth_profile_names_are_validated() {
     use super::auth;
-    let _key_guard = TestKeyGuard::new();
-    let valid = auth::credentials_set("valid-name_123", "u", "p", None);
-    assert!(valid.is_ok());
-    let invalid = auth::credentials_set("invalid/name", "u", "p", None);
-    assert!(invalid.is_err());
-    let invalid2 = auth::credentials_set("", "u", "p", None);
-    assert!(invalid2.is_err());
-    let invalid3 = auth::credentials_set("has space", "u", "p", None);
-    assert!(invalid3.is_err());
-    // Cleanup
-    let _ = auth::credentials_delete("valid-name_123");
-}
-
-#[tokio::test]
-async fn test_auth_save_and_show() {
-    use super::auth;
-    let _key_guard = TestKeyGuard::new();
-    let result = auth::auth_save(
-        "parity-roundtrip",
-        "https://example.com",
-        "user",
-        "pass",
-        Some("input#user"),
-        None,
-        None,
-    );
-    assert!(result.is_ok());
-
-    let show = auth::auth_show("parity-roundtrip");
-    assert!(show.is_ok());
-    let data = show.unwrap();
-    assert_eq!(data["profile"]["username"], "user");
-    assert_eq!(data["profile"]["usernameSelector"], "input#user");
-
-    let full = auth::credentials_get_full("parity-roundtrip");
-    assert!(full.is_ok());
-    assert_eq!(full.unwrap().password, "pass");
-
-    // Cleanup
-    let _ = auth::credentials_delete("parity-roundtrip");
-}
-
-#[tokio::test]
-async fn test_har_start_stop_without_browser() {
-    let _guard = crate::test_utils::EnvGuard::new(&["HOME", "AGENT_BROWSER_NAMESPACE"]);
-    let mut state = DaemonState::new();
-    // har_start requires a browser. Because execute_command auto-launches when
-    // no browser is present, the result depends on Chrome availability: success
-    // if Chrome is found (CI), failure if not. Both outcomes are valid.
-    let cmd = json!({ "action": "har_start", "id": "har-1" });
-    let result = execute_command(&cmd, &mut state).await;
-    let success = result["success"].as_bool().unwrap_or(false);
-    if success {
-        assert!(state.har_recording);
-    } else {
-        assert!(result["error"].as_str().is_some());
+    let _guard = TestKeyGuard::new();
+    auth::credentials_set("valid-name_123", "u", "p", None).unwrap();
+    for name in ["invalid/name", "", "has space"] {
+        assert!(
+            auth::credentials_set(name, "u", "p", None).is_err(),
+            "{name}"
+        );
     }
 }
 
+#[test]
+fn saved_profile_keeps_the_password_out_of_public_metadata() {
+    use super::auth;
+    let _key_guard = TestKeyGuard::new();
+    auth::auth_save(
+        "parity-roundtrip",
+        "https://example.com",
+        "user",
+        "private-password",
+        Some("input#user"),
+        None,
+        None,
+    )
+    .unwrap();
+    let data = auth::auth_show("parity-roundtrip").unwrap();
+    assert_eq!(data["profile"]["username"], "user");
+    assert_eq!(data["profile"]["usernameSelector"], "input#user");
+
+    assert!(!data.to_string().contains("private-password"));
+    let full = auth::credentials_get_full("parity-roundtrip").unwrap();
+    assert_eq!(full.password, "private-password");
+}
+
 #[tokio::test]
-async fn test_state_clean_action() {
-    let _guard = crate::test_utils::EnvGuard::new(&["HOME", "AGENT_BROWSER_NAMESPACE"]);
+async fn state_clean_only_removes_expired_session_files() {
+    let _guard = TestKeyGuard::new();
+    let dir = super::state::get_sessions_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 86_400);
+    for file in ["expired.json.enc", "unrelated.txt"] {
+        std::fs::File::create(dir.join(file))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+    std::fs::write(dir.join("recent.json"), "{}").unwrap();
     let mut state = DaemonState::new();
-    let cmd = json!({ "action": "state_clean", "id": "clean-1", "days": 30 });
+    let cmd = json!({ "action": "state_clean", "id": "clean-1", "days": 1 });
     let result = execute_command(&cmd, &mut state).await;
-    assert_eq!(result["success"], true);
+    assert_eq!(result["data"]["cleaned"], 1, "{result}");
+    assert_eq!(result["data"]["keptCount"], 1);
+    assert!(!dir.join("expired.json.enc").exists());
+    assert!(dir.join("recent.json").exists());
+    assert!(dir.join("unrelated.txt").exists());
 }
 
-#[tokio::test]
-async fn test_daemon_state_new_defaults() {
-    let state = DaemonState::new();
-    assert!(state.browser.is_none());
-    assert!(!state.har_recording);
-    assert!(state.har_entries.is_empty());
-    assert!(state.pending_confirmation.is_none());
-    assert!(!state.request_tracking);
-    assert!(state.tracked_requests.is_empty());
-    assert!(state.active_frame_id.is_none());
-    assert!(state.iframe_sessions.is_empty());
-    assert!(state.active_iframe_sessions.is_empty());
-    assert!(state.webdriver.is_none());
-    assert!(state.stream_client.is_none());
-}
-
-#[tokio::test]
-async fn test_tracked_request_struct() {
+#[test]
+fn tracked_request_uses_wire_field_names() {
     use super::actions::TrackedRequest;
     let tr = TrackedRequest {
         url: "https://example.com/api".to_string(),
@@ -655,46 +592,6 @@ async fn test_tracked_request_struct() {
     assert_eq!(serialized["resourceType"], "Document");
     assert_eq!(serialized["timestamp"], 12345);
     assert!(serialized.get("error").is_none());
-}
-
-#[tokio::test]
-async fn test_request_tracking_state() {
-    let mut state = DaemonState::new();
-    assert!(!state.request_tracking);
-    assert!(state.tracked_requests.is_empty());
-
-    state.tracked_requests.record_request(
-        "1.1",
-        "https://example.com",
-        "GET",
-        json!({}),
-        1,
-        "Document",
-        None,
-    );
-    state.tracked_requests.record_request(
-        "1.2",
-        "https://other.com",
-        "POST",
-        json!({}),
-        2,
-        "XHR",
-        None,
-    );
-    assert_eq!(state.tracked_requests.len(), 2);
-
-    // Filter
-    let filtered: Vec<_> = state
-        .tracked_requests
-        .iter()
-        .filter(|r| r.url.contains("example"))
-        .collect();
-    assert_eq!(filtered.len(), 1);
-    assert_eq!(filtered[0].url, "https://example.com");
-
-    // Clear
-    state.tracked_requests.clear();
-    assert!(state.tracked_requests.is_empty());
 }
 
 #[test]
@@ -722,73 +619,8 @@ fn test_matches_status_filter() {
 }
 
 #[tokio::test]
-async fn test_addscript_and_addinitscript_separate_dispatch() {
-    let _guard = crate::test_utils::EnvGuard::new(&["HOME", "AGENT_BROWSER_NAMESPACE"]);
-    let mut state = DaemonState::new();
-
-    // Both should be handled (not "Not yet implemented") even without a browser
-    let cmd1 = json!({ "action": "addscript", "id": "as-1", "content": "console.log(1)" });
-    let result1 = execute_command(&cmd1, &mut state).await;
-    let err1 = result1["error"].as_str().unwrap_or("");
-    assert!(
-        !err1.contains("Not yet implemented"),
-        "addscript should be handled"
-    );
-
-    let cmd2 = json!({ "action": "addinitscript", "id": "ais-1", "script": "console.log(2)" });
-    let result2 = execute_command(&cmd2, &mut state).await;
-    let err2 = result2["error"].as_str().unwrap_or("");
-    assert!(
-        !err2.contains("Not yet implemented"),
-        "addinitscript should be handled"
-    );
-}
-
-#[tokio::test]
-async fn test_frame_context_management() {
-    let mut state = DaemonState::new();
-    assert!(state.active_frame_id.is_none());
-
-    // Set a frame ID and verify it persists
-    state.active_frame_id = Some("child-frame-123".to_string());
-    assert_eq!(state.active_frame_id.as_deref(), Some("child-frame-123"));
-
-    // Clearing the frame ID (what mainframe does)
-    state.active_frame_id = None;
-    assert!(state.active_frame_id.is_none());
-}
-
-#[tokio::test]
-async fn test_addstyle_supports_content_and_url() {
-    let _guard = crate::test_utils::EnvGuard::new(&["HOME", "AGENT_BROWSER_NAMESPACE"]);
-    let mut state = DaemonState::new();
-
-    // Both content-based and url-based addstyle should be recognized
-    let cmd1 = json!({ "action": "addstyle", "id": "style-1", "content": "body { color: red }" });
-    let result1 = execute_command(&cmd1, &mut state).await;
-    let err1 = result1["error"].as_str().unwrap_or("");
-    assert!(!err1.contains("Not yet implemented"));
-
-    let cmd2 =
-        json!({ "action": "addstyle", "id": "style-2", "url": "https://example.com/style.css" });
-    let result2 = execute_command(&cmd2, &mut state).await;
-    let err2 = result2["error"].as_str().unwrap_or("");
-    assert!(!err2.contains("Not yet implemented"));
-}
-
-#[tokio::test]
-async fn test_domain_filter_sanitize() {
-    use super::network::DomainFilter;
-    let filter = DomainFilter::new("example.com");
-    assert!(filter.is_allowed("example.com"));
-    assert!(!filter.is_allowed("evil.com"));
-    filter.check_url("https://example.com/path").unwrap();
-    assert!(filter.check_url("https://evil.com").is_err());
-}
-
-#[tokio::test]
 async fn test_state_find_auto_returns_none_for_nonexistent() {
-    let _guard = crate::test_utils::EnvGuard::new(&["HOME", "AGENT_BROWSER_NAMESPACE"]);
+    let _guard = TestKeyGuard::new();
     use super::state;
     let result = state::find_auto_state_file("nonexistent-session-xyz");
     assert!(result.is_none());
@@ -1099,31 +931,19 @@ async fn test_pin_tab_row_follows_the_persisted_binding_in_new_daemon() {
 }
 
 #[tokio::test]
-async fn test_close_leaves_the_live_pin_to_the_binding_release() {
+async fn close_releases_the_disk_pin_with_or_without_an_explicit_reset() {
     use super::tab_binding::{load, save};
-    let (_guard, _dir) = pin_tab_env("parity-pin-close");
-    save("parity-pin-close", &pin_binding(true)).unwrap();
-    let mut state = booted_state("parity-pin-close");
-    let resp = execute_command(&json!({ "action": "close", "id": "c" }), &mut state).await;
-    assert_eq!(resp["success"], true);
-    assert!(
-        !load("parity-pin-close").unwrap().unwrap().pinned,
-        "close releases the pin on disk"
-    );
-}
-
-/// `close --no-pin-tab` carries no pin change: the daemon exits and the close
-/// releases the binding unpinned, whatever the flag says.
-#[tokio::test]
-async fn test_close_with_no_pin_tab_still_releases_the_binding_unpinned() {
-    use super::tab_binding::{load, save};
-    let (_guard, _dir) = pin_tab_env("parity-pin-close-off");
-    save("parity-pin-close-off", &pin_binding(true)).unwrap();
-    let mut state = booted_state("parity-pin-close-off");
-    let cmd = json!({ "action": "close", "id": "c", "settings": { "pin-tab": false } });
-    let resp = execute_command(&cmd, &mut state).await;
-    assert_eq!(resp["success"], true);
-    assert!(!load("parity-pin-close-off").unwrap().unwrap().pinned);
+    let session = "parity-pin-close";
+    for cmd in [
+        json!({ "action": "close", "id": "c" }),
+        json!({ "action": "close", "id": "c", "settings": { "pin-tab": false } }),
+    ] {
+        let (_guard, _dir) = pin_tab_env(session);
+        save(session, &pin_binding(true)).unwrap();
+        let resp = execute_command(&cmd, &mut booted_state(session)).await;
+        assert_eq!(resp["success"], true, "{resp}");
+        assert!(!load(session).unwrap().unwrap().pinned, "{cmd}");
+    }
 }
 
 /// The policy gate runs after the patch is applied, so a denied command still

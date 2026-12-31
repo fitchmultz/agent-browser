@@ -1,7 +1,8 @@
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::process::Command;
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -9,6 +10,8 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_agent-browser");
+const HOST: &str = "pin-tab-cli-host";
+const VICTIM: &str = "pin-tab-cli-victim";
 
 struct TestServer {
     port: u16,
@@ -197,11 +200,19 @@ struct Sessions {
 }
 
 impl Sessions {
-    fn new() -> Self {
+    fn new(names: &[&'static str]) -> Self {
         Self {
             socket_dir: TempDir::new().unwrap(),
-            names: vec!["pin-tab-cli-host", "pin-tab-cli-victim"],
+            names: names.to_vec(),
         }
+    }
+
+    fn file(&self, session: &str, ext: &str) -> PathBuf {
+        self.socket_dir.path().join(format!("{session}.{ext}"))
+    }
+
+    fn read_json_file(&self, session: &str, ext: &str) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(self.file(session, ext)).unwrap()).unwrap()
     }
 
     fn command(&self, session: &str) -> Command {
@@ -231,13 +242,7 @@ impl Sessions {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
-            panic!(
-                "stdout was not JSON: {}\n{}",
-                e,
-                String::from_utf8_lossy(&output.stdout)
-            )
-        })
+        parse_json(&output)
     }
 
     fn run_json_failure(&self, session: &str, args: &[&str]) -> Value {
@@ -254,17 +259,11 @@ impl Sessions {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
-            panic!(
-                "stdout was not JSON: {}\n{}",
-                e,
-                String::from_utf8_lossy(&output.stdout)
-            )
-        })
+        parse_json(&output)
     }
 
     fn pid(&self, session: &str) -> String {
-        std::fs::read_to_string(self.socket_dir.path().join(format!("{}.pid", session)))
+        std::fs::read_to_string(self.file(session, "pid"))
             .unwrap()
             .trim()
             .to_string()
@@ -279,125 +278,138 @@ impl Drop for Sessions {
     }
 }
 
-#[test]
-#[ignore]
-fn e2e_cdp_url_ignores_provider_configuration() {
-    let sessions = Sessions::new();
-    let output = sessions
-        .command("pin-tab-cli-victim")
-        .env("AGENT_BROWSER_PROVIDER", "metadata-invalid-provider")
-        .env("AGENT_BROWSER_PLUGINS", "[]")
-        .env_remove("AGENT_BROWSER_CDP")
-        .env_remove("AGENT_BROWSER_AUTO_CONNECT")
-        .args(["--json", "get", "cdp-url"])
-        .output()
-        .unwrap();
-    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
-
-    assert_eq!(output.status.code(), Some(1), "{response}");
-    assert_eq!(response["error"], "Browser not launched");
+fn parse_json(output: &Output) -> Value {
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+        panic!(
+            "stdout was not JSON: {e}\n{}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    })
 }
 
 #[test]
 #[ignore]
-fn e2e_cdp_url_batches_ignore_launch_configuration() {
-    for launch_args in [
-        vec!["-p", "metadata-invalid-provider"],
-        vec!["--headed", "--executable-path", "/not/a/browser"],
-    ] {
-        for stdin in [false, true] {
-            let sessions = Sessions::new();
-            let mut command = sessions.command("pin-tab-cli-victim");
-            command
-                .env_remove("AGENT_BROWSER_PROVIDER")
-                .env_remove("AGENT_BROWSER_CDP")
-                .env_remove("AGENT_BROWSER_AUTO_CONNECT")
-                .env("AGENT_BROWSER_PLUGINS", "[]")
-                .args(&launch_args)
-                .args(["--json", "batch"]);
-            if stdin {
-                command.stdin(std::process::Stdio::piped());
-            } else {
-                command.arg("get cdp-url");
-            }
-            command.stdout(std::process::Stdio::piped());
-            command.stderr(std::process::Stdio::piped());
-            let mut child = command.spawn().unwrap();
-            if stdin {
-                child
-                    .stdin
-                    .take()
-                    .unwrap()
-                    .write_all(b"[[\"get\",\"cdp-url\"]]")
-                    .unwrap();
-            }
-            let output = child.wait_with_output().unwrap();
-            let response: Value = serde_json::from_slice(&output.stdout).unwrap();
-            assert_eq!(output.status.code(), Some(1), "{response}");
-            assert_eq!(response[0]["error"], "Browser not launched", "{response}");
+fn e2e_cdp_url_ignores_launch_configuration() {
+    // Single CLI command with ambient invalid provider.
+    {
+        let sessions = Sessions::new(&[VICTIM]);
+        let output = sessions
+            .command(VICTIM)
+            .env("AGENT_BROWSER_PROVIDER", "metadata-invalid-provider")
+            .env("AGENT_BROWSER_PLUGINS", "[]")
+            .args(["--json", "get", "cdp-url"])
+            .output()
+            .unwrap();
+        let response = parse_json(&output);
+        assert_eq!(output.status.code(), Some(1), "single cli: {response}");
+        assert_eq!(response["error"], "Browser not launched", "{response}");
+    }
+
+    // CLI batches (arg string and stdin JSON) with distinct launch flags.
+    let batch_cases: &[(&str, &[&str], Option<&str>)] = &[
+        (
+            "arg batch with -p",
+            &["-p", "metadata-invalid-provider"],
+            None,
+        ),
+        (
+            "stdin batch with executable-path",
+            &["--headed", "--executable-path", "/not/a/browser"],
+            Some(r#"[["get","cdp-url"]]"#),
+        ),
+    ];
+    for &(label, launch_args, stdin_payload) in batch_cases {
+        let sessions = Sessions::new(&[VICTIM]);
+        let mut command = sessions.command(VICTIM);
+        command
+            .env("AGENT_BROWSER_PLUGINS", "[]")
+            .args(launch_args)
+            .args(["--json", "batch"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if stdin_payload.is_some() {
+            command.stdin(Stdio::piped());
+        } else {
+            command.arg("get cdp-url");
         }
+        let mut child = command.spawn().unwrap();
+        if let Some(payload) = stdin_payload {
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(payload.as_bytes())
+                .unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
+        let response = parse_json(&output);
+        assert_eq!(output.status.code(), Some(1), "{label}: {response}");
+        assert_eq!(
+            response[0]["error"], "Browser not launched",
+            "{label}: {response}"
+        );
+    }
+
+    // MCP batch with ambient invalid provider.
+    {
+        let sessions = Sessions::new(&[VICTIM]);
+        let output = sessions
+            .command(VICTIM)
+            .env("AGENT_BROWSER_PROVIDER", "metadata-invalid-provider")
+            .env("AGENT_BROWSER_PLUGINS", "[]")
+            .args([
+                "mcp",
+                "call",
+                "agent_browser_batch",
+                r#"{"session":"pin-tab-cli-victim","commands":[["get","cdp-url"]]}"#,
+            ])
+            .output()
+            .unwrap();
+        let response = parse_json(&output);
+        assert_eq!(response["isError"], true, "mcp batch: {response}");
+        assert_eq!(
+            response["structuredContent"]["response"][0]["error"], "Browser not launched",
+            "mcp batch: {response}"
+        );
     }
 }
 
 #[test]
 #[ignore]
-fn e2e_cdp_url_mcp_batch_ignores_provider_configuration() {
-    let sessions = Sessions::new();
-    let output = sessions
-        .command("pin-tab-cli-victim")
-        .env("AGENT_BROWSER_PROVIDER", "metadata-invalid-provider")
-        .env("AGENT_BROWSER_PLUGINS", "[]")
-        .env_remove("AGENT_BROWSER_CDP")
-        .env_remove("AGENT_BROWSER_AUTO_CONNECT")
-        .args([
-            "mcp",
-            "call",
-            "agent_browser_batch",
-            r#"{"session":"pin-tab-cli-victim","commands":[["get","cdp-url"]]}"#,
-        ])
-        .output()
-        .unwrap();
-    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(response["isError"], true, "{response}");
-    assert_eq!(
-        response["structuredContent"]["response"][0]["error"], "Browser not launched",
-        "{response}"
-    );
-}
-
-#[test]
-#[ignore]
 fn e2e_external_cdp_disconnect_retires_daemon_and_keeps_attachment() {
-    let sessions = Sessions::new();
-    let host = "pin-tab-cli-host";
-    let victim = "pin-tab-cli-victim";
+    let sessions = Sessions::new(&[VICTIM, HOST]);
 
-    sessions.run_json(host, &["open", "data:text/html,<title>metadata</title>"]);
-    let cdp = sessions.run_json(host, &["get", "cdp-url"]);
+    sessions.run_json(HOST, &["open", "data:text/html,<title>metadata</title>"]);
+    let cdp = sessions.run_json(HOST, &["get", "cdp-url"]);
     let ws_url = cdp["data"]["cdpUrl"].as_str().unwrap();
-    sessions.run_json(victim, &["--cdp", ws_url, "get", "url"]);
-    let attached = sessions.run_json(victim, &["get", "cdp-url"]);
+    sessions.run_json(VICTIM, &["--cdp", ws_url, "get", "url"]);
+    let attached = sessions.run_json(VICTIM, &["get", "cdp-url"]);
     assert_eq!(attached["data"]["cdpUrl"], ws_url);
-    let file = |ext: &str| sessions.socket_dir.path().join(format!("{victim}.{ext}"));
-    let attach = std::fs::read(file("attach")).unwrap();
-    let target = std::fs::read(file("target")).unwrap();
-    assert!(file("pid").exists());
+    let attach = std::fs::read(sessions.file(VICTIM, "attach")).unwrap();
+    let target = std::fs::read(sessions.file(VICTIM, "target")).unwrap();
+    assert!(sessions.file(VICTIM, "pid").exists());
     #[cfg(unix)]
-    assert!(file("sock").exists());
+    assert!(sessions.file(VICTIM, "sock").exists());
 
-    sessions.run_json(host, &["close"]);
+    sessions.run_json(HOST, &["close"]);
     let start = Instant::now();
-    while file("pid").exists() || file("sock").exists() {
+    while sessions.file(VICTIM, "pid").exists() || sessions.file(VICTIM, "sock").exists() {
         assert!(
             start.elapsed() < Duration::from_secs(1),
             "daemon still running"
         );
         thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(std::fs::read(file("attach")).unwrap(), attach);
-    assert_eq!(std::fs::read(file("target")).unwrap(), target);
+    assert_eq!(
+        std::fs::read(sessions.file(VICTIM, "attach")).unwrap(),
+        attach
+    );
+    assert_eq!(
+        std::fs::read(sessions.file(VICTIM, "target")).unwrap(),
+        target
+    );
 
-    let response = sessions.run_json_failure(victim, &["get", "cdp-url"]);
+    let response = sessions.run_json_failure(VICTIM, &["get", "cdp-url"]);
     assert_eq!(response["error"], "Browser not launched");
 }
 
@@ -405,28 +417,22 @@ fn e2e_external_cdp_disconnect_retires_daemon_and_keeps_attachment() {
 #[ignore]
 fn e2e_cdp_pin_tab_precedes_attach_in_existing_daemon() {
     let server = TestServer::start();
-    let sessions = Sessions::new();
-    let host = "pin-tab-cli-host";
-    let victim = "pin-tab-cli-victim";
+    let sessions = Sessions::new(&[VICTIM, HOST]);
     let shared_url = server.url("/shared");
     let mine_url = server.url("/mine");
 
-    sessions.run_json(host, &["open", &shared_url]);
-    let cdp = sessions.run_json(host, &["get", "cdp-url"]);
+    sessions.run_json(HOST, &["open", &shared_url]);
+    let cdp = sessions.run_json(HOST, &["get", "cdp-url"]);
     let ws_url = cdp["data"]["cdpUrl"].as_str().unwrap();
 
-    sessions.run_json(victim, &["stream", "status"]);
-    let pid_before = sessions.pid(victim);
-    assert!(!sessions
-        .socket_dir
-        .path()
-        .join(format!("{}.target", victim))
-        .exists());
+    sessions.run_json(VICTIM, &["stream", "status"]);
+    let pid_before = sessions.pid(VICTIM);
+    assert!(!sessions.file(VICTIM, "target").exists());
 
-    sessions.run_json(victim, &["--cdp", ws_url, "--pin-tab", "open", &mine_url]);
+    sessions.run_json(VICTIM, &["--cdp", ws_url, "--pin-tab", "open", &mine_url]);
 
-    assert_eq!(sessions.pid(victim), pid_before);
-    let tabs = sessions.run_json(host, &["tab", "list"]);
+    assert_eq!(sessions.pid(VICTIM), pid_before);
+    let tabs = sessions.run_json(HOST, &["tab", "list"]);
     let tabs = tabs["data"]["tabs"].as_array().unwrap();
     let shared = tabs
         .iter()
@@ -438,16 +444,7 @@ fn e2e_cdp_pin_tab_precedes_attach_in_existing_daemon() {
         .expect("pinned session should navigate a distinct target");
     assert_ne!(shared["targetId"], mine["targetId"]);
 
-    let binding: Value = serde_json::from_str(
-        &std::fs::read_to_string(
-            sessions
-                .socket_dir
-                .path()
-                .join(format!("{}.target", victim)),
-        )
-        .unwrap(),
-    )
-    .unwrap();
+    let binding = sessions.read_json_file(VICTIM, "target");
     assert_eq!(binding["pinned"], true);
     assert_eq!(binding["targetId"], mine["targetId"]);
 }
@@ -456,36 +453,25 @@ fn e2e_cdp_pin_tab_precedes_attach_in_existing_daemon() {
 #[ignore]
 fn e2e_tab_gone_exposes_safe_recovery_data_in_cli_and_batch() {
     let server = TestServer::start();
-    let sessions = Sessions::new();
-    let host = "pin-tab-cli-host";
-    let victim = "pin-tab-cli-victim";
+    let sessions = Sessions::new(&[VICTIM, HOST]);
     let shared_url = server.url("/shared");
     let safe_url = server.url("/mine");
-    let navigated_url = format!("{}?token=secret#fragment", safe_url);
+    let navigated_url = format!("{safe_url}?token=secret#fragment");
 
-    sessions.run_json(host, &["open", &shared_url]);
-    let cdp = sessions.run_json(host, &["get", "cdp-url"]);
+    sessions.run_json(HOST, &["open", &shared_url]);
+    let cdp = sessions.run_json(HOST, &["get", "cdp-url"]);
     let ws_url = cdp["data"]["cdpUrl"].as_str().unwrap();
     sessions.run_json(
-        victim,
+        VICTIM,
         &["--cdp", ws_url, "--pin-tab", "open", &navigated_url],
     );
 
-    let binding: Value = serde_json::from_str(
-        &std::fs::read_to_string(
-            sessions
-                .socket_dir
-                .path()
-                .join(format!("{}.target", victim)),
-        )
-        .unwrap(),
-    )
-    .unwrap();
+    let binding = sessions.read_json_file(VICTIM, "target");
     let target_id = binding["targetId"].as_str().unwrap();
     assert_eq!(binding["url"], safe_url);
 
     // While the victim holds the live pin, another session cannot close it.
-    let locked = sessions.run_json_failure(host, &["tab", "close", target_id]);
+    let locked = sessions.run_json_failure(HOST, &["tab", "close", target_id]);
     assert!(
         locked["error"]
             .as_str()
@@ -497,12 +483,12 @@ fn e2e_tab_gone_exposes_safe_recovery_data_in_cli_and_batch() {
     // A user closing the tab in Chrome is what a pin cannot prevent.
     close_target_via_devtools(ws_url, target_id);
 
-    let single = sessions.run_json_failure(victim, &["get", "url"]);
+    let single = sessions.run_json_failure(VICTIM, &["get", "url"]);
     assert_eq!(single["code"], "tab_gone");
     assert_eq!(single["data"]["targetId"], target_id);
     assert_eq!(single["data"]["lastUrl"], safe_url);
 
-    let batch = sessions.run_json_failure(victim, &["batch", "get url"]);
+    let batch = sessions.run_json_failure(VICTIM, &["batch", "get url"]);
     assert_eq!(batch[0]["code"], "tab_gone");
     assert_eq!(batch[0]["result"]["targetId"], target_id);
     assert_eq!(batch[0]["result"]["lastUrl"], safe_url);

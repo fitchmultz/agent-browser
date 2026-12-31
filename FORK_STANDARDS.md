@@ -20,15 +20,14 @@ The [compiler project](tsconfig.json) checks JavaScript and declarations in `too
 
 ## Rust and native verification
 
-The upstream `cli` package builds one Rust 2021 binary. The [toolchain](rust-toolchain.toml) and [CI workflow](.github/workflows/ci.yml) own the version pins and commands. The native test and installation matrices cover Apple Silicon macOS and Linux x86-64 and ARM64. The Linux x86-64 browser job runs Firefox separately from the other engines. The [release workflow](.github/workflows/release.yml) runs only in the upstream repository. Cross-builds are not runtime evidence.
+The upstream `cli` package builds one Rust 2021 binary. The [toolchain](rust-toolchain.toml) and [CI workflow](.github/workflows/ci.yml) own the version pins and commands. The native test and installation matrices cover Apple Silicon macOS and Linux x86-64 and ARM64. [Nextest](https://nexte.st/docs/design/why-process-per-test/) runs each test in its own process so one test cannot change another’s environment. Tests that create daemon sockets use separate temporary directories. The Linux x86-64 browser jobs run in parallel: one runs Firefox tests serially, and the other runs Chromium, Lightpanda, Obscura, and recording tests. The [release workflow](.github/workflows/release.yml) runs only in the upstream repository. Cross-builds are not runtime evidence.
 
 Use `pnpm run build:source` for a packaged desktop build with the dashboard. A Rust-only build can embed a placeholder. For focused lifetime checks, run:
 
 ```bash
 CARGO_BUILD_WARNINGS=deny RUST_MIN_STACK=8388608 cargo test --profile ci-test --manifest-path cli/Cargo.toml --locked --bin agent-browser -- \
-  connection::tests::walk_daemons connection::tests::stale_daemon mcp::tests::run_command \
-  native::browser_process::tests:: native::daemon::tests:: native::cdp::chrome::tests::lifetime_pipe \
-  native::cdp::chrome::tests::kill_and_wait native::cdp::chrome::tests::forced_chrome_close \
+  connection::tests::lifecycle:: mcp::tests::run_command \
+  native::browser_process::tests:: native::daemon::tests:: native::cdp::chrome::tests::process:: \
   native::actions::tests::close_current_browser native::actions::tests::test_close_current_browser \
   native::actions::tests::test_execute_close_without_browser native::snapshot::perf_regressions:: \
   cancelled_teardown shutdown_joins_late_chrome pending_teardown cancelled_bidi_rollback \

@@ -38,7 +38,11 @@ impl Daemon {
             .spawn()
             .unwrap();
         let daemon = Self { child, dir };
-        daemon.wait_for(|| daemon.path("sock").exists() && daemon.path("pid").exists());
+        let start = Instant::now();
+        while !(daemon.path("sock").exists() && daemon.path("pid").exists()) {
+            assert!(start.elapsed() < TIMEOUT, "timed out waiting for daemon");
+            thread::sleep(Duration::from_millis(20));
+        }
         daemon
     }
 
@@ -56,14 +60,6 @@ impl Daemon {
             .output()
             .unwrap();
         serde_json::from_slice(&output.stdout).unwrap()
-    }
-
-    fn wait_for(&self, cond: impl Fn() -> bool) {
-        let start = Instant::now();
-        while !cond() {
-            assert!(start.elapsed() < TIMEOUT, "timed out waiting for condition");
-            thread::sleep(Duration::from_millis(20));
-        }
     }
 
     fn request_shutdown(&self) {

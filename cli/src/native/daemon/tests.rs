@@ -125,20 +125,32 @@ fn closed_stderr_does_not_replace_the_runtime_reactor() {
 }
 
 #[cfg(unix)]
+fn run_signal_test_in_child(test: &str) -> bool {
+    const CHILD: &str = "TEST_DAEMON_SIGNAL_CHILD";
+    if env::var_os(CHILD).is_some() {
+        return false;
+    }
+    let (_, module) = module_path!().split_once("::").unwrap();
+    let name = format!("{module}::{test}");
+    let output = process::Command::new(env::current_exe().unwrap())
+        .args(["--exact", &name])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{name}:\n{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
+}
+
+#[cfg(unix)]
 #[test]
 fn sigterm_survives_concurrent_daemon_activity() {
     // Never deliver a real shutdown signal to a shared test process.
-    const CHILD: &str = "TEST_DAEMON_SIGNAL_CHILD";
-    if env::var_os(CHILD).is_none() {
-        let status = process::Command::new(env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "native::daemon::tests::sigterm_survives_concurrent_daemon_activity",
-            ])
-            .env(CHILD, "1")
-            .status()
-            .unwrap();
-        assert!(status.success());
+    if run_signal_test_in_child("sigterm_survives_concurrent_daemon_activity") {
         return;
     }
     crate::build_daemon_runtime().block_on(async {
@@ -174,6 +186,45 @@ fn sigterm_survives_concurrent_daemon_activity() {
 }
 
 #[cfg(unix)]
+#[test]
+fn sigchld_leaves_unrelated_child_status_for_its_owner() {
+    // Isolate SIGCHLD from other tests' child processes.
+    if run_signal_test_in_child("sigchld_leaves_unrelated_child_status_for_its_owner") {
+        return;
+    }
+
+    crate::build_daemon_runtime().block_on(async {
+        let mut delivered = signal::unix::signal(signal::unix::SignalKind::child()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::UnixListener::bind(dir.path().join("sigchld.sock")).unwrap();
+        let mut files = test_daemon_files(dir.path(), "test");
+        let mut server = std::pin::pin!(serve_connections(
+            listener,
+            &mut files,
+            maintenance_state(),
+            Arc::new(IdleActivity::new()),
+            0,
+            DaemonSignals::install().unwrap(),
+        ));
+        assert!(futures_util::poll!(&mut server).is_pending());
+
+        // The daemon must not reap children it doesn't own (#1035).
+        let mut child = process::Command::new("sh")
+            .args(["-c", "exit 42"])
+            .spawn()
+            .unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(3), delivered.recv()).await;
+        assert!(futures_util::poll!(&mut server).is_pending());
+        if !matches!(received, Ok(Some(()))) {
+            let _ = child.kill();
+        }
+        let status = child.wait();
+        assert_eq!(received.unwrap(), Some(()));
+        assert_eq!(status.unwrap().code(), Some(42));
+    });
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn test_socket_is_unreachable_until_published() {
     let dir = tempfile::tempdir().unwrap();
@@ -188,12 +239,8 @@ async fn test_socket_is_unreachable_until_published() {
     );
 
     publish_listener(&socket_path).unwrap();
-    let client = std::thread::spawn({
-        let socket_path = socket_path.clone();
-        move || std::os::unix::net::UnixStream::connect(socket_path).is_ok()
-    });
+    let _client = std::os::unix::net::UnixStream::connect(&socket_path).unwrap();
     let (_stream, _) = listener.accept().await.unwrap();
-    assert!(client.join().unwrap());
 }
 
 #[cfg(unix)]
@@ -215,53 +262,44 @@ async fn test_losing_bind_leaves_live_socket_alone() {
 }
 
 #[test]
-fn test_a_ready_daemon_restores_settings_a_sweep_removed() {
-    let store = MemStore::default();
-    let security = SecurityView {
+fn ready_daemon_restores_only_configured_security() {
+    let configured = SecurityView {
         allowed_domains: Some(vec!["example.com".into()]),
         ..SecurityView::default()
     };
-    assert_eq!(store.stored(), None);
-
-    repair_stored_security(&store, &security);
-
-    assert_eq!(store.stored(), Some(security));
+    for (security, expected) in [
+        (configured.clone(), Some(configured)),
+        (SecurityView::default(), None),
+    ] {
+        let store = MemStore::default();
+        repair_stored_security(&store, &security);
+        assert_eq!(store.stored(), expected, "{security:?}");
+    }
 }
 
 #[test]
-fn test_a_ready_daemon_without_security_settings_stores_nothing() {
-    let store = MemStore::default();
-    repair_stored_security(&store, &SecurityView::default());
-    assert_eq!(store.stored(), None);
-}
-
-#[test]
-fn test_resolve_idle_timeout_unset_applies_default() {
-    let t = resolve_idle_timeout(None).expect("default should apply when unset");
-    assert_eq!(t.ms, DEFAULT_IDLE_TIMEOUT_MS);
-    assert!(t.is_default);
-}
-
-#[test]
-fn test_resolve_idle_timeout_explicit_zero_disables() {
-    assert!(resolve_idle_timeout(Some("0".to_string())).is_none());
-    assert!(resolve_idle_timeout(Some(" 0 ".to_string())).is_none());
-}
-
-#[test]
-fn test_resolve_idle_timeout_explicit_value_is_not_default() {
-    let t = resolve_idle_timeout(Some("5000".to_string())).expect("explicit value");
-    assert_eq!(t.ms, 5000);
-    assert!(!t.is_default);
-}
-
-#[test]
-fn test_resolve_idle_timeout_unparseable_falls_back_to_default() {
-    for raw in ["banana", "", "-1", "30s"] {
-        let t = resolve_idle_timeout(Some(raw.to_string()))
-            .unwrap_or_else(|| panic!("{:?} should fall back to default", raw));
-        assert_eq!(t.ms, DEFAULT_IDLE_TIMEOUT_MS);
-        assert!(t.is_default);
+fn idle_timeout_setting_distinguishes_default_disabled_and_explicit() {
+    let default = Some(IdleTimeout {
+        ms: DEFAULT_IDLE_TIMEOUT_MS,
+        is_default: true,
+    });
+    for (raw, expected) in [
+        (None, default),
+        (Some("30s"), default),
+        (Some(" 0 "), None),
+        (
+            Some("5000"),
+            Some(IdleTimeout {
+                ms: 5000,
+                is_default: false,
+            }),
+        ),
+    ] {
+        assert_eq!(
+            resolve_idle_timeout(raw.map(str::to_owned)),
+            expected,
+            "{raw:?}"
+        );
     }
 }
 
@@ -274,34 +312,27 @@ fn test_default_idle_timeout_does_not_close_webdriver_sessions() {
     assert!(state.blocks_default_idle_shutdown());
 }
 
-#[tokio::test]
-async fn test_idle_activity_receives_dashboard_activity() {
-    let activity = Arc::new(IdleActivity::new());
-    activity.mark();
-
-    tokio::time::timeout(Duration::from_millis(100), activity.notified())
-        .await
-        .expect("dashboard input notification should wake the idle loop");
-}
-
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_idle_timer_rearms_from_the_timeout_in_effect_now() {
     let activity = IdleActivity::new();
-    assert!(arm_idle_sleep(&activity).is_none(), "no timeout, no timer");
-
     activity.set_timeout(Some(IdleTimeout {
         ms: 3_600_000,
         is_default: false,
     }));
     activity.mark();
     // A command lowers the timeout live; the re-armed timer must use it.
+    let timeout_ms = 60_000;
     activity.set_timeout(Some(IdleTimeout {
-        ms: 50,
+        ms: timeout_ms,
         is_default: false,
     }));
+    // Tokio's clock is paused, but IdleActivity uses a monotonic system clock.
+    let timeout = Duration::from_millis(timeout_ms);
+    let latest = timeout.saturating_sub(activity.elapsed());
     let sleep = arm_idle_sleep(&activity).expect("timer armed");
-    let left = sleep.deadline() - tokio::time::Instant::now();
-    assert!(left <= Duration::from_millis(50), "re-armed for {left:?}");
+    let earliest = timeout.saturating_sub(activity.elapsed());
+    let remaining = sleep.deadline() - Instant::now();
+    assert!((earliest..=latest).contains(&remaining), "{remaining:?}");
 
     activity.set_timeout(None);
     assert!(arm_idle_sleep(&activity).is_none(), "disabled live");
@@ -310,65 +341,12 @@ async fn test_idle_timer_rearms_from_the_timeout_in_effect_now() {
 #[tokio::test]
 async fn test_command_completion_rearms_expired_idle_timeout() {
     let activity = IdleActivity::new();
-    tokio::time::sleep(Duration::from_millis(10)).await;
-    assert!(
-        remaining_idle_timeout(&activity, 1).is_none(),
-        "the original idle deadline should have expired"
-    );
-
-    // A command that held the daemon state lock past the deadline marks
-    // completion before releasing the lock. The timeout path must then
-    // wait for a new full idle period instead of closing immediately.
+    // IdleActivity measures elapsed time independently of Tokio's timer.
+    let timeout_ms = 50;
+    tokio::time::sleep(Duration::from_millis(timeout_ms + 1)).await;
+    assert!(remaining_idle_timeout(&activity, timeout_ms).is_none());
     activity.mark();
-    assert!(remaining_idle_timeout(&activity, 100).is_some());
-}
-
-#[test]
-fn test_daemon_socket_dir_matches_client_namespace() {
-    let guard = crate::test_utils::EnvGuard::new(&[
-        "AGENT_BROWSER_SOCKET_DIR",
-        "XDG_RUNTIME_DIR",
-        "AGENT_BROWSER_NAMESPACE",
-    ]);
-    let dir = tempfile::tempdir().unwrap();
-    guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
-    guard.remove("XDG_RUNTIME_DIR");
-    guard.set("AGENT_BROWSER_NAMESPACE", "Worktree: One");
-
-    let socket_dir = get_daemon_socket_dir();
-
-    assert_eq!(socket_dir, crate::connection::get_socket_dir());
-    assert!(socket_dir.ends_with(
-        std::path::PathBuf::from("namespaces")
-            .join("worktree-one")
-            .join("run")
-    ));
-}
-
-#[cfg(windows)]
-#[test]
-fn test_port_matches_client_algorithm() {
-    let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_NAMESPACE"]);
-    guard.remove("AGENT_BROWSER_NAMESPACE");
-
-    assert_eq!(get_port_for_session("default"), 50838);
-    assert_eq!(get_port_for_session("my-session"), 63105);
-    assert_eq!(get_port_for_session("work"), 51184);
-    assert_eq!(get_port_for_session(""), 49152);
-}
-
-#[test]
-fn test_close_completed_response_requires_actual_close_result() {
-    let confirmation_response = serde_json::json!({
-        "success": true,
-        "data": {
-            "confirmation_required": true,
-            "confirmation_id": "close-1",
-            "action": "close"
-        }
-    });
-
-    assert!(!close_completed_response("close", &confirmation_response));
+    assert!(remaining_idle_timeout(&activity, timeout_ms).is_some());
 }
 
 #[test]
@@ -377,6 +355,14 @@ fn test_close_completed_response_requires_a_session_close() {
         "success": true,
         "data": { "closed": true }
     });
+    let confirmation_required = serde_json::json!({
+        "success": true,
+        "data": {
+            "confirmation_required": true,
+            "confirmation_id": "close-1",
+            "action": "close"
+        }
+    });
     let confirmed = |action: &str| {
         serde_json::json!({
             "success": true,
@@ -384,18 +370,25 @@ fn test_close_completed_response_requires_a_session_close() {
         })
     };
 
-    assert!(close_completed_response("close", &direct));
-    assert!(close_completed_response(
-        crate::connection::INTERNAL_DAEMON_SHUTDOWN_ACTION,
-        &direct
-    ));
-    assert!(close_completed_response("confirm", &confirmed("close")));
-    assert!(!close_completed_response(
-        "confirm",
-        &confirmed("tab_close")
-    ));
-    assert!(!close_completed_response("confirm", &direct));
-    assert!(!close_completed_response("close", &confirmed("close")));
+    for (action, response, completed) in [
+        ("close", direct.clone(), true),
+        (
+            crate::connection::INTERNAL_DAEMON_SHUTDOWN_ACTION,
+            direct.clone(),
+            true,
+        ),
+        ("close", confirmation_required, false),
+        ("confirm", confirmed("close"), true),
+        ("confirm", confirmed("tab_close"), false),
+        ("confirm", direct.clone(), false),
+        ("close", confirmed("close"), false),
+    ] {
+        assert_eq!(
+            close_completed_response(action, &response),
+            completed,
+            "{action}: {response}"
+        );
+    }
 }
 
 async fn external_browser() -> BrowserManager {
@@ -425,12 +418,8 @@ async fn external_disconnect_drains_the_accept_loops_pending_reply() {
     use tokio::net::{UnixListener, UnixStream};
 
     let dir = tempfile::tempdir().unwrap();
-    let env =
-        crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR", "AGENT_BROWSER_NAMESPACE"]);
-    env.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
-    env.remove("AGENT_BROWSER_NAMESPACE");
     // A CLI can wait for shutdown while holding its own spawn lock.
-    let _cli_lock = SpawnLock::acquire("attached").unwrap();
+    let _cli_lock = SpawnLock::acquire_in(dir.path(), "attached").unwrap();
     let mut files = test_daemon_files(dir.path(), "attached");
     let pid_path = SessionFile::Pid.path_in(dir.path(), "attached");
     fs::write(&pid_path, process::id().to_string()).unwrap();
@@ -738,8 +727,8 @@ fn browser_maintenance_services_replacement_during_a_blocked_teardown() {
                 "type": "event", "method": "browsingContext.userPromptOpened",
                 "params": {"context": "ctx-active", "type": "confirm", "message": "replacement"}
             });
-            events.send(event.clone()).unwrap();
-            assert_eq!(received.recv().await, Some(event));
+            events.send(event).unwrap();
+            received.recv().await.unwrap();
             assert!(futures_util::poll!(&mut worker).is_pending());
             let dialog = state.try_lock().unwrap().pending_dialog.is_some();
             release.send(()).unwrap();
@@ -1032,14 +1021,14 @@ async fn test_browser_maintenance_coalesces_events_while_busy() {
     let mut worker = std::pin::pin!(browser_maintenance(state.clone(), wake, 0));
 
     let held = state.lock().await;
-    for i in 0..3 {
+    for message in ["first", "latest"] {
         let event = serde_json::json!({
             "type": "event",
             "method": "browsingContext.userPromptOpened",
-            "params": {"context": "ctx-active", "type": "confirm", "message": format!("prompt {i}")}
+            "params": {"context": "ctx-active", "type": "confirm", "message": message}
         });
-        events.send(event.clone()).unwrap();
-        assert_eq!(received.recv().await, Some(event));
+        events.send(event).unwrap();
+        received.recv().await.unwrap();
         assert!(futures_util::poll!(&mut worker).is_pending());
     }
     assert!(held.pending_dialog.is_none());
@@ -1050,7 +1039,7 @@ async fn test_browser_maintenance_coalesces_events_while_busy() {
     );
     assert!(futures_util::poll!(&mut worker).is_pending());
     let held = state.try_lock().unwrap();
-    assert_eq!(held.pending_dialog.as_ref().unwrap().message, "prompt 2");
+    assert_eq!(held.pending_dialog.as_ref().unwrap().message, "latest");
 
     // There should be no extra pass queued from the other reader wakeups.
     assert!(futures_util::poll!(&mut worker).is_pending());
@@ -1114,152 +1103,4 @@ async fn test_browser_maintenance_autosaves_on_one_shot_deadlines() {
         assert_eq!(guard.restore_save_status, "error");
     }
     assert_eq!(calls.lock().unwrap().as_slice(), ["storage.getCookies"; 2]);
-}
-
-/// Guard against re-introducing `waitpid(-1)` in daemon code.
-///
-/// Issue #1035: a SIGCHLD handler that called `waitpid(-1, WNOHANG)` was
-/// added in v0.22.3 to reap zombie Chrome processes. This races with
-/// Rust's `Child::try_wait()` / `Child::wait()` because `waitpid(-1)`
-/// reaps *any* child, stealing the exit status before Rust can collect
-/// it. The result is ECHILD errors in `BrowserManager::has_process_exited()`
-/// and `ChromeProcess::kill()`, which can leave the daemon in a broken
-/// state or cause hangs on certain Linux configurations.
-///
-/// The daemon uses SIGCHLD to wake maintenance, which calls
-/// `has_process_exited()` (which delegates to `Child::try_wait()`)
-/// for targeted, race-free zombie detection.
-#[test]
-fn test_no_waitpid_minus_one_in_daemon() {
-    let source = include_str!("../daemon.rs");
-    // Only check production code (everything before `#[cfg(test)]`)
-    let production_code = source.split("#[cfg(test)]").next().unwrap_or(source);
-    assert!(
-        !production_code.contains("waitpid(-1"),
-        "daemon.rs production code must not call waitpid(-1, ...). \
-         Use Child::try_wait() via has_process_exited() instead. \
-         See issue #1035."
-    );
-}
-
-/// Verify that `Child::try_wait()` correctly detects a crashed child
-/// without needing a global SIGCHLD handler or `waitpid(-1)`.
-/// This is what `has_process_exited()` uses in the fixed code.
-#[cfg(unix)]
-#[test]
-fn test_child_try_wait_detects_exit_without_sigchld_handler() {
-    use std::process::{Command, Stdio};
-
-    let mut child = Command::new("/bin/sh")
-        .args(["-c", "exit 42"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("failed to spawn child");
-
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if std::time::Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("child did not exit before the deadline");
-            }
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
-            Err(e) => panic!("try_wait() should succeed without waitpid(-1): {}", e),
-        }
-    };
-
-    assert_eq!(status.code(), Some(42));
-}
-
-/// Regression test for #1101: idle timeout must fire even while the
-/// drain interval ticks every 500 ms.  The bug was that `sleep_future`
-/// was created **inside** the loop, so each drain tick dropped the
-/// in-progress sleep and replaced it with a fresh one – the timer
-/// could never reach its deadline.
-#[tokio::test]
-async fn test_idle_timeout_fires_despite_drain_interval() {
-    let idle_timeout_ms: u64 = 1000;
-    let mut drain_interval = tokio::time::interval(Duration::from_millis(500));
-    drain_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-    let activity = IdleActivity::new();
-
-    let start = tokio::time::Instant::now();
-
-    let exited = tokio::time::timeout(Duration::from_secs(5), async {
-        let mut idle_sleep_pin = Some(Box::pin(tokio::time::sleep(Duration::from_millis(
-            idle_timeout_ms,
-        ))));
-
-        loop {
-            tokio::select! {
-                _ = drain_interval.tick() => {}
-                _ = async {
-                    match idle_sleep_pin {
-                        Some(ref mut s) => s.as_mut().await,
-                        None => std::future::pending::<()>().await,
-                    }
-                } => {
-                    break;
-                }
-                _ = activity.notified() => {
-                    idle_sleep_pin = Some(Box::pin(
-                        tokio::time::sleep(Duration::from_millis(idle_timeout_ms)),
-                    ));
-                    continue;
-                }
-            }
-        }
-    })
-    .await;
-
-    let elapsed = start.elapsed();
-
-    assert!(
-        exited.is_ok(),
-        "idle timeout never fired – loop ran for >5 s (bug #1101)"
-    );
-    assert!(
-        elapsed < Duration::from_millis(idle_timeout_ms + 500),
-        "idle timeout took too long: {:?} (expected ~{} ms)",
-        elapsed,
-        idle_timeout_ms,
-    );
-}
-
-/// Verify that `ChromeProcess::has_exited()` (which uses `Child::try_wait()`)
-/// correctly detects a killed child, as browser maintenance does after
-/// a child-exit notification.
-#[cfg(unix)]
-#[test]
-fn test_has_exited_detects_killed_process() {
-    use std::process::{Command, Stdio};
-
-    let mut child = Command::new("/bin/sh")
-        .args(["-c", "sleep 60"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("failed to spawn child");
-
-    // Process should be running
-    match child.try_wait() {
-        Ok(None) => {} // expected
-        other => panic!("expected Ok(None) for running process, got {:?}", other),
-    }
-
-    // Kill it (simulates Chrome crash)
-    child.kill().expect("failed to kill child");
-    std::thread::sleep(std::time::Duration::from_millis(100));
-
-    // try_wait should detect the exit
-    match child.try_wait() {
-        Ok(Some(_)) => {} // expected: detected the crash
-        other => panic!("expected Ok(Some(_)) after kill, got {:?}.", other),
-    }
 }

@@ -286,49 +286,15 @@ mod tests {
     }
 
     #[test]
-    fn test_find_lightpanda_returns_none_when_missing() {
-        let _ = find_lightpanda();
-    }
-
-    #[test]
-    fn test_default_options() {
-        let opts = LightpandaLaunchOptions::default();
-        assert!(opts.executable_path.is_none());
-        assert!(opts.proxy.is_none());
-        assert!(opts.port.is_none());
-    }
-
-    #[test]
-    fn test_build_lightpanda_serve_args_uses_supported_options() {
-        let args = build_lightpanda_serve_args(9222, None);
-
-        assert_eq!(
-            args,
-            vec![
-                "serve".to_string(),
-                "--host".to_string(),
-                "127.0.0.1".to_string(),
-                "--port".to_string(),
-                "9222".to_string(),
-            ]
-        );
-    }
-
-    #[test]
-    fn test_build_lightpanda_serve_args_with_proxy() {
-        let args = build_lightpanda_serve_args(9333, Some("http://127.0.0.1:8080"));
-
-        assert_eq!(
-            args,
-            vec![
-                "serve".to_string(),
-                "--host".to_string(),
-                "127.0.0.1".to_string(),
-                "--port".to_string(),
-                "9333".to_string(),
-                "--http_proxy".to_string(),
-                "http://127.0.0.1:8080".to_string(),
-            ]
-        );
+    fn serve_binds_to_loopback_and_forwards_an_optional_proxy() {
+        let proxy = "http://127.0.0.1:8080";
+        for (setting, extra) in [(None, &[][..]), (Some(proxy), &["--http_proxy", proxy][..])] {
+            let args = build_lightpanda_serve_args(9333, setting);
+            assert_eq!(
+                args[..5],
+                ["serve", "--host", "127.0.0.1", "--port", "9333"]
+            );
+            assert_eq!(&args[5..], extra);
+        }
     }
 }

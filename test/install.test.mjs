@@ -5,8 +5,9 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import { findNativeBinary, nativeTarget } from '../scripts/native.js';
+import { fileURLToPath } from 'node:url';
+import { linkNative } from '../scripts/link-native.js';
+import { emptyNativeBinaries, findNativeBinary, nativeTarget } from '../scripts/native.js';
 
 const repositoryRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const scriptsDir = join(repositoryRoot, 'scripts');
@@ -19,7 +20,6 @@ async function tempDir(t, prefix) {
 }
 
 test('bin entry link survives the install directory being renamed', async (t) => {
-  const { linkNative } = await import(pathToFileURL(join(scriptsDir, 'link-native.js')).href);
   const root = await realpath(await tempDir(t, 'agent-browser-link-'));
   const staging = join(root, 'tmp', '.tmpABC123');
   const packageRoot = join(staging, 'lib', 'node_modules', 'agent-browser');
@@ -57,17 +57,15 @@ test('an empty platform package binary is skipped and named by the launcher', { 
   const emptyBinary = join(platformDir, 'bin', target.file);
   await writeFile(emptyBinary, '');
 
-  const { findNativeBinary, emptyNativeBinaries } = await import(pathToFileURL(join(packageRoot, 'scripts', 'native.js')).href);
   assert.equal(findNativeBinary(packageRoot, target), null);
   assert.deepEqual(emptyNativeBinaries(packageRoot, target), [await realpath(emptyBinary)]);
 
   const result = spawnSync(process.execPath, [join(packageRoot, 'bin', 'agent-browser.js')], {
     encoding: 'utf8',
-    env: { ...process.env },
   });
   assert.equal(result.status, 1);
   assert.match(result.stderr, /0 bytes/);
-  assert.match(result.stderr, new RegExp(target.file.replace('.', '\\.')));
+  assert.ok(result.stderr.includes(target.file));
 });
 
 test('findNativeBinary skips an empty local binary and uses the platform package', async (t) => {
@@ -88,16 +86,15 @@ test('findNativeBinary skips an empty local binary and uses the platform package
 
 // A regression must fail red, not hang CI.
 const POSTINSTALL_TIMEOUT_MS = 30_000;
-test.postinstall = (name, fn) => test(name, { timeout: POSTINSTALL_TIMEOUT_MS }, fn);
+const postinstallTest = (name, fn) => test(name, { timeout: POSTINSTALL_TIMEOUT_MS }, fn);
 
 // Runs postinstall in a temp package with the GitHub download pointed at a
 // local server. `respond` handles every request the installer makes.
 async function runPostinstall(t, respond, { failChmod = false } = {}) {
   const packageRoot = await tempDir(t, 'agent-browser-postinstall-');
-  let origin;
-  const server = createServer((req, res) => respond(req, res));
+  const server = createServer(respond);
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  origin = `http://127.0.0.1:${server.address().port}`;
+  const origin = `http://127.0.0.1:${server.address().port}`;
   t.after(async () => {
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
@@ -154,16 +151,53 @@ await import('./scripts/postinstall.js');
   });
   assert.equal(status, 0, stdout);
   const binDir = join(packageRoot, 'bin');
-  return { stdout, binDir, files: await readdir(binDir), binary: join(binDir, 'agent-browser-darwin-arm64') };
+  return { stdout, files: await readdir(binDir), binary: join(binDir, 'agent-browser-darwin-arm64') };
 }
 
-test.postinstall('a 404 download leaves no file in bin/', async (t) => {
-  const result = await runPostinstall(t, (_req, res) => res.writeHead(404).end('missing'));
-  assert.match(result.stdout, /Could not download native binary/);
-  assert.deepEqual(result.files, []);
+async function assertInstalled(result) {
+  assert.deepEqual(result.files, ['agent-browser-darwin-arm64']);
+  assert.deepEqual(await readFile(result.binary), payload);
+  assert.equal((await stat(result.binary)).mode & 0o111, 0o111);
+}
+
+const failedDownloadCases = [
+  {
+    name: '404 response',
+    respond: (_req, res) => res.writeHead(404).end('missing'),
+  },
+  {
+    name: 'empty 200 response',
+    respond: (_req, res) => res.writeHead(200).end(),
+  },
+  {
+    name: 'truncated response',
+    respond: (_req, res) => {
+      res.writeHead(200, { 'Content-Length': 1000 });
+      res.write('partial');
+      setImmediate(() => res.destroy());
+    },
+  },
+  {
+    name: 'non-https redirect',
+    respond: (_req, res) => res.writeHead(302, { Location: 'http://127.0.0.1:1/final' }).end(),
+  },
+  {
+    name: 'invalid redirect Location',
+    respond: (_req, res) => res.writeHead(302, { Location: 'http://' }).end(),
+  },
+];
+
+test('failed downloads report an error and leave no file in bin/', async (t) => {
+  for (const { name, respond } of failedDownloadCases) {
+    await t.test(name, { timeout: POSTINSTALL_TIMEOUT_MS }, async (st) => {
+      const result = await runPostinstall(st, respond);
+      assert.match(result.stdout, /Could not download native binary/);
+      assert.deepEqual(result.files, []);
+    });
+  }
 });
 
-test.postinstall('a chmod failure is reported separately and keeps the downloaded binary', async (t) => {
+postinstallTest('a chmod failure is reported separately and keeps the downloaded binary', async (t) => {
   const result = await runPostinstall(t, (_req, res) => res.writeHead(200).end(payload), { failChmod: true });
   assert.match(result.stdout, /Could not make the downloaded native binary executable: permission denied/);
   assert.doesNotMatch(result.stdout, /Could not download native binary/);
@@ -171,56 +205,30 @@ test.postinstall('a chmod failure is reported separately and keeps the downloade
   assert.deepEqual(await readFile(result.binary), payload);
 });
 
-test.postinstall('an empty 200 download leaves no file in bin/', async (t) => {
-  const result = await runPostinstall(t, (_req, res) => res.writeHead(200).end());
-  assert.deepEqual(result.files, []);
-});
-
-test.postinstall('a truncated download leaves no file in bin/', async (t) => {
-  const result = await runPostinstall(t, (_req, res) => {
-    res.writeHead(200, { 'Content-Length': 1000 });
-    res.write('partial');
-    setImmediate(() => res.destroy());
+postinstallTest('download follows 301, 302, 307, and 308 relative and absolute redirects', async (t) => {
+  const hops = [
+    { status: 301, location: '/step-302', expectedPath: null },
+    { status: 302, location: 'https://github.com/step-307', expectedPath: '/step-302' },
+    { status: 307, location: '/step-308', expectedPath: '/step-307' },
+    { status: 308, location: 'https://github.com/final', expectedPath: '/step-308' },
+  ];
+  let hopIndex = 0;
+  const result = await runPostinstall(t, (req, res) => {
+    if (req.url === '/final') {
+      return res.writeHead(200).end(payload);
+    }
+    const hop = hops[hopIndex++];
+    assert.ok(hop, `unexpected request ${req.url}`);
+    if (hop.expectedPath) {
+      assert.equal(req.url, hop.expectedPath);
+    }
+    res.writeHead(hop.status, { Location: hop.location }).end();
   });
-  assert.deepEqual(result.files, []);
+  assert.equal(hopIndex, hops.length);
+  await assertInstalled(result);
 });
 
-const serveFinal = (redirect) => (req, res) => {
-  if (req.url === '/final') {
-    res.writeHead(200).end(payload);
-  } else {
-    redirect(req, res);
-  }
-};
-
-async function assertInstalled(result) {
-  assert.deepEqual(result.files.filter((name) => !name.startsWith('.')), ['agent-browser-darwin-arm64']);
-  assert.deepEqual(await readFile(result.binary), payload);
-  assert.equal((await stat(result.binary)).mode & 0o111, 0o111);
-}
-
-for (const status of [301, 302, 307, 308]) {
-  for (const location of ['/final', 'https://github.com/final']) {
-    test.postinstall(`download follows a ${status} redirect to ${location}`, async (t) => {
-      const result = await runPostinstall(t, serveFinal((_req, res) => res.writeHead(status, { Location: location }).end()));
-      await assertInstalled(result);
-    });
-  }
-}
-
-test.postinstall('a redirect to a non-https URL fails cleanly and leaves no file', async (t) => {
-  const result = await runPostinstall(t, (_req, res) => res.writeHead(302, { Location: 'http://127.0.0.1:1/final' }).end());
-  assert.match(result.stdout, /Could not download native binary/);
-  assert.deepEqual(result.files, []);
-});
-
-test.postinstall('an invalid redirect Location fails cleanly and leaves no file', async (t) => {
-  const result = await runPostinstall(t, (_req, res) => res.writeHead(302, { Location: 'http://' }).end());
-  assert.match(result.stdout, /Could not download native binary/);
-  assert.deepEqual(result.files, []);
-});
-
-test.postinstall('20 redirects are followed and a 21st fails', async (t) => {
+postinstallTest('20 redirects are followed and a 21st fails', async (t) => {
   let hops = 0;
   const ok = await runPostinstall(t, (req, res) => {
     if (req.url === '/final') return res.writeHead(200).end(payload);

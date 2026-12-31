@@ -219,11 +219,16 @@ jobs:
           shared-key: ci-test-linux
           cache-on-failure: true
 
-      - name: Run Rust tests
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
+        with:
+          tool: cargo-nextest@0.9.155
+
+      - name: Run Rust tests in isolated processes
         env:
           CARGO_BUILD_WARNINGS: deny
           RUST_MIN_STACK: 8388608
-        run: cargo test --profile ci-test --manifest-path cli/Cargo.toml --locked
+        run: cargo nextest run --cargo-profile ci-test --manifest-path cli/Cargo.toml --locked --no-fail-fast
 
   dashboard:
     name: Dashboard
@@ -335,16 +340,25 @@ jobs:
           key: ${{ matrix.target }}-ci-test
           cache-on-failure: true
 
-      - name: Run Rust tests
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
+        with:
+          tool: cargo-nextest@0.9.155
+
+      - name: Run Rust tests in isolated processes
         env:
           CARGO_BUILD_WARNINGS: deny
           RUST_MIN_STACK: 8388608
-        run: cargo test --profile ci-test --manifest-path cli/Cargo.toml --locked --target ${{ matrix.target }}
+        run: cargo nextest run --cargo-profile ci-test --manifest-path cli/Cargo.toml --locked --target ${{ matrix.target }} --no-fail-fast
 
   native-e2e:
-    name: Native E2E Tests
+    name: Native E2E Tests (${{ matrix.engine }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [chromium, firefox]
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -367,6 +381,7 @@ jobs:
           cache-on-failure: true
 
       - name: Install Chrome
+        if: matrix.engine == 'chromium'
         env:
           CARGO_BUILD_WARNINGS: deny
         run: |
@@ -375,7 +390,18 @@ jobs:
       - name: Install ffmpeg
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
 
+      - name: Install Lightpanda
+        if: matrix.engine == 'chromium'
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --show-error --location --retry 3 -o lightpanda \
+            https://github.com/lightpanda-io/browser/releases/download/1.0.11/lightpanda-x86_64-linux
+          echo '8734662871929c56651670a4ce382d5a08e8aa701db5cff333fff8296a1ec120  lightpanda' | sha256sum --check
+          chmod +x lightpanda
+          echo "LIGHTPANDA_BIN=$RUNNER_TEMP/lightpanda" >> "$GITHUB_ENV"
+
       - name: Install Obscura
+        if: matrix.engine == 'chromium'
         run: |
           set -euo pipefail
           tmp=$(mktemp -d "$RUNNER_TEMP/obscura-dl.XXXXXXXX")
@@ -396,6 +422,7 @@ jobs:
           echo "OBSCURA_BIN=$RUNNER_TEMP/obscura/obscura" >> "$GITHUB_ENV"
 
       - name: Install Firefox
+        if: matrix.engine == 'firefox'
         run: |
           set -euo pipefail
           tmp=$(mktemp -d "$RUNNER_TEMP/firefox-dl.XXXXXXXX")
@@ -415,19 +442,21 @@ jobs:
           tar -xJf "$tmp/firefox-162.0.2.tar.xz" -C "$RUNNER_TEMP/firefox"
           echo "FIREFOX_BIN=$RUNNER_TEMP/firefox/firefox/firefox" >> "$GITHUB_ENV"
 
-      - name: Run e2e tests
+      - name: Run Chromium, Lightpanda, Obscura, and recording tests
+        if: matrix.engine == 'chromium'
         env:
           CARGO_BUILD_WARNINGS: deny
           RUST_MIN_STACK: 8388608
           AGENT_BROWSER_TEST_CDP_TIMEOUT_MS: 2000
           AGENT_BROWSER_TEST_PROBE_TIMEOUT_MS: 500
-        run: cargo nextest run --cargo-profile ci-test --manifest-path cli/Cargo.toml --locked --run-ignored only --test-threads 4 --no-fail-fast -E 'test(e2e) - test(e2e_firefox)'
+        run: cargo nextest run --cargo-profile ci-test --manifest-path cli/Cargo.toml --locked --run-ignored only --test-threads 4 --no-fail-fast -E '(test(e2e) - test(e2e_firefox)) | test(ensure_browser_marks_the_browser_this_run_launched) | test(recording_sparse_frames_preserve_timestamps)'
 
       - name: Run Firefox e2e tests
+        if: matrix.engine == 'firefox'
         env:
           CARGO_BUILD_WARNINGS: deny
           RUST_MIN_STACK: 8388608
-        run: cargo nextest run --cargo-profile ci-test --manifest-path cli/Cargo.toml --locked --run-ignored only --test-threads 1 --no-fail-fast e2e_firefox
+        run: cargo nextest run --cargo-profile ci-test --manifest-path cli/Cargo.toml --locked --run-ignored only --test-threads 1 --no-fail-fast -E 'test(e2e_firefox) | test(real_firefox_smoke)'
 
   global-install:
     name: Global Install (${{ matrix.os }})
