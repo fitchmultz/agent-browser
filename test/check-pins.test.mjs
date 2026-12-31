@@ -15,11 +15,14 @@ nodeTest("rejects compiler suppressions without flagging non-directives", () => 
   const cwd = new URL("../", import.meta.url);
   const oxlint = fileURLToPath(new URL("./bin/oxlint", import.meta.resolve("oxlint/package.json")));
 
-  /** @param {...string} sources */
+  /** @param {...(string | { name: string, source: string })} sources */
   function lint(...sources) {
     const fixtures = sources.map((source, index) => {
-      const fixture = join(dir.path, `fixture-${index}.mjs`);
-      writeFileSync(fixture, source);
+      const fixture = join(
+        dir.path,
+        typeof source === "string" ? `fixture-${index}.mjs` : source.name,
+      );
+      writeFileSync(fixture, typeof source === "string" ? source : source.source);
       return fixture;
     });
     const result = spawnSync(
@@ -36,12 +39,18 @@ nodeTest("rejects compiler suppressions without flagging non-directives", () => 
   const valid = lint(
     'export const fixture = "// @ts-nocheck";',
     "// @ts-nocheckTS2345\nexport const fixture = 1;",
+    "// @TS-NOCHECKK\nexport const fixture = 1;",
+    {
+      name: "allowed.test-d.ts",
+      source: '// @ts-expect-error: strings are not numbers\nexport const x: number = "one";',
+    },
     "/* explanation\n * @ts-expect-error\n */\nexport const fixture = 1;",
   );
   assert.equal(valid.status, 0, valid.output);
 
   const invalid = lint(
     '/// \t@TS-NOCHECK\nexport const fixture = Math.abs("1");',
+    '// @TS-NOCHECKK\nexport const fixture = Math.abs("1");',
     '// @ts-expect-errorTS2345\nexport const fixture = Math.abs("1");',
     '// @ts-ignoreTS2345\nexport const fixture = Math.abs("1");',
     '/* explanation\n * @ts-expect-error */\nexport const fixture = Math.abs("1");',
@@ -49,8 +58,26 @@ nodeTest("rejects compiler suppressions without flagging non-directives", () => 
   assert.equal(invalid.status, 1, invalid.output);
   assert.equal(
     invalid.output.match(/compiler-comments\(ban-ts-comment\).*prohibited/gu)?.length,
-    4,
+    5,
     invalid.output,
+  );
+
+  const hidden = lint(
+    ...[
+      "// @TS-NOCHECKK",
+      "/* text\r * @ts-ignore */",
+      "/* text\u2028 * @ts-ignore */",
+      "/* text\u2029 * @ts-ignore */",
+    ].map((comment, index) => ({
+      name: `hidden-${index}.ts`,
+      source: `${comment}\nexport const x: string = 1;`,
+    })),
+  );
+  assert.equal(hidden.status, 1, hidden.output);
+  assert.equal(
+    hidden.output.match(/compiler-comments\(ban-ts-comment\)/gu)?.length,
+    4,
+    hidden.output,
   );
 
   const unusedEnable = lint("/* oxlint-enable compiler-comments/ban-ts-comment */");

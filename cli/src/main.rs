@@ -1825,7 +1825,8 @@ fn run_close_all(flags: &Flags) {
     // govern them. They are closed like the others: a daemon starts with those
     // settings, so a policy denying `close` still applies.
     let orphans = session_settings::orphan_sessions(&get_socket_dir(), |session| {
-        sessions.iter().any(|(name, _)| name == session) || connection::daemon_ready(session)
+        sessions.iter().any(|(name, _)| name == session)
+            || !connection::session_endpoint_stale(session)
     });
     sessions.extend(orphans.into_iter().map(|name| (name, None)));
 
@@ -1862,12 +1863,17 @@ fn run_close_all(flags: &Flags) {
     let mut failed: Vec<(String, String)> = Vec::new();
 
     for (session, pid) in &sessions {
-        if pid.is_none() {
-            if let Err(e) = ensure_daemon_for(session, &DaemonOptions::bare(), true) {
-                failed.push((session.clone(), e));
-                continue;
+        let started = if pid.is_none() {
+            match ensure_daemon_for(session, &DaemonOptions::bare(), true) {
+                Ok(result) => !result.already_running,
+                Err(e) => {
+                    failed.push((session.clone(), e));
+                    continue;
+                }
             }
-        }
+        } else {
+            false
+        };
         let cmd = json!({ "id": gen_id(), "action": "close" });
         // A close whose response was lost leaves the daemon in an unknown
         // state; force-kill it like an unreachable one.
@@ -1899,7 +1905,7 @@ fn run_close_all(flags: &Flags) {
                     (None, true) => "close is waiting for confirmation".to_string(),
                     (None, false) => "Unknown error".to_string(),
                 };
-                if pid.is_none() {
+                if started {
                     // The daemon was started only to close this session; stop
                     // it so the session is left as it was found, with its
                     // stored settings. A parked confirmation goes with it.
@@ -1915,8 +1921,9 @@ fn run_close_all(flags: &Flags) {
             }
             Err(error) => {
                 let Some(pid) = *pid else {
-                    // A daemon started only to close this session did not answer.
-                    connection::stop_daemon(session);
+                    if started {
+                        connection::stop_daemon(session);
+                    }
                     failed.push((session.clone(), error));
                     continue;
                 };

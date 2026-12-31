@@ -612,6 +612,9 @@ async fn wait_until_ready<F: std::future::Future>(future: Option<F>) -> F::Outpu
 /// With the command lock held, reclaim any batch maintenance is finishing
 /// before it can be aborted. No retry owner remains after daemon shutdown.
 async fn shutdown_backends(state: &mut DaemonState) {
+    if let Some(server) = state.stream_server.take() {
+        server.shutdown().await;
+    }
     close_backends(state).await;
     state.pending_teardown.join_workers().await;
     let pending = state.pending_teardown.take();

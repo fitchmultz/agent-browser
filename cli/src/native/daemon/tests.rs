@@ -439,6 +439,16 @@ async fn external_disconnect_drains_the_accept_loops_pending_reply() {
     let path = dir.path().join("attached.sock");
     let listener = UnixListener::bind(&path).unwrap();
     let mut state = maintenance_state();
+    let (stream, _) = StreamServer::start_without_client(
+        0,
+        "attached".to_string(),
+        false,
+        Arc::new(IdleActivity::new()),
+    )
+    .await
+    .unwrap();
+    let port = stream.port();
+    state.stream_server = Some(Arc::new(stream));
     let browser = external_browser().await;
     let transport = browser.client.clone();
     state.browser = Some(browser);
@@ -495,6 +505,7 @@ async fn external_disconnect_drains_the_accept_loops_pending_reply() {
     })
     .await
     .expect("attached server did not retire on disconnect");
+    std::net::TcpListener::bind(("127.0.0.1", port)).expect("retiring stream kept its port");
     assert!(
         crate::connection::try_lock_session(dir.path(), &publication_lock_name("attached"))
             .is_some()

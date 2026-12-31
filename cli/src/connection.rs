@@ -1262,13 +1262,15 @@ where
     F: FnOnce(),
 {
     let _lock = SpawnLock::acquire(session)?;
+    let dir = get_socket_dir();
+    let _publication = SpawnLock::acquire_in(&dir, &publication_lock_name(session))?;
     if daemon_ready(session) {
         return Ok(false);
     }
-    // Falling through to ensure_daemon would replace an unreachable daemon
-    // and remove its files even if the process is still running.
-    let dir = get_socket_dir();
-    if crate::admission::recorded_daemon_is_running(&dir, session) {
+    // Starting a replacement would discard an unreachable daemon's files.
+    if !session_endpoint_stale(session)
+        || crate::admission::recorded_daemon_is_running(&dir, session)
+    {
         return Err(format!(
             "The daemon for session '{session}' is running but its socket is unreachable"
         ));
@@ -3188,19 +3190,15 @@ mod tests {
 
     #[test]
     fn test_cleanup_stale_files_removes_version() {
-        let dir = std::env::temp_dir().join("ab-test-cleanup-version");
-        let _ = fs::create_dir_all(&dir);
+        let dir = tempfile::tempdir().unwrap();
         let _guard = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR", "XDG_RUNTIME_DIR"]);
-        _guard.set("AGENT_BROWSER_SOCKET_DIR", dir.to_str().unwrap());
+        _guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
 
-        let version_path = dir.join("test-session.version");
-        let _ = fs::write(&version_path, "0.1.0");
-        assert!(version_path.exists());
+        let version_path = dir.path().join("test-session.version");
+        fs::write(&version_path, "0.1.0").unwrap();
 
         cleanup_stale_files("test-session");
         assert!(!version_path.exists());
-
-        let _ = fs::remove_dir(&dir);
     }
     #[test]
     fn test_recorded_default_timeout_is_what_later_commands_inherit() {
@@ -3371,8 +3369,11 @@ mod tests {
         // A live daemon answers the close itself.
         #[cfg(unix)]
         {
-            let _listener =
-                std::os::unix::net::UnixListener::bind(get_socket_path("idle")).unwrap();
+            let path = get_socket_path("idle");
+            let pending = crate::native::daemon::pending_socket_path(&path);
+            let _listener = std::os::unix::net::UnixListener::bind(&pending).unwrap();
+            assert!(close_without_daemon("idle", cleanup).is_err());
+            fs::rename(pending, path).unwrap();
             assert_eq!(close_without_daemon("idle", cleanup), Ok(false));
         }
         assert_eq!(

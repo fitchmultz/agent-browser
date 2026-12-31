@@ -19,7 +19,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::color;
-use crate::connection::{is_agent_browser_process, is_pid_alive, open_lock_file, try_lock_session};
+use crate::connection::{
+    is_agent_browser_process, is_pid_alive, open_lock_file, publication_lock_name, try_lock_session,
+};
 use crate::session_files::{remove_daemon_files, SessionFile};
 use crate::validation::{is_valid_session_name, sanitize_session_component};
 
@@ -192,6 +194,11 @@ fn has_pid_or_socket_record(dir: &Path, name: &str) -> bool {
 /// reused, and those files are all that ties the session to its daemon.
 fn reclaim_dead(dir: &Path, name: &str, probe: &dyn Fn(&Path, &str) -> bool) {
     let Some(_lock) = try_lock_session(dir, name) else {
+        return;
+    };
+    // A daemon can still be publishing if its launching CLI exited. Never
+    // wait here: the publisher may itself be waiting for admission.
+    let Some(_publication) = try_lock_session(dir, &publication_lock_name(name)) else {
         return;
     };
     // Holding the lock means no CLI is replacing this session, so a marker
@@ -584,18 +591,18 @@ mod tests {
     }
 
     #[test]
-    fn scan_skips_reclaim_when_session_lock_is_held() {
+    fn scan_skips_reclaim_during_launch_and_publication() {
         let dir = tempfile::tempdir().unwrap();
         for extension in ["pid", "sock", "version"] {
             touch(dir.path(), &format!("ghost.{extension}"));
         }
-        let lock = open_lock_file(&SessionFile::Lock.path_in(dir.path(), "ghost")).unwrap();
-        lock.lock().unwrap();
-
-        assert!(scan(dir.path(), "self", &marker_probe, true).is_empty());
-        assert!(dir.path().join("ghost.pid").exists());
-        assert!(dir.path().join("ghost.sock").exists());
-        assert!(dir.path().join("ghost.version").exists());
+        for name in ["ghost", &publication_lock_name("ghost")] {
+            let _lock = try_lock_session(dir.path(), name).unwrap();
+            assert!(scan(dir.path(), "self", &marker_probe, true).is_empty());
+            assert!(dir.path().join("ghost.pid").exists());
+            assert!(dir.path().join("ghost.sock").exists());
+            assert!(dir.path().join("ghost.version").exists());
+        }
     }
 
     /// Ages a file, so a pid record looks older than the startup grace.
