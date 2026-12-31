@@ -76,12 +76,14 @@ impl Fixture {
         output
     }
 
-    fn mock_daemon(
-        &self,
+    fn with_mock_daemon(
         count: usize,
         mut reply: impl FnMut(Value) -> String + Send + 'static,
-    ) -> std::thread::JoinHandle<()> {
-        let sockets = self.0.path().join("s");
+    ) -> (Self, std::thread::JoinHandle<()>) {
+        // Even a batch of parse errors starts a daemon. Bind the mock before
+        // any command can claim this fixture's socket.
+        let fixture = Self::new();
+        let sockets = fixture.0.path().join("s");
         // The CLI reuses a reachable socket with matching version and options.
         std::fs::write(
             sockets.join("batch-test.version"),
@@ -91,7 +93,7 @@ impl Fixture {
         std::fs::write(sockets.join("batch-test.config"), r#"{"debug":false}"#).unwrap();
         let listener = UnixListener::bind(sockets.join("batch-test.sock")).unwrap();
         listener.set_nonblocking(true).unwrap();
-        std::thread::spawn(move || {
+        let server = std::thread::spawn(move || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -120,7 +122,8 @@ impl Fixture {
                     .await
                     .expect("CLI did not send the expected daemon requests");
                 });
-        })
+        });
+        (fixture, server)
     }
 }
 
@@ -493,8 +496,7 @@ fn mcp_batch_typed_option_matches_cli_and_rejects_non_booleans() {
 
 #[test]
 fn batch_send_error_preserves_identity_without_a_daemon_response() {
-    let fixture = Fixture::new();
-    let server = fixture.mock_daemon(2, |request| {
+    let (fixture, server) = Fixture::with_mock_daemon(2, |request| {
         assert_eq!(request["action"], "stream_status");
         "INVALID_JSON".to_owned()
     });
@@ -522,7 +524,6 @@ fn batch_send_error_preserves_identity_without_a_daemon_response() {
 
 #[test]
 fn errors_content_boundaries_skip_empty_results() {
-    let fixture = Fixture::new();
     let mut errors = [
         json!([]),
         json!([{ "text": "first error" }, { "text": "second error" }]),
@@ -530,7 +531,7 @@ fn errors_content_boundaries_skip_empty_results() {
         json!([]),
     ]
     .into_iter();
-    let server = fixture.mock_daemon(errors.len(), move |request| {
+    let (fixture, server) = Fixture::with_mock_daemon(errors.len(), move |request| {
         assert_eq!(request["action"], "errors");
         json!({ "success": true, "data": { "errors": errors.next().unwrap() } }).to_string()
     });
@@ -655,8 +656,7 @@ fn batch_does_not_read_stdin_before_an_earlier_item_runs() {
 
 #[test]
 fn batch_items_print_their_parse_notices() {
-    let fixture = Fixture::new();
-    let output = fixture.run_raw(
+    let output = Fixture::new().run_raw(
         &["--annotate", "batch", "--json"],
         r#"[["PUBLIC_SENTINEL"]]"#,
         1,
@@ -667,7 +667,7 @@ fn batch_items_print_their_parse_notices() {
         "{stderr}"
     );
 
-    let server = fixture.mock_daemon(1, |request| {
+    let (fixture, server) = Fixture::with_mock_daemon(1, |request| {
         assert_eq!(request["action"], "screenshot");
         assert_eq!(request["quality"], 50);
         r#"{"success":true,"data":{}}"#.to_owned()
