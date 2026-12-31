@@ -31,9 +31,13 @@ nodeTest("rejects compiler suppression comments without flagging fixture strings
 
   const valid = lint('export const fixture = "// @ts-nocheck";');
   assert.equal(valid.status, 0, valid.output);
+  const nonDirective = lint("// @ts-nocheckTS2345\nexport const fixture = 1;");
+  assert.equal(nonDirective.status, 0, nonDirective.output);
 
   for (const source of [
     "/// @TS-NOCHECK\nexport const fixture = 1;",
+    '// @ts-expect-errorTS2345\nexport const fixture = Math.abs("1");',
+    '// @ts-ignoreTS2345\nexport const fixture = Math.abs("1");',
     "/* explanation\n * @ts-expect-error\n */\nexport const fixture = 1;",
     "/* oxlint-disable compiler-comments/no-suppression */\n// @ts-ignore\nexport const fixture = 1;",
   ]) {

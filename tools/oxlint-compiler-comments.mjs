@@ -1,6 +1,7 @@
 import { definePlugin } from "@oxlint/plugins";
 
-const suppression = /^[\s/*]*@ts-(?:ignore|nocheck|expect-error)\b/imu;
+// TypeScript accepts text immediately after ignore and expect-error, even without a space.
+const suppression = /^[\s/*]*@ts-(?:ignore|expect-error|nocheck\b)/imu;
 const message = "Remove the TypeScript suppression and fix the underlying error.";
 
 export default definePlugin({
