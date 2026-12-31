@@ -39,9 +39,11 @@ socket_test! {
         let url = json!({"id": "2", "action": "url"});
         let click_result = send_command(click.clone(), session);
         let url_result = send_command(url.clone(), session);
-        let stop = UnixStream::connect(path).map(drop);
+        // Signal EOF but keep the peer alive until accept finishes. On macOS,
+        // setting a socket timeout after the peer disconnects returns EINVAL.
+        let stop = UnixStream::connect(path).unwrap();
+        stop.shutdown(std::net::Shutdown::Write).unwrap();
         assert_eq!(daemon.join().unwrap(), [click, url.clone(), url]);
-        stop.unwrap();
 
         let click_response = click_result.expect("outcome_unknown is a failed response, not a send error");
         assert!(!click_response.success);

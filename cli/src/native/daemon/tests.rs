@@ -321,12 +321,18 @@ async fn test_idle_timer_rearms_from_the_timeout_in_effect_now() {
     }));
     activity.mark();
     // A command lowers the timeout live; the re-armed timer must use it.
+    let timeout_ms = 60_000;
     activity.set_timeout(Some(IdleTimeout {
-        ms: 50,
+        ms: timeout_ms,
         is_default: false,
     }));
+    // Tokio's clock is paused, but IdleActivity uses a monotonic system clock.
+    let timeout = Duration::from_millis(timeout_ms);
+    let latest = timeout.saturating_sub(activity.elapsed());
     let sleep = arm_idle_sleep(&activity).expect("timer armed");
-    assert!(sleep.deadline() <= Instant::now() + Duration::from_millis(50));
+    let earliest = timeout.saturating_sub(activity.elapsed());
+    let remaining = sleep.deadline() - Instant::now();
+    assert!((earliest..=latest).contains(&remaining), "{remaining:?}");
 
     activity.set_timeout(None);
     assert!(arm_idle_sleep(&activity).is_none(), "disabled live");
