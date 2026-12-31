@@ -163,9 +163,14 @@ fn get_config_path(session: &str) -> PathBuf {
     SessionFile::Config.path(session)
 }
 
-/// Clean up the stale daemon files of a session
+/// Cleanup callers such as doctor can race with a new daemon publishing.
 pub fn cleanup_stale_files(session: &str) {
-    remove_daemon_files(&get_socket_dir(), session);
+    let dir = get_socket_dir();
+    if let Some(_publication) = try_lock_session(&dir, &publication_lock_name(session)) {
+        if session_endpoint_stale(session) {
+            remove_daemon_files(&dir, session);
+        }
+    }
 }
 
 /// Only positive, representable IDs target a single process in kill(2).
@@ -365,7 +370,7 @@ pub fn walk_daemons() -> DaemonInventory {
 /// A full listen backlog, inaccessible socket, or other inconclusive probe
 /// is not evidence that a session can be unlinked. Never block list on it.
 #[cfg(unix)]
-fn session_endpoint_stale(session: &str) -> bool {
+pub(crate) fn session_endpoint_stale(session: &str) -> bool {
     let path = get_socket_path(session);
     // The daemon publishes its PID before renaming the bound socket. Probe
     // the pending path first so a concurrent rename can't hide both paths.
@@ -391,7 +396,7 @@ fn socket_stale(path: PathBuf) -> bool {
 }
 
 #[cfg(windows)]
-fn session_endpoint_stale(session: &str) -> bool {
+pub(crate) fn session_endpoint_stale(session: &str) -> bool {
     // The daemon writes its PID before publishing the port.
     resolve_port(session).is_some_and(loopback_endpoint_stale)
 }
@@ -1081,15 +1086,15 @@ fn signal_result(err: std::io::Error) -> std::io::Result<()> {
     }
 }
 
-fn wait_for_daemon_exit(session: &str, timeout: Duration) -> bool {
+pub(crate) fn wait_for_daemon_exit(session: &str, timeout: Duration) -> bool {
     let start = Instant::now();
     while start.elapsed() < timeout {
-        if !daemon_ready(session) {
+        if session_endpoint_stale(session) {
             return true;
         }
         thread::sleep(Duration::from_millis(100));
     }
-    !daemon_ready(session)
+    session_endpoint_stale(session)
 }
 
 fn request_graceful_daemon_shutdown(session: &str) -> bool {

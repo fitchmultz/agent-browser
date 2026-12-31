@@ -1,4 +1,4 @@
-cli/src/connection.rs	2744	2744	20	clippy::type_complexity	2342
+cli/src/connection.rs	2749	2749	20	clippy::type_complexity	2342
 cli/src/mcp.rs	10846	10846	31	clippy::type_complexity	10489
 cli/src/native/actions.rs	24157	24157	49	clippy::useless_conversion	23763
 cli/src/native/actions.rs	24237	24237	45	clippy::useless_conversion	23843
