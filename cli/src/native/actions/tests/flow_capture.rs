@@ -1,5 +1,5 @@
 use super::super::*;
-use super::support::{isolated_state, mock_cdp};
+use super::support::{isolated_state, mock_cdp, mock_cdp_browser, NetworkEvents};
 use crate::native::test_wire::{spawn_http, HttpReply};
 
 #[tokio::test]
@@ -903,6 +903,89 @@ async fn flow_save_and_steps_need_a_capturing_session() {
 }
 
 #[tokio::test]
+async fn early_set_cookie_on_a_ping_pins_the_saved_flow_to_replay() {
+    use crate::native::flow::{load_flow, Tier};
+
+    let dir = tempfile::tempdir().unwrap();
+    let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+    guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+    let site = "https://example.com/";
+    for (headers, tier) in [
+        (json!({}), None),
+        (
+            json!({ "Set-Cookie": "sid=abc; Path=/" }),
+            Some(Tier::Replay),
+        ),
+    ] {
+        let mut state = running_cdp_state().await;
+        state.har_recording = true;
+        state.flow.begin_capture(Some(site.into()));
+        let click = json!({ "action": "click", "selector": "#load" });
+        let seq = state
+            .flow
+            .begin("click", &click, &RefMap::new(), None, None, 0)
+            .unwrap();
+        let events = NetworkEvents::subscribe(&mut state);
+
+        // The network service can report headers before Blink flushes the request event.
+        events.extra_info("ping", headers);
+        let _ = state.drain_cdp_events();
+
+        let ping_url = format!("{site}visit");
+        let rows_url = format!("{site}api/rows");
+        events.completed("ping", "POST", &ping_url, "Ping", "text/plain", true);
+        events.completed("rows", "GET", &rows_url, "Fetch", "application/json", false);
+        let _ = state.drain_cdp_events();
+        assert!(state.har_entries[0].response_headers.is_empty());
+        assert!(state.attach_har_response_body("rows", r#"{"rows":[{"id":1}]}"#.into(), false));
+        state.flow.end(seq, true, None, None, None);
+
+        handle_flow_save(&json!({ "name": "report" }), &mut state)
+            .await
+            .unwrap();
+        let saved = load_flow("report", Some("example.com")).unwrap();
+        assert_eq!(saved.writes[0].url, ping_url);
+        assert_eq!(saved.request(&saved.output).unwrap().tier, tier);
+    }
+}
+
+#[tokio::test]
+async fn capture_restart_discards_early_cookie_notices() {
+    for passive in [false, true] {
+        let mut state = running_cdp_state().await;
+        let events = NetworkEvents::subscribe(&mut state);
+        if passive {
+            state.policy = None;
+            state.confirm_actions = None;
+            state.settings.set(Key::FlowAuto, json!("1"));
+            assert!(reconcile_passive_flow(&mut state));
+        } else {
+            start_flow_capture_if(&mut state, true).await.unwrap();
+        }
+        events.extra_info("ping", json!({ "Set-Cookie": "sid=abc; Path=/" }));
+        let _ = state.drain_cdp_events();
+
+        if passive {
+            assert!(state.session_touched_auth);
+            state.settings.set(Key::FlowAuto, json!("default"));
+            assert!(!reconcile_passive_flow(&mut state));
+            assert!(!state.flow_passive);
+        } else {
+            stop_flow_capture(&mut state);
+        }
+        start_flow_capture_if(&mut state, true).await.unwrap();
+        let url = "https://example.com/visit";
+        events.completed("ping", "POST", url, "Ping", "text/plain", true);
+        let _ = state.drain_cdp_events();
+        assert_eq!(state.har_entries[0].request_id, "ping");
+        assert!(
+            state.flow.set_cookie_requests.is_empty(),
+            "passive={passive}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn capture_applies_in_place_and_only_launches_when_nothing_runs() {
     let flow = Patch::from_entries([(Key::Capture, Requested::Set(json!(["flow"])))]);
     assert!(check_capture_setting(&flow).is_ok());
@@ -953,9 +1036,7 @@ fn mock_session_id() -> String {
 
 /// A session that already drives a CDP browser over a mock transport.
 async fn running_cdp_state() -> DaemonState {
-    let (client, _calls) = mock_cdp(|_| Ok(json!({}))).await;
-    let mut browser = BrowserManager::for_test(client, "ws://test".to_string());
-    browser.add_page(crate::native::browser::PageInfo {
+    let browser = mock_cdp_browser(crate::native::browser::PageInfo {
         tab_id: 1,
         label: None,
         target_id: "page".to_string(),
@@ -963,7 +1044,8 @@ async fn running_cdp_state() -> DaemonState {
         url: "https://example.com/".to_string(),
         title: String::new(),
         target_type: "page".to_string(),
-    });
+    })
+    .await;
     let mut state = DaemonState::new();
     state.session_id = mock_session_id();
     state.event_rx = Some(browser.client.subscribe());

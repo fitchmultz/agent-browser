@@ -1694,3 +1694,38 @@ async fn network_observed_cookies_and_credential_headers_stop_default_and_read_p
     );
     assert!(files_under(flows.path()).is_empty());
 }
+
+#[tokio::test]
+async fn excluded_responses_do_not_spend_the_passive_cookie_budget() {
+    use super::support::{mock_cdp_browser, tab_page, NetworkEvents};
+
+    let mut state = ready_passive_session();
+    state.settings.set(Key::FlowAuto, json!("1"));
+    state.browser = Some(mock_cdp_browser(tab_page(1, "shop")).await);
+    let events = NetworkEvents::subscribe(&mut state);
+    let headers = json!({ "Set-Cookie": "sid=abc; Path=/", "Cache-Control": "no-store" });
+
+    // Images carry cookies in the same session but never get a passive entry.
+    for i in 0..=PASSIVE_MAX_ENTRIES {
+        let id = i.to_string();
+        let (kind, mime, url) = if i == PASSIVE_MAX_ENTRIES {
+            ("Fetch", "application/json", "https://shop.test/api/items")
+        } else {
+            ("Image", "image/png", "https://shop.test/image.png")
+        };
+        events.extra_info(&id, headers.clone());
+        let _ = state.drain_cdp_events();
+        events.completed(&id, "GET", url, kind, mime, true);
+        let _ = state.drain_cdp_events();
+    }
+
+    assert!(state.session_touched_auth && state.flow_passive);
+    assert_eq!(state.passive_entries.len(), 2);
+    let retained = state.passive_entries.last().unwrap();
+    assert_eq!(retained.request_id, PASSIVE_MAX_ENTRIES.to_string());
+    assert!(retained.response_headers.is_empty());
+    assert_eq!(
+        state.flow.set_cookie_requests,
+        HashSet::from([retained.request_id.clone()])
+    );
+}
