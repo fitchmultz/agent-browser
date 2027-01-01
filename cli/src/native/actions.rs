@@ -1,5 +1,5 @@
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -1166,6 +1166,8 @@ pub struct DaemonState {
     passive_page: Option<String>,
     /// Commands and request tags captured while `--capture flow` is on.
     pub flow: super::flow::FlowRecorder,
+    /// Cookie-bearing response IDs seen before their requests.
+    early_set_cookie: VecDeque<String>,
     /// Registrable domain whose saved flows were last announced.
     pub flow_hinted: Option<String>,
     /// Why the last `flow run` stopped, for the error response.
@@ -1729,6 +1731,7 @@ impl DaemonState {
             session_ran_script: false,
             passive_page: None,
             flow: Default::default(),
+            early_set_cookie: VecDeque::new(),
             flow_hinted: None,
             flow_stop: None,
             har_content_mode: HarContentMode::default(),
@@ -1987,6 +1990,7 @@ impl DaemonState {
 
     fn subscribe_to_browser_events(&mut self) {
         self.downloads.clear();
+        self.early_set_cookie.clear();
         if let Some(ref browser) = self.browser {
             self.event_rx = Some(browser.client.subscribe());
             browser
@@ -3811,6 +3815,7 @@ impl DaemonState {
                             self.passive_body_bytes = 0;
                             self.passive_overflow = false;
                             self.passive_page = None;
+                            self.early_set_cookie.clear();
                             self.flow.end_passive();
                             passive_finished_requests.clear();
                         }
@@ -3841,6 +3846,15 @@ impl DaemonState {
                         continue;
                     }
 
+                    // ExtraInfo may precede the request, or follow an excluded
+                    // request. Retire unmatched notices as the response arrives.
+                    let mut take_cookie_notice = |id: &str| {
+                        self.early_set_cookie
+                            .iter()
+                            .position(|pending| pending == id)
+                            .and_then(|index| self.early_set_cookie.remove(index))
+                            .is_some()
+                    };
                     match event.method.as_str() {
                         "WebMCP.toolsAdded" => {
                             let session_id = event.session_id.as_deref().unwrap_or_default();
@@ -3945,26 +3959,13 @@ impl DaemonState {
                             if self.har_recording || self.request_tracking || self.flow_passive =>
                         {
                             if let Some(request) = event.params.get("request") {
-                                let method = request
-                                    .get("method")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("GET")
-                                    .to_string();
-                                let url = request
-                                    .get("url")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("")
-                                    .to_string();
-                                let request_id = event
-                                    .params
-                                    .get("requestId")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("")
-                                    .to_string();
+                                let request_id = event.params["requestId"].as_str().unwrap_or("");
+                                let early_cookie = take_cookie_notice(request_id);
+                                let redirect = event.params.get("redirectResponse");
                                 if self.har_recording || self.flow_passive {
                                     // A redirect re-sends this request id; the hop it
                                     // answers ends here, with the redirect response.
-                                    if let Some(redirect) = event.params.get("redirectResponse") {
+                                    if let Some(redirect) = redirect {
                                         for entries in
                                             [&mut self.har_entries, &mut self.passive_entries]
                                         {
@@ -3985,25 +3986,28 @@ impl DaemonState {
                                 }
                                 if self.har_recording {
                                     let entry =
-                                        har_entry_from_request(&event.params, request, &request_id);
+                                        har_entry_from_request(&event.params, request, request_id);
                                     let wall_time = entry.wall_time;
-                                    // The user's recording keeps every request, as before.
                                     if record_har_entry_into(
                                         &mut self.har_entries,
                                         &mut self.har_body_total_bytes,
                                         entry,
                                     ) {
-                                        self.flow.tag(&request_id, wall_time);
+                                        self.flow.tag(request_id, wall_time);
+                                        if early_cookie && self.flow.active() {
+                                            self.flow.note_set_cookie(
+                                                request_id,
+                                                network::HAR_MAX_ENTRIES,
+                                            );
+                                        }
                                     }
                                 }
                                 if self.flow_passive {
-                                    // Passive recording keeps only what a flow can
-                                    // replay, and its own small budget, so the user's
-                                    // entries and memory stay untouched.
+                                    // Passive capture keeps replayable requests separately.
                                     let entry =
-                                        har_entry_from_request(&event.params, request, &request_id);
+                                        har_entry_from_request(&event.params, request, request_id);
                                     let interactive = self.flow.has_interactive_step();
-                                    record_passive_request(
+                                    let kept = record_passive_request(
                                         &mut self.flow,
                                         interactive,
                                         &mut PassiveSink {
@@ -4012,18 +4016,22 @@ impl DaemonState {
                                             body_bytes: &mut self.passive_body_bytes,
                                             overflow: &mut self.passive_overflow,
                                         },
-                                        &request_id,
+                                        request_id,
                                         entry,
                                     );
+                                    // A reused ID might describe an excluded redirect hop.
+                                    if kept && early_cookie && redirect.is_none() {
+                                        self.flow.note_set_cookie(request_id, PASSIVE_MAX_ENTRIES);
+                                    }
                                 }
                                 if self.request_tracking {
-                                    if let Some(redirect) = event.params.get("redirectResponse") {
+                                    if let Some(redirect) = redirect {
                                         tracked_fill_response(
                                             &mut self.tracked_requests,
-                                            &request_id,
+                                            request_id,
                                             redirect,
                                         );
-                                        self.tracked_requests.mark_finished(&request_id);
+                                        self.tracked_requests.mark_finished(request_id);
                                     }
                                     let headers =
                                         network::clip_cdp_header_object(request.get("headers"));
@@ -4037,13 +4045,13 @@ impl DaemonState {
                                         .map(|d| d.as_millis() as u64)
                                         .unwrap_or(0);
                                     self.tracked_requests.record_request(
-                                        &request_id,
-                                        &url,
-                                        &method,
+                                        request_id,
+                                        request["url"].as_str().unwrap_or(""),
+                                        request["method"].as_str().unwrap_or("GET"),
                                         headers,
                                         timestamp,
                                         resource_type,
-                                        request.get("postData").and_then(|v| v.as_str()),
+                                        request["postData"].as_str(),
                                     );
                                 }
                             }
@@ -4052,11 +4060,8 @@ impl DaemonState {
                             if self.har_recording || self.request_tracking || self.flow_passive =>
                         {
                             if let Some(response) = event.params.get("response") {
-                                let request_id = event
-                                    .params
-                                    .get("requestId")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("");
+                                let request_id = event.params["requestId"].as_str().unwrap_or("");
+                                take_cookie_notice(request_id);
                                 if self.har_recording {
                                     if let Some(entry) = self
                                         .har_entries
@@ -4104,39 +4109,30 @@ impl DaemonState {
                             }
                         }
                         "Network.responseReceivedExtraInfo"
-                            if (self.har_recording && self.flow.active()) || self.flow_passive =>
+                            if ((self.har_recording && self.flow.active())
+                                || self.flow_passive)
+                                && network_event_touches_auth(&event.method, &event.params) =>
                         {
-                            if let Some(request_id) =
-                                event.params.get("requestId").and_then(|v| v.as_str())
-                            {
-                                let has_set_cookie = event
-                                    .params
-                                    .get("headers")
-                                    .and_then(|v| v.as_object())
-                                    .is_some_and(|map| {
-                                        map.keys().any(|k| k.eq_ignore_ascii_case("set-cookie"))
-                                    });
-                                if has_set_cookie {
-                                    if self.har_recording
-                                        && self.flow.active()
-                                        && self
-                                            .har_entries
-                                            .iter()
-                                            .rev()
-                                            .any(|e| e.request_id == request_id)
-                                    {
-                                        self.flow
-                                            .note_set_cookie(request_id, network::HAR_MAX_ENTRIES);
-                                    } else if self.flow_passive
-                                        && self
-                                            .passive_entries
-                                            .iter()
-                                            .rev()
-                                            .any(|e| e.request_id == request_id)
-                                    {
-                                        self.flow.note_set_cookie(request_id, PASSIVE_MAX_ENTRIES);
-                                    }
+                            let Some(id) = event.params["requestId"]
+                                .as_str()
+                                .filter(|id| !id.is_empty())
+                            else {
+                                continue;
+                            };
+                            let (entries, limit) = if self.har_recording && self.flow.active() {
+                                (&self.har_entries, network::HAR_MAX_ENTRIES)
+                            } else {
+                                (&self.passive_entries, PASSIVE_MAX_ENTRIES)
+                            };
+                            if entries.iter().rev().any(|e| e.request_id == id) {
+                                self.flow.note_set_cookie(id, limit);
+                            } else if !self.early_set_cookie.iter().any(|pending| pending == id) {
+                                // In-flight IDs include traffic passive recording
+                                // will filter out. Only retained IDs use its budget.
+                                if self.early_set_cookie.len() >= network::HAR_MAX_ENTRIES {
+                                    self.early_set_cookie.pop_front();
                                 }
+                                self.early_set_cookie.push_back(id.to_owned());
                             }
                         }
                         "Network.dataReceived" if self.har_recording => {
@@ -4151,11 +4147,8 @@ impl DaemonState {
                         "Network.loadingFinished"
                             if self.har_recording || self.request_tracking || self.flow_passive =>
                         {
-                            let request_id = event
-                                .params
-                                .get("requestId")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
+                            let request_id = event.params["requestId"].as_str().unwrap_or("");
+                            take_cookie_notice(request_id);
                             if self.har_recording {
                                 let timestamp =
                                     event.params.get("timestamp").and_then(|v| v.as_f64());
@@ -4216,11 +4209,8 @@ impl DaemonState {
                         "Network.loadingFailed"
                             if self.har_recording || self.request_tracking || self.flow_passive =>
                         {
-                            let request_id = event
-                                .params
-                                .get("requestId")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
+                            let request_id = event.params["requestId"].as_str().unwrap_or("");
+                            take_cookie_notice(request_id);
                             let timestamp = event.params.get("timestamp").and_then(|v| v.as_f64());
                             let error = loading_failure(&event.params);
                             if self.flow_passive {
@@ -9466,6 +9456,7 @@ async fn start_flow_capture_if(state: &mut DaemonState, wanted: bool) -> Result<
         Some(mgr) => mgr.get_url().await.ok(),
         None => None,
     };
+    state.early_set_cookie.clear();
     state.flow.begin_capture(page_url);
     Ok(())
 }
@@ -9500,6 +9491,7 @@ fn stop_flow_capture(state: &mut DaemonState) -> usize {
     state.har_entries.clear();
     state.har_progress.clear();
     state.har_body_total_bytes = 0;
+    state.early_set_cookie.clear();
     state.flow.end_capture()
 }
 
@@ -9803,6 +9795,7 @@ fn enable_passive_flow(state: &mut DaemonState) {
     state.passive_body_bytes = 0;
     state.passive_overflow = false;
     state.passive_page = None;
+    state.early_set_cookie.clear();
     state.flow.begin_passive(None);
 }
 
@@ -9813,6 +9806,7 @@ fn disable_passive_flow(state: &mut DaemonState) {
     state.passive_body_bytes = 0;
     state.passive_overflow = false;
     state.passive_page = None;
+    state.early_set_cookie.clear();
     state.flow.end_passive();
 }
 
@@ -12649,11 +12643,7 @@ async fn close_session(state: &mut DaemonState, session_ended: bool) -> Result<V
 
     state.ref_map.invalidate_all_documents();
     let unsaved = if state.flow.active() {
-        state.har_recording = false;
-        state.har_entries.clear();
-        state.har_progress.clear();
-        state.har_body_total_bytes = 0;
-        state.flow.end_capture()
+        stop_flow_capture(state)
     } else {
         0
     };

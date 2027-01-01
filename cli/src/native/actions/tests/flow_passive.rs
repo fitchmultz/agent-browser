@@ -1694,3 +1694,59 @@ async fn network_observed_cookies_and_credential_headers_stop_default_and_read_p
     );
     assert!(files_under(flows.path()).is_empty());
 }
+
+#[tokio::test]
+async fn excluded_responses_do_not_spend_the_passive_cookie_budget() {
+    use super::support::{mock_cdp_browser, tab_page, NetworkEvents};
+
+    let mut state = ready_passive_session();
+    state.settings.set(Key::FlowAuto, json!("1"));
+    state.browser = Some(mock_cdp_browser(tab_page(1, "shop")).await);
+    let events = NetworkEvents::subscribe(&mut state);
+    let headers = json!({ "Set-Cookie": "sid=abc; Path=/", "Cache-Control": "no-store" });
+
+    // A busy renderer can flush the whole gallery's request events after
+    // the network service has already delivered the response headers.
+    events.extra_info("palette", headers.clone());
+    for i in 0..PASSIVE_MAX_ENTRIES {
+        events.extra_info(&i.to_string(), headers.clone());
+        let _ = state.drain_cdp_events();
+    }
+    events.extra_info("layout", headers);
+    let _ = state.drain_cdp_events();
+
+    for i in 0..PASSIVE_MAX_ENTRIES {
+        events.completed(
+            &i.to_string(),
+            "GET",
+            "https://shop.test/image.png",
+            "Image",
+            "image/png",
+            true,
+        );
+        let _ = state.drain_cdp_events();
+    }
+    for id in ["palette", "layout"] {
+        events.completed(
+            id,
+            "POST",
+            &format!("https://shop.test/{id}"),
+            "Fetch",
+            "text/plain",
+            true,
+        );
+        let _ = state.drain_cdp_events();
+    }
+
+    assert!(state.session_touched_auth && state.flow_passive);
+    assert!(!state.passive_overflow);
+    assert_eq!(state.passive_entries.len(), 3);
+    assert!(state
+        .passive_entries
+        .iter()
+        .all(|e| e.response_headers.is_empty()));
+    assert_eq!(
+        state.flow.set_cookie_requests,
+        HashSet::from(["palette".to_string(), "layout".to_string()])
+    );
+}

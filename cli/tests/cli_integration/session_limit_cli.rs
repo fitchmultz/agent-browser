@@ -5,13 +5,12 @@
 //! with a clean environment, so the cap comes only from what the test passes.
 #![cfg(unix)]
 
-use super::{isolated_cli, shutdown_daemons, OwnedChild};
+use super::{concurrent_cli_outputs, isolated_cli, shutdown_daemons, OwnedChild};
 use serde_json::Value;
 use std::fs;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::{Builder, TempDir};
@@ -67,13 +66,18 @@ impl Dir {
     }
 
     fn capped_start_with(&self, session: &str, cap: &str, extra: &[&str]) -> Output {
-        let mut cmd = self.command(session);
-        cmd.env("AGENT_BROWSER_MAX_SESSIONS", cap);
-        cmd.args(extra)
-            .args(["stream", "status"])
+        self.capped_start_command(session, cap, extra)
             .stdin(Stdio::null())
             .output()
             .unwrap()
+    }
+
+    fn capped_start_command(&self, session: &str, cap: &str, extra: &[&str]) -> Command {
+        let mut cmd = self.command(session);
+        cmd.env("AGENT_BROWSER_MAX_SESSIONS", cap)
+            .args(extra)
+            .args(["stream", "status"]);
+        cmd
     }
 
     /// Signal tests own the actual daemon child, rather than signaling a PID
@@ -181,33 +185,12 @@ fn uncapped_by_default_allows_many() {
 fn parallel_cold_starts_admit_exactly_cap() {
     let dir = Dir::new();
     for round in 0..5 {
-        fs::create_dir_all(dir.sockets()).unwrap();
-        let barrier = std::sync::Arc::new(Barrier::new(8));
-        let mut handles = Vec::new();
-        for index in 0..8 {
-            let mut cmd = dir.command(&format!("r{round}n{index}"));
-            cmd.env("AGENT_BROWSER_MAX_SESSIONS", "2");
-            let stdout_path = dir.sockets().join(format!("r{round}n{index}.stdout"));
-            let stderr_path = dir.sockets().join(format!("r{round}n{index}.stderr"));
-            cmd.args(["stream", "status"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::from(fs::File::create(&stdout_path).unwrap()))
-                .stderr(Stdio::from(fs::File::create(&stderr_path).unwrap()));
-            let barrier = barrier.clone();
-            handles.push(thread::spawn(move || {
-                barrier.wait();
-                let out = cmd.output().unwrap();
-                Output {
-                    status: out.status,
-                    stdout: fs::read(&stdout_path).unwrap_or_default(),
-                    stderr: fs::read(&stderr_path).unwrap_or_default(),
-                }
-            }));
-        }
+        let commands: [Command; 8] = std::array::from_fn(|index| {
+            dir.capped_start_command(&format!("r{round}n{index}"), "2", &[])
+        });
         let mut admitted = 0;
         let mut refused = 0;
-        for handle in handles {
-            let out = handle.join().unwrap();
+        for out in concurrent_cli_outputs(commands) {
             if out.status.success() {
                 admitted += 1;
             } else {
@@ -802,16 +785,14 @@ fn restart_marker_reserves_the_slot() {
 /// restart reserved, so the restart keeps its session instead of losing it.
 #[test]
 fn concurrent_start_during_restart_keeps_the_session() {
-    let dir = Arc::new(Dir::new());
+    let dir = Dir::new();
     assert!(dir.capped_start("swap", "1").status.success());
     let before = dir.wait_for_pid("swap");
 
-    let start = {
-        let dir = Arc::clone(&dir);
-        thread::spawn(move || dir.capped_start("other", "1"))
-    };
-    let restart = dir.capped_start_with("swap", "1", &["--debug"]);
-    let other = start.join().unwrap();
+    let [restart, other] = concurrent_cli_outputs([
+        dir.capped_start_command("swap", "1", &["--debug"]),
+        dir.capped_start_command("other", "1", &[]),
+    ]);
 
     assert!(restart.status.success(), "{}", text(&restart));
     assert!(!other.status.success(), "{}", text(&other));

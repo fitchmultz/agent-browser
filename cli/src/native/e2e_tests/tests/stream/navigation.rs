@@ -3,11 +3,16 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 use crate::native::actions::{execute_command, DaemonState};
-use crate::test_utils::EnvGuard;
+use crate::native::bidi::network::AbortOnDrop;
+use crate::native::cdp::client::CdpClient;
+use crate::native::cdp::types::{
+    session_matches, EvaluateParams, EvaluateResult, PageNavigateParams, PageNavigateResult,
+};
 
 use super::super::super::{assert_success, get_data};
 use super::super::{
-    expect_no_stream_url, next_stream_url, seeded_stream_tabs, start_stream_navigation_server,
+    binding_test_env, expect_no_stream_url, next_stream_url, seeded_stream_tabs,
+    start_stream_navigation_server,
 };
 
 async fn wait_for_stream_navigation_ready(
@@ -119,26 +124,120 @@ async fn expect_no_forbidden_stream_url(
     }
 }
 
+async fn eval_session_value(
+    client: &CdpClient,
+    session_id: &str,
+    expression: &str,
+    context: &str,
+) -> Value {
+    let EvaluateResult {
+        result,
+        exception_details,
+    } = client
+        .send_command_typed(
+            "Runtime.evaluate",
+            &EvaluateParams {
+                expression: expression.to_owned(),
+                return_by_value: Some(true),
+                await_promise: Some(true),
+            },
+            Some(session_id),
+        )
+        .await
+        .unwrap_or_else(|err| panic!("{context} CDP evaluate failed: {err}"));
+    assert!(
+        exception_details.is_none(),
+        "{context} JS exception: {exception_details:?}"
+    );
+    result
+        .value
+        .unwrap_or_else(|| panic!("{context} returned no value"))
+}
+
+async fn run_old_tab_navigation_sequence(
+    client: &CdpClient,
+    session_id: &str,
+    base_url: &str,
+    forbidden_marker: &str,
+    delay_ms: u64,
+    iteration: usize,
+) {
+    tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
+
+    let context = format!("stress iteration {iteration} old tab");
+    let spa_url = format!("{base_url}/{forbidden_marker}-old-spa");
+    let child_url = format!("{base_url}/{forbidden_marker}-old-child");
+    let spa_expression = format!(
+        "(() => {{ \
+            history.pushState({{}}, '', {}); \
+            const child = document.querySelector('#child').contentWindow; \
+            child.history.pushState({{}}, '', {}); \
+            return [location.href, child.location.href]; \
+        }})()",
+        json!(spa_url),
+        json!(child_url),
+    );
+    assert_eq!(
+        eval_session_value(client, session_id, &spa_expression, &context).await,
+        json!([spa_url, child_url]),
+        "{context} SPA/child URLs did not update"
+    );
+
+    let mut load_events = client.subscribe_methods(&["Page.loadEventFired"]);
+    let nav: PageNavigateResult = client
+        .send_command_typed(
+            "Page.navigate",
+            &PageNavigateParams {
+                url: format!("{base_url}/redirect/{forbidden_marker}-old-full"),
+                referrer: None,
+            },
+            Some(session_id),
+        )
+        .await
+        .unwrap_or_else(|err| panic!("{context} Page.navigate failed: {err}"));
+    assert_eq!(
+        nav.error_text, None,
+        "{context} redirect returned errorText"
+    );
+
+    loop {
+        let event = load_events
+            .recv()
+            .await
+            .expect("CDP event stream should stay open until old-tab load");
+        if session_matches(Some(session_id), event.session_id.as_deref()) {
+            break;
+        }
+    }
+
+    let landed = eval_session_value(
+        client,
+        session_id,
+        "(() => { \
+            const child = document.querySelector('#child').contentWindow; \
+            return [location.href, child.location.href, child.document.readyState]; \
+        })()",
+        &context,
+    )
+    .await;
+    assert_eq!(
+        landed,
+        json!([
+            format!("{base_url}/landed/{forbidden_marker}-old-full"),
+            format!("{base_url}/child"),
+            "complete"
+        ]),
+        "{context} redirect did not land with loaded iframe"
+    );
+}
+
 #[tokio::test]
 #[ignore]
 async fn e2e_stream_url_tracks_active_main_frame_navigation_categories() {
-    let guard = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR", "AGENT_BROWSER_SESSION"]);
-    let socket_dir = std::env::temp_dir().join(format!(
-        "agent-browser-e2e-stream-url-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock should be after unix epoch")
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&socket_dir).expect("socket dir should be created");
-    guard.set(
-        "AGENT_BROWSER_SOCKET_DIR",
-        socket_dir.to_str().expect("socket dir should be utf-8"),
-    );
+    let (guard, _socket_dir) = binding_test_env();
     guard.set("AGENT_BROWSER_SESSION", "e2e-stream-url");
 
-    let (base_url, server) = start_stream_navigation_server().await;
+    let (base_url, _server) = start_stream_navigation_server().await;
     let mut state = DaemonState::new();
     let resp = execute_command(
         &json!({ "id": "1", "action": "stream_enable", "port": 0 }),
@@ -284,55 +383,31 @@ async fn e2e_stream_url_tracks_active_main_frame_navigation_categories() {
     assert_success(&resp);
     assert_eq!(get_data(&resp)["url"], format!("{base_url}/external"));
 
-    let external_session = state
-        .browser
-        .as_ref()
-        .expect("browser should exist")
+    let browser = state.browser.as_ref().expect("browser should exist");
+    let external_session = browser
         .active_session_id()
-        .expect("external tab should become active")
-        .to_string();
-    state
-        .browser
-        .as_ref()
-        .expect("browser should exist")
-        .client
-        .send_command(
-            "Runtime.evaluate",
-            Some(json!({
-                "expression": "history.pushState({}, '', '/external-spa'); location.href"
-            })),
-            Some(&external_session),
-        )
-        .await
-        .expect("external tab should navigate within its document");
+        .expect("external tab should become active");
+    let expected_url = format!("{base_url}/external-spa");
     assert_eq!(
-        next_stream_url(&mut ws).await,
-        format!("{base_url}/external-spa")
+        eval_session_value(
+            &browser.client,
+            external_session,
+            "history.pushState({}, '', '/external-spa'); location.href",
+            "external tab SPA",
+        )
+        .await,
+        expected_url
     );
+    assert_eq!(next_stream_url(&mut ws).await, expected_url);
 
     let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
     assert_success(&resp);
-    server.abort();
-    let _ = std::fs::remove_dir_all(&socket_dir);
 }
 
 #[tokio::test]
 #[ignore]
 async fn e2e_stream_url_survives_real_world_navigation_stress() {
-    let guard = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR", "AGENT_BROWSER_SESSION"]);
-    let socket_dir = std::env::temp_dir().join(format!(
-        "agent-browser-e2e-stream-url-stress-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock should be after unix epoch")
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&socket_dir).expect("socket dir should be created");
-    guard.set(
-        "AGENT_BROWSER_SOCKET_DIR",
-        socket_dir.to_str().expect("socket dir should be utf-8"),
-    );
+    let (guard, _socket_dir) = binding_test_env();
     guard.set("AGENT_BROWSER_SESSION", "e2e-stream-url-stress");
 
     let iterations = std::env::var("AGENT_BROWSER_STRESS_ITERATIONS")
@@ -344,7 +419,7 @@ async fn e2e_stream_url_survives_real_world_navigation_stress() {
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(1677);
 
-    let (base_url, server) = start_stream_navigation_server().await;
+    let (base_url, _server) = start_stream_navigation_server().await;
     let mut state = DaemonState::new();
     let resp = execute_command(
         &json!({ "id": "stress-stream", "action": "stream_enable", "port": 0 }),
@@ -369,7 +444,16 @@ async fn e2e_stream_url_survives_real_world_navigation_stress() {
     let resp = execute_command(
         &json!({
             "id": "stress-tab-b",
-            "action": "tab_new",
+            "action": "tab_new"
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let resp = execute_command(
+        &json!({
+            "id": "stress-tab-b-load",
+            "action": "navigate",
             "url": format!("{base_url}/app-b")
         }),
         &mut state,
@@ -406,7 +490,7 @@ async fn e2e_stream_url_survives_real_world_navigation_stress() {
         .await
         .expect("stress collector should connect to runtime stream");
     let (message_tx, mut messages) = tokio::sync::mpsc::unbounded_channel::<Value>();
-    let collector = tokio::spawn(async move {
+    let collector = AbortOnDrop(tokio::spawn(async move {
         let mut ws = fast_ws;
         while let Some(Ok(message)) = ws.next().await {
             if !message.is_text() {
@@ -421,7 +505,7 @@ async fn e2e_stream_url_survives_real_world_navigation_stress() {
                 break;
             }
         }
-    });
+    }));
     wait_for_active_stream_tab(&mut messages, "t2", 0).await;
 
     let (mut slow_ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}"))
@@ -434,81 +518,62 @@ async fn e2e_stream_url_survives_real_world_navigation_stress() {
         let delay_ms = 1 + (seed % 12);
         let target_tab = if active_tab == "t1" { "t2" } else { "t1" };
         let old_session = if active_tab == "t1" {
-            session_a.clone()
+            session_a.as_str()
         } else {
-            session_b.clone()
+            session_b.as_str()
         };
         let forbidden_marker = format!("forbidden-{iteration}");
-        let same_document_path = format!("/{forbidden_marker}-old-spa");
-        let redirect_url = format!("{base_url}/redirect/{forbidden_marker}-old-full");
 
-        let late_client = Arc::clone(&client);
-        let late_session = old_session.clone();
-        let late_same_document_path = same_document_path.clone();
-        let late_child_marker = forbidden_marker.clone();
-        let late_same_document = tokio::spawn(async move {
-            tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
-            let expression = format!(
-                "history.pushState({{}}, '', {}); const child = document.querySelector('#child'); if (child?.contentWindow) child.contentWindow.history.pushState({{}}, '', '/{late_child_marker}-old-child'); location.href",
-                serde_json::to_string(&late_same_document_path)
-                    .expect("stress path should serialize")
-            );
-            late_client
-                .send_command(
-                    "Runtime.evaluate",
-                    Some(json!({ "expression": expression })),
-                    Some(&late_session),
-                )
-                .await
-        });
+        let switch_and_observe = async {
+            let resp = execute_command(
+                &json!({
+                    "id": format!("stress-switch-{iteration}"),
+                    "action": "tab_switch",
+                    "tabId": target_tab
+                }),
+                &mut state,
+            )
+            .await;
+            assert_success(&resp);
+            wait_for_active_stream_tab(&mut messages, target_tab, iteration).await;
+        };
+        let old_tab_sequence = run_old_tab_navigation_sequence(
+            &client,
+            old_session,
+            &base_url,
+            &forbidden_marker,
+            delay_ms,
+            iteration,
+        );
+        tokio::time::timeout(tokio::time::Duration::from_secs(10), async {
+            tokio::join!(switch_and_observe, old_tab_sequence);
+        })
+        .await
+        .unwrap_or_else(|_| panic!("stress iteration {iteration} switch/navigation timed out"));
 
-        let redirect_client = Arc::clone(&client);
-        let redirect_session = old_session.clone();
-        let late_redirect = tokio::spawn(async move {
-            tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms + 1)).await;
-            redirect_client
-                .send_command(
-                    "Page.navigate",
-                    Some(json!({ "url": redirect_url })),
-                    Some(&redirect_session),
-                )
-                .await
-        });
-
-        let resp = execute_command(
-            &json!({
-                "id": format!("stress-switch-{iteration}"),
-                "action": "tab_switch",
-                "tabId": target_tab
-            }),
-            &mut state,
-        )
-        .await;
-        assert_success(&resp);
-        wait_for_active_stream_tab(&mut messages, target_tab, iteration).await;
-        tokio::time::timeout(tokio::time::Duration::from_secs(5), late_same_document)
-            .await
-            .unwrap_or_else(|_| panic!("stress iteration {iteration} late SPA task timed out"))
-            .expect("late SPA task should join")
-            .expect("late SPA CDP command should succeed");
-        tokio::time::timeout(tokio::time::Duration::from_secs(5), late_redirect)
-            .await
-            .unwrap_or_else(|_| panic!("stress iteration {iteration} late redirect task timed out"))
-            .expect("late redirect task should join")
-            .expect("late redirect CDP command should succeed");
-
+        let expected_active_child_url = format!("{base_url}/{forbidden_marker}-active-child");
         let resp = execute_command(
             &json!({
                 "id": format!("stress-child-{iteration}"),
                 "action": "evaluate",
                 "script": format!(
-                    "const child = document.querySelector('#child'); if (!child?.contentWindow) throw new Error('missing stress iframe'); child.contentWindow.history.pushState({{}}, '', '/{forbidden_marker}-active-child'); 'done'"
+                    "(() => {{ \
+                        const child = document.querySelector('#child').contentWindow; \
+                        child.history.pushState({{}}, '', {}); \
+                        return child.location.href; \
+                    }})()",
+                    json!(expected_active_child_url)
                 )
             }),
             &mut state,
         )
         .await;
         assert_success(&resp);
+        assert_eq!(
+            get_data(&resp)["result"],
+            expected_active_child_url,
+            "stress iteration {iteration} active child iframe URL did not update"
+        );
 
         let expected_url = format!("{base_url}/{target_tab}-active-{iteration}");
         let resp = execute_command(
@@ -571,13 +636,11 @@ async fn e2e_stream_url_survives_real_world_navigation_stress() {
     }
 
     drop(slow_ws);
-    collector.abort();
+    drop(collector);
     let resp = execute_command(
         &json!({ "id": "stress-close", "action": "close" }),
         &mut state,
     )
     .await;
     assert_success(&resp);
-    server.abort();
-    let _ = std::fs::remove_dir_all(&socket_dir);
 }

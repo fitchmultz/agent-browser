@@ -459,6 +459,75 @@ fn same_shape_keeps_verified_flow_and_touches_mtime() {
 }
 
 #[test]
+fn same_shape_refreshes_a_new_replay_requirement() {
+    use crate::native::flow::{write_flow, Tier};
+
+    let (_guard, _dir) = watch_flows();
+    let record = |sets_cookie, snapshot| {
+        let mut s = Session::new();
+        s.step(
+            "navigate",
+            json!({ "action": "navigate", "url": "https://shop.test/gallery/" }),
+        );
+        if snapshot {
+            // An extra step changes the request IDs without changing what they send.
+            s.step("snapshot", json!({ "action": "snapshot" }));
+        }
+        s.step("click", json!({ "action": "click", "selector": "#violet" }))
+            .made(HarEntry {
+                request_id: "preference".to_string(),
+                method: "POST".to_string(),
+                url: "https://shop.test/gallery/api/preference".to_string(),
+                post_data: Some("color=Violet".to_string()),
+                resource_type: "Fetch".to_string(),
+                status: Some(200),
+                mime_type: "text/plain".to_string(),
+                ..HarEntry::default()
+            });
+        if sets_cookie {
+            s.recorder.note_set_cookie("preference", 1);
+        }
+        s.fill("#search", "Tulip", "search flowers").made(entry(
+            "flowers",
+            "https://shop.test/gallery/api/flowers?q=Tulip",
+            "Fetch",
+            "application/json",
+            r#"{"flowers":[{"color":"Violet"}]}"#,
+        ));
+        for seq in 1..=s.recorder.begun().unwrap() {
+            s.recorder.finish_command(seq, true, None);
+        }
+        s
+    };
+
+    let (name, path) = record(false, false).save().unwrap();
+    let mut saved = read_flow(&path).unwrap();
+    assert_eq!(saved.request(&saved.output).unwrap().tier, None);
+
+    // A successful run can learn the page tier and verify the flow.
+    saved.steps[2].requests[0].tier = Some(Tier::Page);
+    write_flow(&saved).unwrap();
+    let learned = stamp_verified(&path);
+    let without_marker = record(false, true);
+    assert_eq!(without_marker.save().unwrap(), (name.clone(), path.clone()));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), learned);
+
+    let with_marker = record(true, true);
+    assert_eq!(with_marker.save().unwrap(), (name.clone(), path.clone()));
+    let saved = read_flow(&path).unwrap();
+    assert_eq!(
+        saved.request(&saved.output).unwrap().tier,
+        Some(Tier::Replay)
+    );
+    assert_eq!(saved.verified_at, None);
+
+    let verified = stamp_verified(&path);
+    assert_eq!(with_marker.save().unwrap(), (name.clone(), path.clone()));
+    assert_eq!(without_marker.save().unwrap(), (name, path.clone()));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), verified);
+}
+
+#[test]
 fn drifted_headers_or_response_shape_replace_stale_flow() {
     let (_guard, dir) = watch_flows();
     table_session().save().expect("a flow");

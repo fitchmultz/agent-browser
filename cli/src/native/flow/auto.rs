@@ -75,7 +75,13 @@ pub fn auto_save(input: AutoInput<'_>) -> Option<(String, PathBuf)> {
     }
     let (name, existing) = claim_name(&flow, &auto_name(&flow))?;
     if let Some((path, prior)) = existing {
-        if same_shape(&prior, &flow) {
+        let replay = Some(super::Tier::Replay);
+        if same_shape(&prior, &flow)
+            && !prior
+                .requests()
+                .zip(flow.requests())
+                .any(|(old, fresh)| fresh.tier == replay && old.tier != replay)
+        {
             // The session added nothing: keep the file, its verified stamp and
             // the tier a run learned, and only move it to the back of the LRU.
             touch(&path);

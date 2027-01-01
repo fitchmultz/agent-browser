@@ -1,6 +1,17 @@
 use futures_util::StreamExt;
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Bytes, Incoming};
+use hyper::header::{CONTENT_TYPE, LOCATION};
+use hyper::http::{request::Parts, response::Builder};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
+use std::net::SocketAddr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::task::JoinSet;
 
 use crate::native::actions::{execute_command, DaemonState};
 use crate::test_utils::EnvGuard;
@@ -138,57 +149,63 @@ async fn start_cookie_login_server() -> (String, tokio::task::JoinHandle<()>) {
     (base_url, handle)
 }
 
-async fn start_stream_navigation_server() -> (String, tokio::task::JoinHandle<()>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("stream navigation server should bind");
-    let port = listener
-        .local_addr()
-        .expect("stream navigation server should have an address")
-        .port();
-    let handle = tokio::spawn(async move {
+type FixtureResponse = Response<Full<Bytes>>;
+
+fn fixture_response(builder: Builder, body: &'static str) -> FixtureResponse {
+    builder
+        .body(Full::new(Bytes::from_static(body.as_bytes())))
+        .unwrap()
+}
+
+async fn start_http_fixture(
+    handle: impl Fn(Parts) -> FixtureResponse + Clone + Send + Sync + 'static,
+) -> (SocketAddr, LazyServer) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = LazyServer(tokio::spawn(async move {
+        let mut connections = JoinSet::new();
         loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let mut buffer = vec![0u8; 4096];
-                let Ok(size) = stream.read(&mut buffer).await else {
-                    return;
-                };
-                let request = String::from_utf8_lossy(&buffer[..size]);
-                let request_target = request
-                    .lines()
-                    .next()
-                    .and_then(|line| line.split_whitespace().nth(1))
-                    .unwrap_or("/");
-                let path = request_target.split('?').next().unwrap_or("/");
-                if let Some(destination) = path.strip_prefix("/redirect/") {
-                    let location = format!("/landed/{destination}");
-                    let response = format!(
-                        "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    );
-                    let _ = stream.write_all(response.as_bytes()).await;
-                    return;
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else { break };
+                    let handle = handle.clone();
+                    connections.spawn(async move {
+                        let handle = &handle;
+                        let service = service_fn(move |request: Request<Incoming>| async move {
+                            let (parts, body) = request.into_parts();
+                            body.collect().await.map(|_| handle(parts))
+                        });
+                        let _ = http1::Builder::new()
+                            .serve_connection(TokioIo::new(stream), service)
+                            .await;
+                    });
                 }
-                let body = match path {
-                    "/child" => {
-                        "<!doctype html><title>child</title><p id=\"child\">child</p>"
-                    }
-                    _ => {
-                        "<!doctype html><title>main</title><a id=\"anchor\" href=\"#section\">anchor</a><div id=\"section\">section</div><iframe id=\"child\" src=\"/child\"></iframe>"
-                    }
-                };
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(response.as_bytes()).await;
-            });
+                _ = connections.join_next(), if !connections.is_empty() => {}
+            }
         }
-    });
-    (format!("http://127.0.0.1:{port}"), handle)
+    }));
+    (addr, server)
+}
+
+async fn start_stream_navigation_server() -> (String, LazyServer) {
+    let (addr, server) = start_http_fixture(|request| {
+        let path = request.uri.path();
+        if let Some(destination) = path.strip_prefix("/redirect/") {
+            return fixture_response(
+                Response::builder()
+                    .status(StatusCode::FOUND)
+                    .header(LOCATION, format!("/landed/{destination}")),
+                "",
+            );
+        }
+        let body = match path {
+            "/child" => "<!doctype html><title>child</title><p id=\"child\">child</p>",
+            _ => "<!doctype html><title>main</title><a id=\"anchor\" href=\"#section\">anchor</a><div id=\"section\">section</div><iframe id=\"child\" src=\"/child\"></iframe>",
+        };
+        fixture_response(Response::builder().header(CONTENT_TYPE, "text/html"), body)
+    })
+    .await;
+    (format!("http://{addr}"), server)
 }
 
 async fn next_stream_url(

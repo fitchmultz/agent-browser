@@ -20,15 +20,17 @@ mod skills_cli;
 mod tls_cli;
 mod unknown_commands_cli;
 
+use std::io::{Read, Seek};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Barrier, OnceLock};
+use std::thread;
 
 #[cfg(unix)]
 use std::{
     fs,
     io::{self, BufRead, BufReader, Write},
     os::unix::{net::UnixStream, process::ExitStatusExt},
-    thread,
     time::{Duration, Instant},
 };
 
@@ -41,6 +43,43 @@ fn isolated_cli(home: &Path, sockets: &Path) -> Command {
         .env("AGENT_BROWSER_SOCKET_DIR", sockets)
         .env("NO_COLOR", "1");
     cmd
+}
+
+fn concurrent_cli_outputs<const N: usize>(commands: [Command; N]) -> [Output; N] {
+    // Avoid capture pipes that can leak into sibling children on macOS (rust-lang/rust#95584).
+    let captures = commands.map(|mut cmd| {
+        let stdout = tempfile::tempfile().unwrap();
+        let stderr = tempfile::tempfile().unwrap();
+        cmd.stdin(Stdio::null())
+            .stdout(stdout.try_clone().unwrap())
+            .stderr(stderr.try_clone().unwrap());
+        (cmd, stdout, stderr)
+    });
+    let gate = OnceLock::<Option<Barrier>>::new();
+    thread::scope(|scope| {
+        let workers = captures.map(|(mut cmd, stdout, stderr)| {
+            let gate = &gate;
+            thread::Builder::new().spawn_scoped(scope, move || {
+                gate.wait().as_ref()?.wait();
+                let status = cmd.status().unwrap();
+                let [stdout, stderr] = [stdout, stderr].map(|mut file| {
+                    let mut bytes = Vec::new();
+                    file.rewind().unwrap();
+                    file.read_to_end(&mut bytes).unwrap();
+                    bytes
+                });
+                Some(Output {
+                    status,
+                    stdout,
+                    stderr,
+                })
+            })
+        });
+        // If a thread failed to spawn, release the others without running any commands.
+        gate.set(workers.iter().all(Result::is_ok).then(|| Barrier::new(N)))
+            .unwrap();
+        workers.map(|worker| worker.unwrap().join().unwrap().unwrap())
+    })
 }
 
 struct OwnedChild(Child);

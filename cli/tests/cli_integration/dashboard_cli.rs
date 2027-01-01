@@ -1,6 +1,6 @@
 //! Integration tests for the standalone dashboard lifecycle.
 
-use super::{isolated_cli, OwnedChild};
+use super::{concurrent_cli_outputs, isolated_cli, OwnedChild};
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
@@ -202,20 +202,16 @@ fn concurrent_dashboard_starts_share_the_ready_server() {
     let tmp = TempDir::new().unwrap();
     let _cleanup = DashboardCleanup(&tmp);
     let port = unused_loopback_port().to_string();
-    let start = || {
-        dashboard_command(&tmp)
-            .args(["dashboard", "start", "--port", &port, "--json"])
-            .output()
+    let command = || {
+        let mut cmd = dashboard_command(&tmp);
+        cmd.args(["dashboard", "start", "--port", &port, "--json"]);
+        cmd
     };
-    let (first, second) = std::thread::scope(|scope| {
-        let other = scope.spawn(start);
-        (start(), other.join().unwrap())
-    });
+    let outputs = concurrent_cli_outputs([command(), command()]);
     let ready: Value =
         serde_json::from_slice(&std::fs::read(socket_dir(&tmp).join("dashboard.ready")).unwrap())
             .unwrap();
-    for result in [first, second] {
-        let result = result.unwrap();
+    for result in outputs {
         let payload = json_output(&result);
         assert!(result.status.success(), "{payload}");
         assert_eq!(payload["data"]["pid"], ready["pid"]);

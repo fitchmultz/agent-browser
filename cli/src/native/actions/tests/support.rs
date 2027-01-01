@@ -98,6 +98,69 @@ pub(super) fn tab_page(tab_id: u32, target_id: &str) -> crate::native::browser::
     }
 }
 
+pub(super) async fn mock_cdp_browser(page: crate::native::browser::PageInfo) -> BrowserManager {
+    let (client, _) = mock_cdp(|_| Ok(json!({}))).await;
+    let mut browser = BrowserManager::for_test(client, "ws://test".into());
+    browser.add_page(page);
+    browser
+}
+
+pub(super) struct NetworkEvents {
+    tx: broadcast::Sender<CdpEvent>,
+    session_id: String,
+}
+
+impl NetworkEvents {
+    pub(super) fn subscribe(state: &mut DaemonState) -> Self {
+        let browser = state.browser.as_ref().unwrap();
+        let session_id = browser.active_session_id().unwrap().to_string();
+        // Room for two complete three-event lifecycles in one drain.
+        let (tx, rx) = broadcast::channel(8);
+        state.event_rx = Some(rx);
+        Self { tx, session_id }
+    }
+
+    pub(super) fn extra_info(&self, id: &str, headers: Value) {
+        let params = json!({ "requestId": id, "statusCode": 200, "headers": headers });
+        self.send("responseReceivedExtraInfo", params);
+    }
+
+    pub(super) fn completed(
+        &self,
+        id: &str,
+        method: &str,
+        url: &str,
+        kind: &str,
+        mime: &str,
+        has_extra_info: bool,
+    ) {
+        let wall_time = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs_f64();
+        let request = json!({
+            "requestId": id, "type": kind, "wallTime": wall_time,
+            "request": { "url": url, "method": method, "headers": {} },
+        });
+        let response = json!({
+            "requestId": id, "type": kind, "hasExtraInfo": has_extra_info,
+            "response": { "url": url, "status": 200, "mimeType": mime, "headers": {} },
+        });
+        self.send("requestWillBeSent", request);
+        self.send("responseReceived", response);
+        self.send(
+            "loadingFinished",
+            json!({ "requestId": id, "timestamp": 1.0 }),
+        );
+    }
+
+    fn send(&self, method: &str, params: Value) {
+        let event = CdpEvent {
+            method: format!("Network.{method}"),
+            params,
+            session_id: Some(self.session_id.clone()),
+        };
+        self.tx.send(event).unwrap();
+    }
+}
+
 pub(super) async fn start_webdriver_response_server(
     responses: Vec<(&'static str, Value)>,
 ) -> (u16, tokio::task::JoinHandle<usize>) {
