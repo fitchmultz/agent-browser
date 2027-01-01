@@ -1,6 +1,6 @@
 #![cfg(unix)]
 
-use super::{isolated_cli, shutdown_daemons, OwnedChild};
+use super::{concurrent_cli_outputs, isolated_cli, shutdown_daemons, OwnedChild};
 use serde_json::Value;
 use std::fs;
 use std::os::unix::net::UnixStream;
@@ -140,23 +140,17 @@ fn concurrent_first_commands_share_one_daemon() {
     for (prefix, max_sessions) in [("race", None), ("cap", Some("1"))] {
         for round in 0..16 {
             let session = format!("{prefix}{round}");
-            let run = || {
+            let command = || {
                 let mut cmd = harness.command(&session);
                 if let Some(cap) = max_sessions {
                     cmd.env("AGENT_BROWSER_MAX_SESSIONS", cap);
                 }
-                cmd.args(["--json", "stream", "status"])
-                    .stdin(Stdio::null())
-                    .output()
+                cmd.args(["--json", "stream", "status"]);
+                cmd
             };
-            let outputs = thread::scope(|scope| {
-                let first = scope.spawn(run);
-                let second = run();
-                [first.join().unwrap(), second]
-            });
+            let outputs = concurrent_cli_outputs([command(), command()]);
 
             let ports = outputs.map(|out| {
-                let out = out.unwrap();
                 let payload = parse_json(&out);
                 assert!(out.status.success(), "{session}: command failed: {payload}");
                 assert_eq!(payload["success"], true, "{session}: {payload}");
