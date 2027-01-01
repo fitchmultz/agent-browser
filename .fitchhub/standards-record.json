@@ -39,7 +39,7 @@
       "decidedBy": "standards-audit-primitives-update",
       "decisionRef": "V19-ABR-4b",
       "reason": "RUSTSEC-2026-0543 affects every chrono release. Moving to time or jiff changes upstream cookie-date parsing, public jar types, recording, and provider timestamps. Remove when upstream migrates.",
-      "compensatingCheck": "cargo deny checks agent-browser as the sole allowed dependent and rejects unused ignores, available patches, vulnerabilities, unsoundness, and yanks. The Tier 1 gate protects the upstream flow and provider code.",
+      "compensatingCheck": "cargo deny checks agent-browser as the sole allowed dependent and rejects unused ignores, available patches, vulnerabilities, unsoundness, and yanks. The Tier 1 gate protects the upstream flow and provider code, allowing only the single reviewed automatic-save change in cli/src/native/flow/auto.rs pinned by its preimage and postimage Git blob IDs. That file does not use chrono.",
       "expiresOn": "2027-06-30"
     }
   ],

@@ -45,8 +45,10 @@ sort "$tmp/listed-lines" > "$tmp/valid-changes"
 diff -u "$changes" "$tmp/valid-changes" ||
   fail "$changes must contain sorted, unique paths that exist upstream"
 
-# V19-ABR-4b: the flow and provider code must still match upstream. Derive
-# the entire expected file from the pinned revision, never the local source.
+# V19-ABR-4b: derive production code from upstream. Pin both sides of the
+# one reviewed change to automatic saves (ABR-209) after extracting tests.
+AUTO_FLOW_PRE_BLOB=a01ac47d2299ae9b18563e472912e4ee35b0e54b
+AUTO_FLOW_POST_BLOB=8729bc3270c51796181857ce6286fd4c825d7cf7
 while IFS= read -r path; do
   case "$path" in
     cli/src/native/flow/*.rs|cli/src/native/providers.rs) ;;
@@ -65,9 +67,15 @@ while IFS= read -r path; do
   ' "$tmp/original" > "$tmp/expected" ||
     fail "$path: review the upstream test module before updating the pin"
   git show "HEAD:$path" > "$tmp/committed"
-  if ! cmp -s "$tmp/expected" "$tmp/committed" || ! cmp -s "$tmp/expected" "$path"; then
+  if [ "$path" = cli/src/native/flow/auto.rs ]; then
+    [ "$(git hash-object --no-filters -- "$tmp/expected")" = "$AUTO_FLOW_PRE_BLOB" ] ||
+      fail "$path: upstream changed; review the automatic-save fix before updating the pin"
+    [ "$(git hash-object --no-filters -- "$tmp/committed")" = "$AUTO_FLOW_POST_BLOB" ] ||
+      fail "$path: HEAD differs from the reviewed automatic-save fix"
+  elif ! cmp -s "$tmp/expected" "$tmp/committed"; then
     fail "$path: only the trailing test module may be extracted"
   fi
+  cmp -s "$tmp/committed" "$path" || fail "$path: working copy differs from HEAD"
 done < "$changes"
 
 grep -zFxvf "$changes" "$tmp/upstream" > "$tmp/tier1" ||
