@@ -33,7 +33,7 @@ async fn verify_navigation(auto_launch: bool) {
         env.set("AGENT_BROWSER_ENGINE", "lightpanda");
         env.set("AGENT_BROWSER_EXECUTABLE_PATH", &bin);
     }
-    let (base_url, server) = start_stream_navigation_server().await;
+    let (base_url, _server) = start_stream_navigation_server().await;
     let url = format!("{base_url}/child");
     let mut state = DaemonState::new();
     if !auto_launch {
@@ -60,7 +60,6 @@ async fn verify_navigation(auto_launch: bool) {
     let resp = execute_command(&json!({"id":"close","action":"close"}), &mut state).await;
     assert_success(&resp);
     assert_eq!(get_data(&resp)["closed"], true);
-    server.abort();
 }
 
 #[tokio::test]
@@ -79,7 +78,7 @@ async fn e2e_lightpanda_auto_launch_can_open_page() {
 #[ignore = "requires LIGHTPANDA_BIN"]
 async fn e2e_lightpanda_stream_url_tracks_active_full_navigation() {
     let (_env, _dir, lightpanda_bin) = lightpanda_env();
-    let (base_url, server) = start_stream_navigation_server().await;
+    let (base_url, _server) = start_stream_navigation_server().await;
     let mut state = DaemonState::new();
     let resp = execute_command(
         &json!({ "id": "lp-stream", "action": "stream_enable", "port": 0 }),
@@ -175,5 +174,4 @@ async fn e2e_lightpanda_stream_url_tracks_active_full_navigation() {
 
     let resp = execute_command(&json!({ "id": "lp-close", "action": "close" }), &mut state).await;
     assert_success(&resp);
-    server.abort();
 }

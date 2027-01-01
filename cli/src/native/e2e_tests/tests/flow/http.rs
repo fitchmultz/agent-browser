@@ -1,65 +1,24 @@
+use hyper::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, SET_COOKIE, TRANSFER_ENCODING};
+use hyper::http::request::Parts;
+use hyper::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Value};
-use std::future::Future;
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::io::AsyncWriteExt;
-use tokio::net::{TcpListener, TcpStream};
-use tokio::task::JoinSet;
 use tokio::time::{timeout_at, Duration, Instant};
 
 use crate::native::actions::DaemonState;
 use crate::test_utils::EnvGuard;
 
 use super::super::super::{assert_success, exec};
-use super::super::{http_response, read_http_request, LazyServer};
+use super::super::{fixture_response, start_http_fixture, FixtureResponse};
 
-async fn start_http_fixture<T, F>(
-    state: T,
-    serve: impl Fn(TcpStream, T) -> F + Send + 'static,
-) -> (SocketAddr, LazyServer)
-where
-    T: Clone + Send + 'static,
-    F: Future<Output = ()> + Send + 'static,
-{
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = LazyServer(tokio::spawn(async move {
-        let mut connections = JoinSet::new();
-        loop {
-            tokio::select! {
-                accepted = listener.accept() => {
-                    let Ok((stream, _)) = accepted else { break };
-                    connections.spawn(serve(stream, state.clone()));
-                }
-                _ = connections.join_next(), if !connections.is_empty() => {}
-            }
-        }
-    }));
-    (addr, server)
-}
-
-fn request_parts(request: &str) -> Option<(&str, &str, &str)> {
-    let (head, _) = request.split_once("\r\n\r\n")?;
-    let (first, headers) = head.split_once("\r\n").unwrap_or((head, ""));
-    let mut parts = first.split_whitespace();
-    Some((parts.next()?, parts.next()?, headers))
-}
-
-fn has_cookie(headers: &str, cookie: &str) -> bool {
+fn has_cookie(headers: &HeaderMap, cookie: &str) -> bool {
     headers
-        .lines()
-        .filter_map(|line| line.split_once(':'))
-        .any(|(name, value)| {
-            name.eq_ignore_ascii_case("cookie") && value.split(';').any(|v| v.trim() == cookie)
-        })
-}
-
-async fn reply(stream: &mut TcpStream, status: &str, ctype: &str, extra: &str, body: &str) {
-    let headers = format!("Content-Type: {ctype}\r\nAccess-Control-Allow-Origin: *\r\n{extra}");
-    let _ = stream
-        .write_all(http_response(status, &headers, body).as_bytes())
-        .await;
+        .get_all(COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .any(|value| value.trim() == cookie)
 }
 
 const BEACON_FIXTURE_PAGE: &str = r#"<!doctype html><html><body>
@@ -114,62 +73,60 @@ impl BeaconFixture {
     }
 }
 
-async fn serve_beacon_fixture(mut stream: TcpStream, fixture: Arc<BeaconFixture>) {
-    loop {
-        let request = read_http_request(&mut stream).await;
-        let Some((method, path, headers)) = request_parts(&request) else {
-            return;
-        };
-        fixture.log.lock().unwrap().push(format!("{method} {path}"));
-        let route = path.split('?').next().unwrap_or("");
-        let (status, ctype, extra, body) = match (method, route) {
-            ("GET", "/") => ("200 OK", "text/html", "", BEACON_FIXTURE_PAGE),
-            ("POST", "/__event") => {
-                fixture.event_hits.fetch_add(1, Ordering::SeqCst);
-                // Match the Node fixture's chunked keep-alive response. Route
-                // the next request normally if Chrome reuses this connection.
-                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\nb\r\n{\"ok\":true}\r\n0\r\n\r\n";
-                if stream.write_all(resp.as_bytes()).await.is_err() || stream.flush().await.is_err()
-                {
-                    return;
-                }
-                continue;
-            }
-            ("GET", "/api/rows") => (
-                "200 OK",
-                "application/json",
-                "",
-                r#"{"rows":[{"id":1,"name":"Kettle"},{"id":2,"name":"Toaster"}]}"#,
-            ),
-            ("GET", "/api/items") => (
-                "200 OK",
-                "application/json",
-                "",
-                r#"{"items":[{"sku":"kettle-7","name":"Kettle","price":3949}]}"#,
-            ),
-            ("POST", "/api/cart/add") => {
-                fixture.cart_hits.fetch_add(1, Ordering::SeqCst);
-                (
-                    "200 OK",
-                    "application/json",
-                    "Set-Cookie: sid=abc123; Path=/\r\n",
-                    r#"{"cart":[{"sku":"kettle-7","qty":1,"price":3949}],"total":3949,"freeShipping":false}"#,
-                )
-            }
-            ("POST", "/api/order") if has_cookie(headers, "sid=abc123") => {
-                fixture.order_hits.fetch_add(1, Ordering::SeqCst);
-                (
-                    "200 OK",
-                    "application/json",
-                    "",
-                    r#"{"orderId":1001,"total":3949}"#,
-                )
-            }
-            _ => ("404 Not Found", "application/json", "", "{}"),
-        };
-        reply(&mut stream, status, ctype, extra, body).await;
-        return;
+fn serve_beacon_fixture(request: Parts, fixture: &BeaconFixture) -> FixtureResponse {
+    let method = request.method;
+    let path = request.uri.path();
+    let target = request
+        .uri
+        .path_and_query()
+        .map_or(path, |value| value.as_str());
+    fixture
+        .log
+        .lock()
+        .unwrap()
+        .push(format!("{method} {target}"));
+
+    let response = Response::builder();
+    if method == Method::GET && path == "/" {
+        return fixture_response(
+            response.header(CONTENT_TYPE, "text/html"),
+            BEACON_FIXTURE_PAGE,
+        );
     }
+    let response = response.header(CONTENT_TYPE, "application/json");
+    let (response, body) = match (&method, path) {
+        (&Method::POST, "/__event") => {
+            fixture.event_hits.fetch_add(1, Ordering::SeqCst);
+            // Match the Node fixture's chunked response over HTTP/1.1 keep-alive.
+            (
+                response
+                    .header(CACHE_CONTROL, "no-store")
+                    .header(TRANSFER_ENCODING, "chunked"),
+                r#"{"ok":true}"#,
+            )
+        }
+        (&Method::GET, "/api/rows") => (
+            response,
+            r#"{"rows":[{"id":1,"name":"Kettle"},{"id":2,"name":"Toaster"}]}"#,
+        ),
+        (&Method::GET, "/api/items") => (
+            response,
+            r#"{"items":[{"sku":"kettle-7","name":"Kettle","price":3949}]}"#,
+        ),
+        (&Method::POST, "/api/cart/add") => {
+            fixture.cart_hits.fetch_add(1, Ordering::SeqCst);
+            (
+                response.header(SET_COOKIE, "sid=abc123; Path=/"),
+                r#"{"cart":[{"sku":"kettle-7","qty":1,"price":3949}],"total":3949,"freeShipping":false}"#,
+            )
+        }
+        (&Method::POST, "/api/order") if has_cookie(&request.headers, "sid=abc123") => {
+            fixture.order_hits.fetch_add(1, Ordering::SeqCst);
+            (response, r#"{"orderId":1001,"total":3949}"#)
+        }
+        _ => (response.status(StatusCode::NOT_FOUND), "{}"),
+    };
+    fixture_response(response, body)
 }
 
 /// The page changes its title only after the click's fetch body is consumed.
@@ -238,7 +195,9 @@ async fn settle(state: &mut DaemonState, expected: Option<(&str, &str)>) {
 #[ignore]
 async fn e2e_flow_keepalive_beacon_does_not_block_cold_http_run_and_checkout() {
     let fixture = Arc::new(BeaconFixture::default());
-    let (addr, _server) = start_http_fixture(fixture.clone(), serve_beacon_fixture).await;
+    let server_fixture = fixture.clone();
+    let (addr, _server) =
+        start_http_fixture(move |request| serve_beacon_fixture(request, &server_fixture)).await;
     let site = format!("http://{addr}");
 
     let dir = tempfile::tempdir().unwrap();
@@ -588,35 +547,33 @@ document.getElementById("me").addEventListener("click", () => { fetch("/api/me")
 </script>
 </body></html>"#;
 
-    async fn serve(mut stream: TcpStream, hits: Arc<AtomicUsize>) {
-        let request = read_http_request(&mut stream).await;
-        let Some((method, path, headers)) = request_parts(&request) else {
-            return;
-        };
-        let route = path.split('?').next().unwrap_or("");
-        let (status, ctype, extra, body) = match (method, route) {
-            ("GET", "/") => ("200 OK", "text/html", "", PAGE),
-            ("POST", "/login") => (
-                "200 OK",
-                "application/json",
-                "Set-Cookie: sid=ok; Path=/\r\n",
+    let hits = Arc::new(AtomicUsize::new(0));
+    let server_hits = hits.clone();
+    let (addr, _server) = start_http_fixture(move |request| {
+        let response = Response::builder();
+        let path = request.uri.path();
+        if request.method == Method::GET && path == "/" {
+            return fixture_response(response.header(CONTENT_TYPE, "text/html"), PAGE);
+        }
+        let response = response.header(CONTENT_TYPE, "application/json");
+        let (response, body) = match (&request.method, path) {
+            (&Method::POST, "/login") => (
+                response.header(SET_COOKIE, "sid=ok; Path=/"),
                 r#"{"ok":true}"#,
             ),
-            ("GET", "/api/me") => {
-                hits.fetch_add(1, Ordering::SeqCst);
-                if has_cookie(headers, "sid=ok") {
-                    ("200 OK", "application/json", "", r#"{"user":"ana"}"#)
+            (&Method::GET, "/api/me") => {
+                server_hits.fetch_add(1, Ordering::SeqCst);
+                if has_cookie(&request.headers, "sid=ok") {
+                    (response, r#"{"user":"ana"}"#)
                 } else {
-                    ("401 Unauthorized", "application/json", "", "{}")
+                    (response.status(StatusCode::UNAUTHORIZED), "{}")
                 }
             }
-            _ => ("404 Not Found", "application/json", "", "{}"),
+            _ => (response.status(StatusCode::NOT_FOUND), "{}"),
         };
-        reply(&mut stream, status, ctype, extra, body).await;
-    }
-
-    let hits = Arc::new(AtomicUsize::new(0));
-    let (addr, _server) = start_http_fixture(hits.clone(), serve).await;
+        fixture_response(response, body)
+    })
+    .await;
     let site = format!("http://{addr}");
 
     let dir = tempfile::tempdir().unwrap();
