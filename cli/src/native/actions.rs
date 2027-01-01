@@ -3846,6 +3846,15 @@ impl DaemonState {
                         continue;
                     }
 
+                    // ExtraInfo may precede the request, or follow an excluded
+                    // request. Retire unmatched notices as the response arrives.
+                    let mut take_cookie_notice = |id: &str| {
+                        self.early_set_cookie
+                            .iter()
+                            .position(|pending| pending == id)
+                            .and_then(|index| self.early_set_cookie.remove(index))
+                            .is_some()
+                    };
                     match event.method.as_str() {
                         "WebMCP.toolsAdded" => {
                             let session_id = event.session_id.as_deref().unwrap_or_default();
@@ -3951,12 +3960,7 @@ impl DaemonState {
                         {
                             if let Some(request) = event.params.get("request") {
                                 let request_id = event.params["requestId"].as_str().unwrap_or("");
-                                let early_cookie = self
-                                    .early_set_cookie
-                                    .iter()
-                                    .position(|id| id == request_id)
-                                    .and_then(|index| self.early_set_cookie.remove(index))
-                                    .is_some();
+                                let early_cookie = take_cookie_notice(request_id);
                                 let redirect = event.params.get("redirectResponse");
                                 if self.har_recording || self.flow_passive {
                                     // A redirect re-sends this request id; the hop it
@@ -4056,11 +4060,8 @@ impl DaemonState {
                             if self.har_recording || self.request_tracking || self.flow_passive =>
                         {
                             if let Some(response) = event.params.get("response") {
-                                let request_id = event
-                                    .params
-                                    .get("requestId")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("");
+                                let request_id = event.params["requestId"].as_str().unwrap_or("");
+                                take_cookie_notice(request_id);
                                 if self.har_recording {
                                     if let Some(entry) = self
                                         .har_entries
@@ -4126,7 +4127,9 @@ impl DaemonState {
                             if entries.iter().rev().any(|e| e.request_id == id) {
                                 self.flow.note_set_cookie(id, limit);
                             } else if !self.early_set_cookie.iter().any(|pending| pending == id) {
-                                if self.early_set_cookie.len() >= limit {
+                                // In-flight IDs include traffic passive recording
+                                // will filter out. Only retained IDs use its budget.
+                                if self.early_set_cookie.len() >= network::HAR_MAX_ENTRIES {
                                     self.early_set_cookie.pop_front();
                                 }
                                 self.early_set_cookie.push_back(id.to_owned());
@@ -4144,11 +4147,8 @@ impl DaemonState {
                         "Network.loadingFinished"
                             if self.har_recording || self.request_tracking || self.flow_passive =>
                         {
-                            let request_id = event
-                                .params
-                                .get("requestId")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
+                            let request_id = event.params["requestId"].as_str().unwrap_or("");
+                            take_cookie_notice(request_id);
                             if self.har_recording {
                                 let timestamp =
                                     event.params.get("timestamp").and_then(|v| v.as_f64());
@@ -4209,11 +4209,8 @@ impl DaemonState {
                         "Network.loadingFailed"
                             if self.har_recording || self.request_tracking || self.flow_passive =>
                         {
-                            let request_id = event
-                                .params
-                                .get("requestId")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
+                            let request_id = event.params["requestId"].as_str().unwrap_or("");
+                            take_cookie_notice(request_id);
                             let timestamp = event.params.get("timestamp").and_then(|v| v.as_f64());
                             let error = loading_failure(&event.params);
                             if self.flow_passive {

@@ -1705,27 +1705,48 @@ async fn excluded_responses_do_not_spend_the_passive_cookie_budget() {
     let events = NetworkEvents::subscribe(&mut state);
     let headers = json!({ "Set-Cookie": "sid=abc; Path=/", "Cache-Control": "no-store" });
 
-    // Images carry cookies in the same session but never get a passive entry.
-    for i in 0..=PASSIVE_MAX_ENTRIES {
-        let id = i.to_string();
-        let (kind, mime, url) = if i == PASSIVE_MAX_ENTRIES {
-            ("Fetch", "application/json", "https://shop.test/api/items")
-        } else {
-            ("Image", "image/png", "https://shop.test/image.png")
-        };
-        events.extra_info(&id, headers.clone());
+    // A busy renderer can flush the whole gallery's request events after
+    // the network service has already delivered the response headers.
+    events.extra_info("palette", headers.clone());
+    for i in 0..PASSIVE_MAX_ENTRIES {
+        events.extra_info(&i.to_string(), headers.clone());
         let _ = state.drain_cdp_events();
-        events.completed(&id, "GET", url, kind, mime, true);
+    }
+    events.extra_info("layout", headers);
+    let _ = state.drain_cdp_events();
+
+    for i in 0..PASSIVE_MAX_ENTRIES {
+        events.completed(
+            &i.to_string(),
+            "GET",
+            "https://shop.test/image.png",
+            "Image",
+            "image/png",
+            true,
+        );
+        let _ = state.drain_cdp_events();
+    }
+    for id in ["palette", "layout"] {
+        events.completed(
+            id,
+            "POST",
+            &format!("https://shop.test/{id}"),
+            "Fetch",
+            "text/plain",
+            true,
+        );
         let _ = state.drain_cdp_events();
     }
 
     assert!(state.session_touched_auth && state.flow_passive);
-    assert_eq!(state.passive_entries.len(), 2);
-    let retained = state.passive_entries.last().unwrap();
-    assert_eq!(retained.request_id, PASSIVE_MAX_ENTRIES.to_string());
-    assert!(retained.response_headers.is_empty());
+    assert!(!state.passive_overflow);
+    assert_eq!(state.passive_entries.len(), 3);
+    assert!(state
+        .passive_entries
+        .iter()
+        .all(|e| e.response_headers.is_empty()));
     assert_eq!(
         state.flow.set_cookie_requests,
-        HashSet::from([retained.request_id.clone()])
+        HashSet::from(["palette".to_string(), "layout".to_string()])
     );
 }
