@@ -41,7 +41,7 @@ ensure_rust() {
     echo "ERROR: rustup is required on PATH" >&2
     exit 1
   fi
-  rustup toolchain install --no-self-update
+  rustup toolchain install --no-self-update --target "$RUST_TARGET"
 }
 
 configure_sccache() {
