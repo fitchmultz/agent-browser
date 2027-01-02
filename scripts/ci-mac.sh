@@ -16,8 +16,6 @@ cd "$REPO_ROOT"
 RUST_TARGET="aarch64-apple-darwin"
 PACKAGE="cli-darwin-arm64"
 BINARY="agent-browser-darwin-arm64"
-RUST_VERSION="$(awk -F'"' '/^channel[[:space:]]*=/ { print $2; exit }' rust-toolchain.toml 2>/dev/null || true)"
-RUST_VERSION="${RUST_VERSION:-1.101.0}"
 
 append_path() {
   local dir="$1"
@@ -39,32 +37,18 @@ ensure_node() {
 }
 
 ensure_rust() {
-  if command -v rustup >/dev/null 2>&1; then
-    local toolchains targets
-    toolchains="$(rustup toolchain list)"
-    if ! grep -q "^${RUST_VERSION}-" <<< "$toolchains"; then
-      rustup toolchain install "$RUST_VERSION" --profile minimal --target "$RUST_TARGET"
-    fi
-    targets="$(rustup target list --installed --toolchain "$RUST_VERSION")"
-    if ! grep -qx "$RUST_TARGET" <<< "$targets"; then
-      rustup target add --toolchain "$RUST_VERSION" "$RUST_TARGET"
-    fi
-    return 0
+  if ! command -v rustup >/dev/null 2>&1; then
+    echo "ERROR: rustup is required on PATH" >&2
+    exit 1
   fi
-
-  local rustc_version
-  if command -v rustc >/dev/null 2>&1; then
-    rustc_version="$(rustc --version)"
-    if grep -q "^rustc ${RUST_VERSION} " <<< "$rustc_version"; then
-      return 0
-    fi
+  if ! RUSTUP_AUTO_INSTALL=0 rustup show active-toolchain >/dev/null 2>&1; then
+    rustup toolchain install --no-self-update --target "$RUST_TARGET"
   fi
-
-  curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | \
-    sh -s -- -y --default-toolchain "$RUST_VERSION" --profile minimal --target "$RUST_TARGET"
-  append_path "$HOME/.cargo/bin"
-  export PATH
-  hash -r
+  local targets
+  targets="$(rustup target list --installed)"
+  if ! grep -qx "$RUST_TARGET" <<< "$targets"; then
+    rustup target add "$RUST_TARGET"
+  fi
 }
 
 configure_sccache() {
@@ -95,8 +79,11 @@ ensure_pnpm() {
   pkg_manager="$(node -e '
     const fs = require("node:fs");
     const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
-    const pm = typeof pkg.packageManager === "string" ? pkg.packageManager.split("+")[0] : "pnpm@11.1.3";
-    process.stdout.write(pm);
+    if (typeof pkg.packageManager !== "string" || pkg.packageManager.trim() === "") {
+      process.stderr.write("ERROR: package.json must define a non-empty packageManager string\n");
+      process.exit(1);
+    }
+    process.stdout.write(pkg.packageManager.split("+")[0].trim());
   ')"
   if command -v npm >/dev/null 2>&1; then
     npm install -g "$pkg_manager"
@@ -118,35 +105,34 @@ run_rust_cross() {
   configure_sccache
   ensure_cargo_nextest
 
-  CARGO_BUILD_WARNINGS=deny \
-  RUST_MIN_STACK=8388608 \
+  cargo fetch --manifest-path cli/Cargo.toml --locked --target "$RUST_TARGET"
+
+  env \
+    -u HTTP_PROXY \
+    -u HTTPS_PROXY \
+    -u ALL_PROXY \
+    -u NO_PROXY \
+    -u http_proxy \
+    -u https_proxy \
+    -u all_proxy \
+    -u no_proxy \
+    CARGO_BUILD_WARNINGS=deny \
+    RUST_MIN_STACK=8388608 \
     cargo nextest run \
       --cargo-profile ci-test \
       --manifest-path cli/Cargo.toml \
       --locked \
+      --offline \
       --target "$RUST_TARGET" \
       --no-fail-fast
 }
 
-PACKS_DIR=""
-NPM_PREFIX=""
-PKG_BIN_DIR=""
-PKG_BIN=""
-CREATED_PKG_BIN_DIR=0
+TMP_DIR=""
 
 cleanup_global_install() {
   trap - EXIT INT TERM
-  if [[ -n "$PACKS_DIR" && -d "$PACKS_DIR" ]]; then
-    rm -rf -- "$PACKS_DIR"
-  fi
-  if [[ -n "$NPM_PREFIX" && -d "$NPM_PREFIX" ]]; then
-    rm -rf -- "$NPM_PREFIX"
-  fi
-  if [[ -n "$PKG_BIN" && -f "$PKG_BIN" ]]; then
-    rm -f -- "$PKG_BIN"
-  fi
-  if [[ "$CREATED_PKG_BIN_DIR" -eq 1 && -n "$PKG_BIN_DIR" && -d "$PKG_BIN_DIR" ]]; then
-    rmdir -- "$PKG_BIN_DIR" 2>/dev/null || true
+  if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
+    rm -rf -- "$TMP_DIR"
   fi
 }
 
@@ -160,44 +146,40 @@ run_global_install() {
   ensure_rust
   configure_sccache
 
-  local pkg_dir="packages/@agent-browser/${PACKAGE}"
-  PKG_BIN_DIR="${pkg_dir}/bin"
-  PKG_BIN="${PKG_BIN_DIR}/agent-browser"
-  CREATED_PKG_BIN_DIR=0
-  PACKS_DIR=""
-  NPM_PREFIX=""
-
+  TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/agent-browser-global-install.XXXXXXXX")"
   trap cleanup_global_install EXIT
   trap 'cleanup_global_install; exit 130' INT
   trap 'cleanup_global_install; exit 143' TERM
 
+  local packs_dir="${TMP_DIR}/packs"
+  local npm_prefix="${TMP_DIR}/npm-prefix"
+  local pkg_stage="${TMP_DIR}/pkg"
+  mkdir -p "$packs_dir" "$npm_prefix"
+
   CARGO_BUILD_WARNINGS=deny \
     cargo build --release --manifest-path cli/Cargo.toml --locked --target "$RUST_TARGET"
 
-  if [[ ! -d "$PKG_BIN_DIR" ]]; then
-    CREATED_PKG_BIN_DIR=1
-  fi
-  mkdir -p "$PKG_BIN_DIR"
-  cp "cli/target/${RUST_TARGET}/release/agent-browser" "$PKG_BIN"
+  cp -R "packages/@agent-browser/${PACKAGE}" "$pkg_stage"
+  rm -rf -- "${pkg_stage:?}/bin"
+  mkdir -p "${pkg_stage}/bin"
+  cp "cli/target/${RUST_TARGET}/release/agent-browser" "${pkg_stage}/bin/agent-browser"
 
-  PACKS_DIR="$(mktemp -d "${TMPDIR:-/tmp}/agent-browser-packs.XXXXXXXX")"
   pnpm install --frozen-lockfile --ignore-scripts --filter agent-browser
-  pnpm pack --pack-destination "$PACKS_DIR"
-  (cd "$pkg_dir" && npm pack --pack-destination "$PACKS_DIR")
-  ls -la "$PACKS_DIR"
+  pnpm pack --pack-destination "$packs_dir"
+  (cd "$pkg_stage" && npm pack --pack-destination "$packs_dir")
+  ls -la "$packs_dir"
 
   local had_system_agent_browser=0
   if command -v agent-browser >/dev/null 2>&1; then
     had_system_agent_browser=1
   fi
 
-  NPM_PREFIX="$(mktemp -d "${TMPDIR:-/tmp}/agent-browser-npm-prefix.XXXXXXXX")"
-  export NPM_CONFIG_PREFIX="$NPM_PREFIX"
-  export PATH="${NPM_PREFIX}/bin:${PATH}"
+  export NPM_CONFIG_PREFIX="$npm_prefix"
+  export PATH="${npm_prefix}/bin:${PATH}"
   hash -r
 
   # Install with install scripts blocked
-  npm install -g --omit=optional --ignore-scripts "$PACKS_DIR"/*.tgz
+  npm install -g --omit=optional --ignore-scripts "$packs_dir"/*.tgz
   hash -r
   agent-browser --version
   agent-browser --version
@@ -230,7 +212,7 @@ run_global_install() {
   fi
 
   # Install with install scripts allowed
-  npm install -g --omit=optional "$PACKS_DIR"/*.tgz
+  npm install -g --omit=optional "$packs_dir"/*.tgz
   hash -r
 
   # Verify postinstall linked the native binary (Unix)
