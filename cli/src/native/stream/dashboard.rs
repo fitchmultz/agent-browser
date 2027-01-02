@@ -1070,6 +1070,35 @@ mod tests {
         send_dashboard_chunks(request, "").await
     }
 
+    async fn wait_for_stream_bytes(stream: &tokio::net::TcpStream, expected: usize) {
+        if expected == 0 {
+            return;
+        }
+        let mut peek = vec![0u8; expected];
+        loop {
+            let n = stream.peek(&mut peek).await.unwrap();
+            assert!(n > 0, "client closed before delivering {expected} bytes");
+            if n >= expected {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    async fn assert_connection_closed_without_response(client: &mut tokio::net::TcpStream) {
+        let mut response = Vec::new();
+        match client.read_to_end(&mut response).await {
+            Ok(0) => {}
+            Ok(_) => panic!(
+                "unexpected response: {}",
+                String::from_utf8_lossy(&response)
+            ),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::ConnectionReset && response.is_empty() => {}
+            Err(err) => panic!("unexpected read error: {err}"),
+        }
+    }
+
     async fn send_dashboard_chunks(first: &str, rest: &str) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
@@ -1077,7 +1106,7 @@ mod tests {
             .unwrap();
         let (stream, _) = listener.accept().await.unwrap();
         client.write_all(first.as_bytes()).await.unwrap();
-        stream.readable().await.unwrap();
+        wait_for_stream_bytes(&stream, first.len()).await;
         let handler = handle_dashboard_connection(stream);
         tokio::pin!(handler);
         if !rest.is_empty() {
@@ -1140,11 +1169,9 @@ mod tests {
             .await
             .unwrap();
         let (stream, _) = listener.accept().await.unwrap();
-        client
-            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Stall: a")
-            .await
-            .unwrap();
-        stream.readable().await.unwrap();
+        let initial_headers = b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Stall: a";
+        client.write_all(initial_headers).await.unwrap();
+        wait_for_stream_bytes(&stream, initial_headers.len()).await;
         let handler = handle_dashboard_connection(stream);
         tokio::pin!(handler);
         assert!(futures_util::poll!(&mut handler).is_pending());
@@ -1161,13 +1188,7 @@ mod tests {
         tokio::time::advance(HEADER_READ_TIMEOUT / 2 + std::time::Duration::from_millis(1)).await;
         assert!(futures_util::poll!(&mut handler).is_ready());
 
-        let mut response = Vec::new();
-        client.read_to_end(&mut response).await.unwrap();
-        assert!(
-            response.is_empty(),
-            "unexpected response: {}",
-            String::from_utf8_lossy(&response)
-        );
+        assert_connection_closed_without_response(&mut client).await;
     }
 
     #[tokio::test(start_paused = true)]
@@ -1180,13 +1201,9 @@ mod tests {
             .await
             .unwrap();
         let (stream, _) = listener.accept().await.unwrap();
-        client
-            .write_all(
-                b"POST /api/exec HTTP/1.1\r\nHost: localhost:4848\r\nOrigin: http://localhost:4848\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"args\":[",
-            )
-            .await
-            .unwrap();
-        stream.readable().await.unwrap();
+        let partial_request = b"POST /api/exec HTTP/1.1\r\nHost: localhost:4848\r\nOrigin: http://localhost:4848\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"args\":[";
+        client.write_all(partial_request).await.unwrap();
+        wait_for_stream_bytes(&stream, partial_request.len()).await;
         let handler = handle_dashboard_connection(stream);
         tokio::pin!(handler);
         assert!(futures_util::poll!(&mut handler).is_pending());
@@ -1199,13 +1216,7 @@ mod tests {
             "stalled request reached exec_cli"
         );
 
-        let mut response = Vec::new();
-        client.read_to_end(&mut response).await.unwrap();
-        assert!(
-            response.is_empty(),
-            "unexpected response: {}",
-            String::from_utf8_lossy(&response)
-        );
+        assert_connection_closed_without_response(&mut client).await;
     }
 
     fn dashboard_request(method: &str, path: &str, headers: &str, body: &str) -> String {

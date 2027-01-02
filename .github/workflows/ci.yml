@@ -5,17 +5,42 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      mac_worker:
+        description: Run the hosted macOS CI worker
+        type: boolean
+        default: false
+      mac_sha:
+        description: Commit SHA to check out in the hosted macOS CI worker
+        type: string
+        default: ''
+      mac_profile:
+        description: macOS runner profile for the hosted worker
+        type: string
+        default: ''
+      mac_suite:
+        description: macOS suite list for the hosted worker
+        type: string
+        default: ''
+      mac_event:
+        description: Original caller event name for the hosted worker
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'push' && github.run_id || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: >-
+    ${{ github.event_name == 'workflow_dispatch' && inputs.mac_worker
+      && format('{0}-mac-worker-{1}-{2}-{3}-{4}', github.workflow, inputs.mac_worker, inputs.mac_sha, inputs.mac_profile, inputs.mac_suite)
+      || format('{0}-{1}-{2}', github.workflow, github.event_name, github.event_name == 'push' && github.run_id || github.ref) }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !inputs.mac_worker }}
 
 jobs:
   workflow-lint:
     name: Workflow and Shell Lint
+    if: ${{ !inputs.mac_worker }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -80,6 +105,7 @@ jobs:
 
   version-sync:
     name: Version Sync Check
+    if: ${{ !inputs.mac_worker }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -96,6 +122,7 @@ jobs:
 
   launcher:
     name: Launcher
+    if: ${{ !inputs.mac_worker }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -115,6 +142,7 @@ jobs:
 
   docs:
     name: Docs (${{ matrix.environment }})
+    if: ${{ !inputs.mac_worker }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -156,6 +184,7 @@ jobs:
 
   rust-lint:
     name: Rust Lint
+    if: ${{ !inputs.mac_worker }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -203,6 +232,7 @@ jobs:
 
   rust:
     name: Rust
+    if: ${{ !inputs.mac_worker }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -239,6 +269,7 @@ jobs:
 
   dashboard:
     name: Dashboard
+    if: ${{ !inputs.mac_worker }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -264,6 +295,7 @@ jobs:
 
   sandbox-package:
     name: Sandbox Package
+    if: ${{ !inputs.mac_worker }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -287,6 +319,7 @@ jobs:
 
   eve-package:
     name: Eve Package
+    if: ${{ !inputs.mac_worker }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -320,6 +353,7 @@ jobs:
 
   rust-cross:
     name: Rust (${{ matrix.os }} - ${{ matrix.target }})
+    if: ${{ !inputs.mac_worker }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -327,8 +361,6 @@ jobs:
         include:
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-          - os: macos-latest
-            target: aarch64-apple-darwin
 
     steps:
       - name: Checkout repository
@@ -365,6 +397,7 @@ jobs:
 
   native-e2e:
     name: Native E2E Tests (${{ matrix.engine }})
+    if: ${{ !inputs.mac_worker }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -472,6 +505,7 @@ jobs:
 
   global-install:
     name: Global Install (${{ matrix.os }})
+    if: ${{ !inputs.mac_worker }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -485,10 +519,6 @@ jobs:
             target: aarch64-unknown-linux-gnu
             package: cli-linux-arm64-gnu
             binary: agent-browser-linux-arm64
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            package: cli-darwin-arm64
-            binary: agent-browser-darwin-arm64
 
     steps:
       - name: Checkout repository
@@ -591,3 +621,40 @@ jobs:
           fi
           agent-browser --version
         shell: bash
+
+  macos:
+    name: ${{ matrix.name }}
+    if: ${{ !inputs.mac_worker }}
+    permissions:
+      actions: write
+      contents: read
+      statuses: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - profile: macos-26
+            suite: rust-cross
+            name: Rust cross (aarch64-apple-darwin)
+          - profile: macos-26
+            suite: global-install
+            name: Global install (macOS)
+    uses: fitchmultz/.github/.github/workflows/macos-run.yml@e2b5b5675c6e40624bce6f5fbcd58087bc20b3d4
+    with:
+      profile: ${{ matrix.profile }}
+      suite: ${{ matrix.suite }}
+      workflow: ci.yml
+      mode: hosted-first
+      timeout-minutes: 95
+
+  macos-worker:
+    name: macOS Worker
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.mac_worker }}
+    permissions:
+      contents: read
+    uses: fitchmultz/.github/.github/workflows/macos-worker.yml@e2b5b5675c6e40624bce6f5fbcd58087bc20b3d4
+    with:
+      sha: ${{ inputs.mac_sha }}
+      profile: ${{ inputs.mac_profile }}
+      suite: ${{ inputs.mac_suite }}
+      event: ${{ inputs.mac_event }}
