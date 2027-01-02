@@ -41,14 +41,7 @@ ensure_rust() {
     echo "ERROR: rustup is required on PATH" >&2
     exit 1
   fi
-  if ! RUSTUP_AUTO_INSTALL=0 rustup show active-toolchain >/dev/null 2>&1; then
-    rustup toolchain install --no-self-update --target "$RUST_TARGET"
-  fi
-  local targets
-  targets="$(rustup target list --installed)"
-  if ! grep -qx "$RUST_TARGET" <<< "$targets"; then
-    rustup target add "$RUST_TARGET"
-  fi
+  rustup toolchain install --no-self-update
 }
 
 configure_sccache() {
